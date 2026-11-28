@@ -11472,6 +11472,13 @@ def render_rainbow_html(
     overflow: hidden;
   }}
 
+  #canvas-detector {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }}
+
   canvas {{
     display: block;
     width: 100%;
@@ -11499,7 +11506,7 @@ def render_rainbow_html(
     overflow: hidden;
     backdrop-filter: blur(8px);
     z-index: 35;
-    transition: opacity 0.18s ease, width 0.18s ease, height 0.18s ease;
+    transition: opacity 0.16s ease;
   }}
 
   .stereo-inset.expanded {{
@@ -19248,6 +19255,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         : (hasMtzFcalc ? "mtz_fcalc" : (hasIsigi ? "isigi" : "wavelength"));
     }}
     if (stereoEl) {{
+      if (typeof ensureDetectorLayoutSynced === "function") {{
+        ensureDetectorLayoutSynced();
+      }}
       stereoEl.classList.toggle("hidden", !state.showStereo);
       stereoEl.classList.toggle("expanded", Boolean(state.wulffExpanded));
     }}
@@ -19279,6 +19289,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (typeof _cachedPlotBox !== "undefined") {{
       _cachedPlotBox = null;
       _cachedPlotBoxKey = "";
+    }}
+    if (typeof ensureDetectorLayoutSynced === "function") {{
+      ensureDetectorLayoutSynced();
     }}
     const mtzFullName = (typeof hasExternalMtzOverlay === "function" && hasExternalMtzOverlay())
       ? String(DATA.mtz_overlay_name || "")
@@ -20650,9 +20663,84 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ];
   }}
 
+  let _lastDetLayout = null;
+
+  function ensureDetectorLayoutSynced(wOpt, hOpt) {{
+    if (!detCanvas) return false;
+    let w = Number(wOpt);
+    let h = Number(hOpt);
+    if (!(w > 0 && h > 0)) {{
+      const rect = detCanvas.getBoundingClientRect();
+      w = rect.width;
+      h = rect.height;
+    }}
+    if (!(w > 40 && h > 40)) return false;
+    const box = getDetectorPlotBox(w, h);
+    const prev = _lastDetLayout;
+    if (!prev) {{
+      _lastDetLayout = {{
+        w,
+        h,
+        originX: box.originX,
+        originY: box.originY,
+        plotW: box.plotW,
+        plotH: box.plotH,
+      }};
+      return false;
+    }}
+    if (
+      Math.abs(w - prev.w) < 0.5 &&
+      Math.abs(h - prev.h) < 0.5 &&
+      Math.abs(box.plotW - prev.plotW) < 0.5 &&
+      Math.abs(box.plotH - prev.plotH) < 0.5 &&
+      Math.abs(box.originX - prev.originX) < 0.5 &&
+      Math.abs(box.originY - prev.originY) < 0.5
+    ) {{
+      return false;
+    }}
+    const zoom = Math.max(1e-6, Number(state.detZoom) || 1.0);
+    const prevCx = prev.w * 0.5;
+    const prevCy = prev.h * 0.5;
+    const prevViewCenterX = prev.originX + 0.5 * prev.plotW;
+    const prevViewCenterY = prev.originY + 0.5 * prev.plotH;
+    const prevX0 = prevCx + (prevViewCenterX - prevCx - (Number(state.detPanX) || 0.0)) / zoom;
+    const prevY0 = prevCy + (prevViewCenterY - prevCy - (Number(state.detPanY) || 0.0)) / zoom;
+    const uFocus = (prevX0 - prev.originX) / Math.max(1.0, prev.plotW);
+    const vPlotFocus = (prevY0 - prev.originY) / Math.max(1.0, prev.plotH);
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const viewCenterX = box.originX + 0.5 * box.plotW;
+    const viewCenterY = box.originY + 0.5 * box.plotH;
+    const nextX0 = box.originX + uFocus * box.plotW;
+    const nextY0 = box.originY + vPlotFocus * box.plotH;
+    let nextPanX = (viewCenterX - cx) - (nextX0 - cx) * zoom;
+    const nextPanY = (viewCenterY - cy) - (nextY0 - cy) * zoom;
+    const span360 = box.plotW * zoom;
+    if (span360 > 10.0) {{
+      while (nextPanX > 0.5 * span360) nextPanX -= span360;
+      while (nextPanX < -0.5 * span360) nextPanX += span360;
+    }}
+    state.detPanX = nextPanX;
+    state.detPanY = nextPanY;
+    _lastDetLayout = {{
+      w,
+      h,
+      originX: box.originX,
+      originY: box.originY,
+      plotW: box.plotW,
+      plotH: box.plotH,
+    }};
+    _lastDetRenderSig = "";
+    return true;
+  }}
+
   function getCenteredDetectorAzimuthDeg() {{
     if (!detCanvas) return 0.0;
     const rect = detCanvas.getBoundingClientRect();
+    if (typeof ensureDetectorLayoutSynced === "function") {{
+      ensureDetectorLayoutSynced(rect.width, rect.height);
+    }}
     const w = rect.width || 800;
     const h = rect.height || 500;
     const bounds = getActiveBounds();
@@ -20669,6 +20757,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   function setDetectorCenterAzimuthDeg(chiDeg) {{
     if (!detCanvas) return;
     const rect = detCanvas.getBoundingClientRect();
+    if (typeof ensureDetectorLayoutSynced === "function") {{
+      ensureDetectorLayoutSynced(rect.width, rect.height);
+    }}
     const w = rect.width || 800;
     const h = rect.height || 500;
     const bounds = getActiveBounds();
@@ -22964,6 +23055,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function renderDetectorCanvas(forceRedraw) {{
     const rect = detCanvas.getBoundingClientRect();
+    ensureDetectorLayoutSynced(rect.width, rect.height);
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.max(200, Math.round(rect.width * dpr));
     const targetH = Math.max(200, Math.round(rect.height * dpr));
@@ -25431,6 +25523,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   detCanvas.addEventListener("mousedown", (ev) => {{
+    ensureDetectorLayoutSynced();
     isPanningDet = true;
     panStart = [ev.clientX - state.detPanX, ev.clientY - state.detPanY];
     state.targetParallaxX = 0.0;
@@ -25556,6 +25649,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   detCanvas.addEventListener("wheel", (ev) => {{
     ev.preventDefault();
     const rect = detCanvas.getBoundingClientRect();
+    ensureDetectorLayoutSynced(rect.width, rect.height);
     const w = rect.width || 800;
     const h = rect.height || 500;
     const box = getDetectorPlotBox(w, h);
@@ -26534,7 +26628,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   document.getElementById("btn-stereo-toggle").addEventListener("click", () => {{
     state.showStereo = !state.showStereo;
     syncWulffUI();
+    if (state.showStereo) {{
+      syncWulffYawFromDetector();
+    }}
     syncTopBarTooltips(null);
+    renderDetector();
+    renderStereoInset(true);
   }});
 
   const btnWulffScope = document.getElementById("btn-wulff-scope");
@@ -26607,6 +26706,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     btnWulffExpand.addEventListener("click", () => {{
       state.wulffExpanded = !state.wulffExpanded;
       syncWulffUI();
+      renderDetector();
+      renderStereoInset(true);
     }});
   }}
 
@@ -26616,6 +26717,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showStereo = false;
       state.wulffExpanded = false;
       syncWulffUI();
+      renderDetector();
+      renderStereoInset(true);
     }});
   }}
 
@@ -27305,8 +27408,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }})();
 
   applyPeakSource(state.peakSource, false);
-  syncWulffYawFromDetector();
   syncWulffUI();
+  syncWulffYawFromDetector();
   syncNodalAndHolzButtons();
 
   document.getElementById("btn-zones-none").addEventListener("click", () => {{
@@ -32506,6 +32609,16 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   if (typeof ResizeObserver !== "undefined") {{
     const barResizeObserver = new ResizeObserver(() => fitHorizontalBars(false));
     barResizeObserver.observe(document.body);
+    const detPaneEl = document.getElementById("detector-pane") || detCanvas;
+    if (detPaneEl) {{
+      const detResizeObserver = new ResizeObserver(() => {{
+        if (ensureDetectorLayoutSynced()) {{
+          renderDetector();
+          renderStereoInset(true);
+        }}
+      }});
+      detResizeObserver.observe(detPaneEl);
+    }}
   }}
 
   if (DATA.angular_error_mode === "tof_3d") {{

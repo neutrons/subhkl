@@ -13788,3 +13788,267 @@ console.log(JSON.stringify({{
     assert vm_out["optStatesPreMerge"]["fobs"]["disabled"] is True
     assert vm_out["optStatesPreMerge"]["ipred_isigi"]["disabled"] is True
     assert vm_out["blockedIpredMode"] == "mtz_fcalc"
+
+
+def test_split_view_preserves_wulff_and_detector_focus(tmp_path) -> None:
+    """Opening/closing Split View rescales detector pan so Wulff focus and visible detector center stay locked."""
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    from subhkl.viz.rainbow_zones import render_rainbow_html
+
+    if not shutil.which("node"):
+        return
+
+    payload = {
+        "instrument": "CG4D",
+        "space_group": "P 21 21 21",
+        "unit_cell": [54.0, 54.0, 54.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[0.0185, 0.0, 0.0], [0.0, 0.0185, 0.0], [0.0, 0.0, 0.0185]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [2.8, 4.5],
+        "d_min": 1.5,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [1, 0, -2],
+                "asu_hkl": [1, 0, 2],
+                "det_x": -150.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 2.4,
+                "wavelength": 3.4,
+                "intensity": 120.0,
+                "sigma": 4.0,
+                "q_hat": [-0.258819, 0.0, -0.965926],
+                "q_hat_lab": [-0.258819, 0.0, -0.965926],
+            }
+        ],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    assert "transition: opacity 0.16s ease;" in html_doc
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzSplit = { state, getDetectorPlotBox, detToScreen, getCenteredDetectorAzimuthDeg, setDetectorCenterAzimuthDeg, detectorChiToWulffAzimuthDeg, wulffAzimuthToDetectorChiDeg, syncWulffYawFromDetector, syncWulffUI, ensureDetectorLayoutSynced };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+function makeCtx() {
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {}, arc() {}, ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {}, stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+    setLineDash() {}, fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0.05", max: "0.95", step: "0.01",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 1200, height: 640, clientWidth: 1200, clientHeight: 640,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      const stereo = elems.get("stereo-inset");
+      const splitActive = Boolean(stereo && !stereo.classList.contains("hidden") && stereo.classList.contains("expanded"));
+      if (id === "canvas-detector" || id === "detector-pane") {
+        const w = splitActive ? 600 : 1200;
+        return { left: 0, top: 0, right: w, bottom: 640, width: w, height: 640 };
+      }
+      if (id === "canvas-stereo") {
+        const w = splitActive ? 600 : 230;
+        const h = splitActive ? 600 : 210;
+        return { left: splitActive ? 600 : 10, top: 0, right: (splitActive ? 600 : 10) + w, bottom: h, width: w, height: h };
+      }
+      return { left: 0, top: 0, right: 1200, bottom: 640, width: 1200, height: 640 };
+    },
+    getContext() { if (!el._ctx) el._ctx = makeCtx(); return el._ctx; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let rafCb = null;
+globalThis.requestAnimationFrame = (fn) => { rafCb = fn; return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+;
+const {
+  state, getDetectorPlotBox, detToScreen, getCenteredDetectorAzimuthDeg,
+  setDetectorCenterAzimuthDeg, detectorChiToWulffAzimuthDeg, syncWulffYawFromDetector,
+} = globalThis.__rzSplit;
+if (rafCb) { const cb = rafCb; rafCb = null; cb(); }
+
+// 1. Open stereo in Corner View (w = 1200) and rotate Wulff map to focus on chi = -150 deg (wulffYawDeg = -165 deg)
+getEl("btn-stereo-toggle").click();
+state.wulffYawDeg = detectorChiToWulffAzimuthDeg(-150.0);
+setDetectorCenterAzimuthDeg(-150.0);
+const cornerBox = getDetectorPlotBox(1200, 640);
+const cornerViewCenterX = cornerBox.originX + 0.5 * cornerBox.plotW;
+const [cornerPeakX] = detToScreen(-150.0, 0.0, 1200, 640, 0.0);
+
+// Expand to Split View (detector shrinks 1200 -> 600 px)
+getEl("btn-wulff-expand").click();
+const splitBox = getDetectorPlotBox(600, 640);
+const splitViewCenterX = splitBox.originX + 0.5 * splitBox.plotW;
+const [splitPeakX] = detToScreen(-150.0, 0.0, 600, 640, 0.0);
+const splitCenteredChi = getCenteredDetectorAzimuthDeg();
+const splitYawDeg = state.wulffYawDeg;
+
+// Collapse back to Corner View (600 -> 1200 px)
+getEl("btn-wulff-expand").click();
+const [restoredPeakX] = detToScreen(-150.0, 0.0, 1200, 640, 0.0);
+
+// 2. Close stereo (full-width 1200 px), zoom in (3x) and center on off-equatorial peak (chi = +72 deg, y = +0.18 m),
+//    then reopen directly in Split View (w = 600 px)
+getEl("btn-wulff-close").click();
+state.detZoom = 3.0;
+const fullBox = getDetectorPlotBox(1200, 640);
+const u72 = (72.0 - (-180.0)) / 360.0;
+const v18 = (0.18 - (-0.385)) / (0.385 - (-0.385));
+// Use detToScreen at pan=0 to solve exact pan placing (72 deg, +0.18 m) at (viewCenterX, viewCenterY)
+state.detPanX = 0.0;
+state.detPanY = 0.0;
+const [rawX0, rawY0] = detToScreen(72.0, 0.18, 1200, 640, 0.0);
+const fullCenterX = fullBox.originX + 0.5 * fullBox.plotW;
+const fullCenterY = fullBox.originY + 0.5 * fullBox.plotH;
+state.detPanX = fullCenterX - rawX0;
+state.detPanY = fullCenterY - rawY0;
+syncWulffYawFromDetector();
+
+state.wulffExpanded = true;
+getEl("btn-stereo-toggle").click();
+const splitBox2 = getDetectorPlotBox(600, 640);
+const splitCenter2X = splitBox2.originX + 0.5 * splitBox2.plotW;
+const splitCenter2Y = splitBox2.originY + 0.5 * splitBox2.plotH;
+const [zoomSplitX, zoomSplitY] = detToScreen(72.0, 0.18, 600, 640, 0.0);
+const zoomSplitChi = getCenteredDetectorAzimuthDeg();
+const zoomSplitYaw = state.wulffYawDeg;
+
+console.log(JSON.stringify({
+  cornerErrPx: Math.abs(cornerPeakX - cornerViewCenterX),
+  splitErrPx: Math.abs(splitPeakX - splitViewCenterX),
+  splitPeakX,
+  splitViewCenterX,
+  splitCenteredChi,
+  splitYawDeg,
+  restoredErrPx: Math.abs(restoredPeakX - cornerViewCenterX),
+  zoomSplitErrX: Math.abs(zoomSplitX - splitCenter2X),
+  zoomSplitErrY: Math.abs(zoomSplitY - splitCenter2Y),
+  zoomSplitChi,
+  zoomSplitYaw,
+}));
+"""
+    )
+    vm_file = tmp_path / "split_view_focus_vm.js"
+    vm_file.write_text(vm_js, encoding="utf-8")
+    vm_res = subprocess.run(
+        ["node", str(vm_file)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    out = json.loads(vm_res.stdout.strip().splitlines()[-1])
+    assert out["cornerErrPx"] < 1e-6
+    assert out["splitErrPx"] < 1e-6
+    assert (
+        abs(out["splitPeakX"] - 315.0) < 1.0
+    )  # centered in 600 px left pane, not at ~565-615 px
+    assert abs(out["splitCenteredChi"] - (-150.0)) < 1e-6
+    assert abs(out["splitYawDeg"] - (-165.0)) < 1e-6
+    assert out["restoredErrPx"] < 1e-6
+    assert out["zoomSplitErrX"] < 1e-6
+    assert out["zoomSplitErrY"] < 1e-6
+    assert abs(out["zoomSplitChi"] - 72.0) < 1e-6
+    assert abs(out["zoomSplitYaw"] - 126.0) < 1e-6
