@@ -3558,6 +3558,7 @@ def get_nodal_surfaces_js() -> str:
           "uniform float uAspectX;",
           "uniform float uAspectY;",
           "uniform float uCamDist;",
+          "uniform float uZScale;",
           "varying vec3 vNorm;",
           "varying vec3 vSamplePos;",
           "varying float vEyeDist;",
@@ -3571,7 +3572,7 @@ def get_nodal_surfaces_js() -> str:
           "  float persp = kD / dist;",
           "  float clipX = p.x * persp * uAspectX;",
           "  float clipY = p.y * persp * uAspectY;",
-          "  float clipZ = clamp(-p.z * 0.40, -0.98, 0.98);",
+          "  float clipZ = clamp(-p.z * uZScale, -0.98, 0.98);",
           "  vNorm = n;",
           "  vSamplePos = aPos;",
           "  vEyeDist = eyeDist;",
@@ -3657,6 +3658,7 @@ def get_nodal_surfaces_js() -> str:
           uAspectX: gl.getUniformLocation(prog, "uAspectX"),
           uAspectY: gl.getUniformLocation(prog, "uAspectY"),
           uCamDist: gl.getUniformLocation(prog, "uCamDist"),
+          uZScale: gl.getUniformLocation(prog, "uZScale"),
           uColor: gl.getUniformLocation(prog, "uColor"),
           uClipCenter: gl.getUniformLocation(prog, "uClipCenter"),
           uClipRadius: gl.getUniformLocation(prog, "uClipRadius"),
@@ -3679,22 +3681,26 @@ def get_nodal_surfaces_js() -> str:
           "uniform float uAspectX;",
           "uniform float uAspectY;",
           "uniform float uCamDist;",
+          "uniform float uZScale;",
           "uniform vec2 uViewportPx;",
           "uniform float uHalfWidthPx;",
           "varying vec3 vSamplePos;",
           "varying float vEdge;",
           "varying float vEyeDist;",
-          "vec4 projPt(vec3 g) {",
+          "varying float vDepthZ;",
+          "vec4 projPt(vec3 g, out float outPz) {",
           "  vec3 p = uRot * ((g - uCenter) * uInvScale);",
+          "  outPz = p.z;",
           "  float eyeDist = uCamDist - p.z;",
           "  float dist = max(0.28, eyeDist);",
           "  float kD = sqrt(uCamDist * uCamDist - 1.0);",
           "  float persp = kD / dist;",
-          "  return vec4(p.x * persp * uAspectX, p.y * persp * uAspectY, clamp(-p.z * 0.40 - 0.004, -0.99, 0.99), eyeDist);",
+          "  return vec4(p.x * persp * uAspectX, p.y * persp * uAspectY, clamp(-p.z * uZScale - 0.002, -0.99, 0.99), eyeDist);",
           "}",
           "void main() {",
-          "  vec4 c0 = projPt(aPos0);",
-          "  vec4 c1 = projPt(aPos1);",
+          "  float pz0, pz1;",
+          "  vec4 c0 = projPt(aPos0, pz0);",
+          "  vec4 c1 = projPt(aPos1, pz1);",
           "  vec2 dPx = (c1.xy - c0.xy) * 0.5 * uViewportPx;",
           "  float dLen = length(dPx);",
           "  vec2 dir = dLen > 1e-3 ? (dPx / dLen) : vec2(1.0, 0.0);",
@@ -3704,6 +3710,7 @@ def get_nodal_surfaces_js() -> str:
           "  vSamplePos = mix(aPos0, aPos1, aSide.x);",
           "  vEdge = aSide.y;",
           "  vEyeDist = baseC.w;",
+          "  vDepthZ = mix(pz0, pz1, aSide.x);",
           "  gl_Position = vec4(baseC.xy + offClip, baseC.z, 1.0);",
           "}",
         ].join("\n");
@@ -3719,6 +3726,7 @@ def get_nodal_surfaces_js() -> str:
           "varying vec3 vSamplePos;",
           "varying float vEdge;",
           "varying float vEyeDist;",
+          "varying float vDepthZ;",
           "void main() {",
           "  if (vEyeDist < 0.28) discard;",
           "  vec3 dRoi = vSamplePos - uClipCenter;",
@@ -3732,7 +3740,7 @@ def get_nodal_surfaces_js() -> str:
           "  vec3 halo = vec3(0.027, 0.035, 0.075);",
           "  float t = smoothstep(0.48, 0.72, ae);",
           "  vec3 rgb = mix(core, halo, t);",
-          "  float depthCue = clamp(1.28 - 0.20 * vEyeDist, 0.48, 1.0);",
+          "  float depthCue = clamp(0.76 + 0.20 * vDepthZ, 0.50, 1.0);",
           "  float alpha = (1.0 - smoothstep(0.84, 0.98, ae)) * depthCue;",
           "  gl_FragColor = vec4(rgb, alpha);",
           "}",
@@ -3751,6 +3759,7 @@ def get_nodal_surfaces_js() -> str:
             uAspectX: gl.getUniformLocation(vProg, "uAspectX"),
             uAspectY: gl.getUniformLocation(vProg, "uAspectY"),
             uCamDist: gl.getUniformLocation(vProg, "uCamDist"),
+            uZScale: gl.getUniformLocation(vProg, "uZScale"),
             uViewportPx: gl.getUniformLocation(vProg, "uViewportPx"),
             uHalfWidthPx: gl.getUniformLocation(vProg, "uHalfWidthPx"),
             uClipCenter: gl.getUniformLocation(vProg, "uClipCenter"),
@@ -3856,7 +3865,7 @@ def get_nodal_surfaces_js() -> str:
     function get3DZoom() {
       const z = Number(deps.state && deps.state.recip3dZoom);
       if (!Number.isFinite(z) || z <= 0.0) return 1.0;
-      return Math.max(0.35, Math.min(3.6, z));
+      return Math.max(0.15, Math.min(6.0, z));
     }
 
     function get3DSceneBounds(liveRoi) {
@@ -3875,14 +3884,32 @@ def get_nodal_surfaces_js() -> str:
       return { center: [cx, cy, cz], radius: Math.max(0.008, radius), invDmin };
     }
 
-    function projectPoint3D(gSample, Rtot, center, invScale, cx, cy, Rpx, zoom) {
+    // Place camera outside the full 1/d_min resolution sphere (in sceneR-normalized units)
+    // so NO valid (d >= d_min) reflection ever clips against the near plane or saturates the
+    // WebGL z-buffer, while keeping the ROI screen fraction at p_z = 0 unchanged!
+    function compute3DCamParams(center, invScale) {
+      const st = deps.state;
+      const invDmin = 1.0 / Math.max(0.4, Number(st && st.dMin) || 1.5);
+      const cMag = Array.isArray(center)
+        ? Math.hypot(center[0] || 0.0, center[1] || 0.0, center[2] || 0.0)
+        : 0.0;
+      const zSpan = Math.max(2.8, (invDmin + cMag) * invScale + 0.8);
+      const camDist = Math.max(4.5, zSpan * 1.35 + 1.6);
+      const kD = Math.sqrt(camDist * camDist - 1.0);
+      const zScale = 0.92 / zSpan;
+      return { camDist, kD, zSpan, zScale, invDmin };
+    }
+
+    function projectPoint3D(gSample, Rtot, center, invScale, cx, cy, Rpx, zoom, camDistOpt) {
       const dx = (gSample[0] - center[0]) * invScale;
       const dy = (gSample[1] - center[1]) * invScale;
       const dz = (gSample[2] - center[2]) * invScale;
       const px = Rtot[0][0] * dx + Rtot[0][1] * dy + Rtot[0][2] * dz;
       const py = Rtot[1][0] * dx + Rtot[1][1] * dy + Rtot[1][2] * dz;
       const pz = Rtot[2][0] * dx + Rtot[2][1] * dy + Rtot[2][2] * dz;
-      const D = 2.8;
+      const D = (typeof camDistOpt === "number" && camDistOpt > 1.5)
+        ? camDistOpt
+        : compute3DCamParams(center, invScale).camDist;
       const kD = Math.sqrt(D * D - 1.0);
       const eyeDist = D - pz;
       const dist = Math.max(0.28, eyeDist);
@@ -3891,7 +3918,7 @@ def get_nodal_surfaces_js() -> str:
       const sx = cx + px * persp * scale;
       const sy = cy - py * persp * scale;
       const vis = eyeDist >= 0.28 && Number.isFinite(sx) && Number.isFinite(sy);
-      return [sx, sy, pz, (D - 0.2) / dist, vis];
+      return [sx, sy, pz, D / dist, vis];
     }
 
     function renderSurfacesAndVortices3D(ctx, w, h, dpr, Rtot, center, invScale, Rpx, zoom, liveRoi, isExp, antinodeStats) {
@@ -3926,6 +3953,7 @@ def get_nodal_surfaces_js() -> str:
       const tau = aStats.tau;
       const maxAbs = aStats.maxAbs;
       const surfAlpha = Math.max(0.12, Math.min(0.92, Number(st.nodalSurfaceAlpha) || 0.56));
+      const camP = compute3DCamParams(center, invScale);
       if (glCtx && glProg && (glBufs.re || glBufs.im || glBufs.antiPos || glBufs.antiNeg || glBufs.vortex || glBufs.morsePos || glBufs.morseNeg)) {
         const tw = Math.max(1, Math.round(w * dpr));
         const th = Math.max(1, Math.round(h * dpr));
@@ -3960,7 +3988,8 @@ def get_nodal_surfaces_js() -> str:
           glCtx.uniform1f(glProg.uInvScale, invScale);
           glCtx.uniform1f(glProg.uAspectX, aspectX);
           glCtx.uniform1f(glProg.uAspectY, aspectY);
-          glCtx.uniform1f(glProg.uCamDist, 2.8);
+          glCtx.uniform1f(glProg.uCamDist, camP.camDist);
+          glCtx.uniform1f(glProg.uZScale, camP.zScale);
           glCtx.uniform3f(glProg.uClipCenter, liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]);
           glCtx.uniform1f(glProg.uClipRadius, liveRoi.radiusG);
           glCtx.uniform1f(glProg.uSlabActive, liveRoi.slabActive ? 1.0 : 0.0);
@@ -4044,7 +4073,8 @@ def get_nodal_surfaces_js() -> str:
           glCtx.uniform1f(glVortexProg.uInvScale, invScale);
           glCtx.uniform1f(glVortexProg.uAspectX, aspectX);
           glCtx.uniform1f(glVortexProg.uAspectY, aspectY);
-          glCtx.uniform1f(glVortexProg.uCamDist, 2.8);
+          glCtx.uniform1f(glVortexProg.uCamDist, camP.camDist);
+          glCtx.uniform1f(glVortexProg.uZScale, camP.zScale);
           glCtx.uniform2f(glVortexProg.uViewportPx, tw, th);
           glCtx.uniform1f(glVortexProg.uHalfWidthPx, (isExp ? 3.1 : 2.45) * dpr);
           glCtx.uniform3f(glVortexProg.uClipCenter, liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]);
@@ -4384,7 +4414,11 @@ def get_nodal_surfaces_js() -> str:
       // Camera right & up unit vectors in sample frame (rows 0 and 1 of orthogonal Rtot)
       const camRight = [Rtot[0][0], Rtot[0][1], Rtot[0][2]];
       const camUp = [Rtot[1][0], Rtot[1][1], Rtot[1][2]];
+      const camParams = compute3DCamParams(center, invScale);
       if (nodalData && nodalData.has_phases) {
+        if (bounds.invDmin > liveRoi.radiusG * 1.15) {
+          drawCircle3D([0, 0, 0], bounds.invDmin, camRight, camUp, "rgba(148, 163, 184, 0.16)", 1.0, [2, 4]);
+        }
         if (liveRoi.slabActive) {
           const nh = liveRoi.slabNormal;
           const ref = Math.abs(nh[0]) < 0.85 ? [1, 0, 0] : [0, 1, 0];
@@ -4509,99 +4543,71 @@ def get_nodal_surfaces_js() -> str:
         }
       }
 
-      // 3. Depth-buffered Two-color 2D Nodal Surfaces (Re=0 Cyan & Im=0 Coral / Antinodes) + 1D Vortices + 3D Morse Capsules
+      // 3. Collect ALL valid (d >= d_min, lam_min <= lam <= lam_max) 3D Bragg reflections
+      //    that project inside the window (no artificial ROI/z-slab cutoff or 2D Wulff cone thinning!).
+      //    Reflections behind the ROI draw before the translucent WebGL surfaces; ROI & foreground
+      //    reflections draw on top so depth occlusion feels natural throughout the resolution sphere.
       const antinodeStats = (nodalData && nodalData.has_phases)
         ? resolveAntinodeThreshold(liveRoi)
         : { pct: 0.9625, tau: 0.0, maxAbs: 1.0, activeMorseCount: 0 };
-      renderSurfacesAndVortices3D(ctx, w, h, dpr, Rtot, center, invScale, Rpx, zoom, liveRoi, isExp, antinodeStats);
+      const morseThresh3D = (nodalData && nodalData.has_phases && st.showMorseCapsules)
+        ? resolveDetectorMorseThreshold()
+        : null;
 
-      // Record screen-space 3D Morse ellipsoid hit targets & draw hover callout when active
-      screenMorseHits3D = [];
-      if (nodalData && nodalData.has_phases && st.showMorseCapsules && decodedMeshes.morseList) {
-        const mList = decodedMeshes.morseList;
-        const hitSig = Math.max(0.10, Math.min(3.0, Number(st.morseMahalSigma ?? 1.0) || 1.0));
-        for (let mi = 0; mi < mList.length; mi++) {
-          const mc = mList[mi];
-          if (Math.abs(Number(mc.re_val) || 0.0) < antinodeStats.tau - 1e-7) continue;
-          const pos = mc.pos_g;
-          if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
-          const prM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom);
-          if (!prM[4]) continue;
-          const sMaj = (Array.isArray(mc.semi_1sigma_g) && mc.semi_1sigma_g.length === 3)
-            ? Number(mc.semi_1sigma_g[0])
-            : Math.max(1e-5, Number(mc.radius_g) || 0.004);
-          const rG = hitSig * Math.max(1e-5, sMaj || 0.004);
-          const rPx = Math.max(8.5, Math.min(32.0, rG * invScale * Rpx * zoom * prM[3] + 4.0));
-          screenMorseHits3D.push({ morse: mc, x: prM[0], y: prM[1], r: rPx, z: prM[2] });
-        }
-        screenMorseHits3D.sort((a, b) => a.z - b.z);
-      }
-
-      // 4. Reciprocal lattice basis axes {a*, b*, c*} through origin
-      if (ub) {
-        const axisCols = ["#f87171", "#4ade80", "#60a5fa"];
-        const axisNames = ["a⋆", "b⋆", "c⋆"];
-        const pOrig = projectPoint3D([0, 0, 0], Rtot, center, invScale, cx, cy, Rpx, zoom);
-        ctx.save();
-        for (let d = 0; d < 3; d++) {
-          const axVec = [ub[0][d], ub[1][d], ub[2][d]];
-          const axNorm = Math.hypot(axVec[0], axVec[1], axVec[2]) || 1.0;
-          const lenG = Math.min(sceneR * 0.85, Math.max(axNorm * 2.0, sceneR * 0.35));
-          const tip = [(axVec[0] / axNorm) * lenG, (axVec[1] / axNorm) * lenG, (axVec[2] / axNorm) * lenG];
-          const pTip = projectPoint3D(tip, Rtot, center, invScale, cx, cy, Rpx, zoom);
-          ctx.beginPath();
-          ctx.moveTo(pOrig[0], pOrig[1]);
-          ctx.lineTo(pTip[0], pTip[1]);
-          ctx.strokeStyle = axisCols[d];
-          ctx.lineWidth = 1.8;
-          ctx.stroke();
-          ctx.font = isExp ? "bold 10.5px monospace" : "bold 9px monospace";
-          ctx.fillStyle = axisCols[d];
-          ctx.fillText(axisNames[d], pTip[0] + 4, pTip[1] - 3);
-        }
-        ctx.restore();
-      }
-
-      // 5. 3D Bragg Reflections at G = UB * hkl (depth-sorted, interactive hover/click!)
       screenPeakHits3D = [];
+      const backSpotList = [];
+      const frontSpotList = [];
       if (ub) {
-        const lodState = deps.getWulffVisiblePool(w, h);
-        const peaks = lodState.visiblePeaks || [];
+        const peaks = (typeof deps.getRecip3DPeakPool === "function")
+          ? (deps.getRecip3DPeakPool() || [])
+          : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
         const drawList = [];
-        const maxClipR = Math.max(sceneR * 1.45, liveRoi.radiusG * 1.35);
         for (let i = 0; i < peaks.length; i++) {
           const p = peaks[i];
-          if (!Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+          if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
           const gx = ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2];
           const gy = ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2];
           const gz = ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2];
-          const distC = Math.hypot(gx - center[0], gy - center[1], gz - center[2]);
           const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
-          if (distC > maxClipR && !isFocus) continue;
-          const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom);
-          if (pr[4]) {
-            drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus });
+          const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+          if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
+            const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
+            const mHit = morseThresh3D ? getPeakMorseMatch(p.hkl, morseThresh3D) : null;
+            drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel: false, inRoi, mHit });
           }
           if (st.showWulffFriedel) {
-            const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom);
-            const distCF = Math.hypot(-gx - center[0], -gy - center[1], -gz - center[2]);
-            if (distCF <= maxClipR && prF[4]) {
-              drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true });
+            const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+            if (prF[4] && prF[0] >= -20 && prF[0] <= w + 20 && prF[1] >= -20 && prF[1] <= h + 20) {
+              const inRoiF = pointInsideLiveRoi([-gx, -gy, -gz], liveRoi);
+              drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true, inRoi: inRoiF, mHit: null });
             }
           }
         }
-        const morseThresh3D = (nodalData && nodalData.has_phases && st.showMorseCapsules)
-          ? resolveDetectorMorseThreshold()
-          : null;
         drawList.sort((a, b) => a.z - b.z);
-        ctx.save();
         for (let i = 0; i < drawList.length; i++) {
           const it = drawList[i];
-          if (it.x < -20 || it.x > w + 20 || it.y < -20 || it.y > h + 20) continue;
-          const rBase = (isExp ? 3.5 : 2.7) * Math.max(0.65, Math.min(1.55, it.sc));
+          if (!it.isFriedel) {
+            const rBase = (isExp ? 3.5 : 2.7) * Math.max(0.58, Math.min(1.55, it.sc));
+            const rad = it.isFocus ? rBase + 2.4 : rBase;
+            screenPeakHits3D.push({ peak: it.p, x: it.x, y: it.y, r: Math.max(7.5, rad + 3.5), z: it.z });
+          }
+          if (it.z < -0.20 && !it.isFocus && !it.mHit && !it.inRoi) {
+            backSpotList.push(it);
+          } else {
+            frontSpotList.push(it);
+          }
+        }
+      }
+
+      function renderSpotBatch(spotBatch) {
+        if (spotBatch.length === 0) return;
+        ctx.save();
+        for (let i = 0; i < spotBatch.length; i++) {
+          const it = spotBatch[i];
+          const rBase = (isExp ? 3.5 : 2.7) * Math.max(0.58, Math.min(1.55, it.sc));
           const rad = it.isFocus ? rBase + 2.4 : (it.isFriedel ? rBase * 0.78 : rBase);
           const col = deps.getWulffPeakColor(it.p);
-          const mHit = (!it.isFriedel && morseThresh3D) ? getPeakMorseMatch(it.p.hkl, morseThresh3D) : null;
+          const mHit = it.mHit;
           if (mHit) {
             // Cyan/blue 3D tether from true Morse extremum G* to matched Bragg reflection G_hkl
             if (Array.isArray(mHit.morse.hkl_cont) && mHit.morse.hkl_cont.length === 3) {
@@ -4609,7 +4615,7 @@ def get_nodal_surfaces_js() -> str:
               const gsx = ub[0][0] * hc[0] + ub[0][1] * hc[1] + ub[0][2] * hc[2];
               const gsy = ub[1][0] * hc[0] + ub[1][1] * hc[1] + ub[1][2] * hc[2];
               const gsz = ub[2][0] * hc[0] + ub[2][1] * hc[1] + ub[2][2] * hc[2];
-              const prStar = projectPoint3D([gsx, gsy, gsz], Rtot, center, invScale, cx, cy, Rpx, zoom);
+              const prStar = projectPoint3D([gsx, gsy, gsz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
               if (prStar[4] && Math.hypot(prStar[0] - it.x, prStar[1] - it.y) >= 1.5) {
                 ctx.beginPath();
                 ctx.moveTo(prStar[0], prStar[1]);
@@ -4630,17 +4636,16 @@ def get_nodal_surfaces_js() -> str:
             ctx.lineWidth = isExp ? 1.8 : 1.4;
             ctx.stroke();
           }
+          const depth01 = Math.max(0.0, Math.min(1.0, 0.5 + 0.5 * (it.z / camParams.zSpan)));
+          const normalAlpha = (it.inRoi || mHit) ? 0.90 : (0.50 + 0.34 * depth01);
           ctx.beginPath();
           ctx.arc(it.x, it.y, rad, 0, Math.PI * 2);
           ctx.fillStyle = col;
-          ctx.globalAlpha = it.isFocus ? 1.0 : (it.isFriedel ? 0.42 : 0.88);
+          ctx.globalAlpha = it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha);
           ctx.fill();
-          ctx.lineWidth = it.isFocus ? 1.8 : 0.8;
-          ctx.strokeStyle = it.isFocus ? "#ffffff" : "rgba(7, 9, 19, 0.85)";
+          ctx.lineWidth = it.isFocus ? 1.8 : 0.75;
+          ctx.strokeStyle = it.isFocus ? "#ffffff" : "rgba(7, 9, 19, 0.82)";
           ctx.stroke();
-          if (!it.isFriedel) {
-            screenPeakHits3D.push({ peak: it.p, x: it.x, y: it.y, r: Math.max(8.0, rad + 4.0), z: it.z });
-          }
           if (it.isFocus && Array.isArray(it.p.hkl)) {
             ctx.globalAlpha = 1.0;
             const lbl = `(${it.p.hkl.join(",")})`;
@@ -4654,6 +4659,62 @@ def get_nodal_surfaces_js() -> str:
         ctx.globalAlpha = 1.0;
         ctx.restore();
       }
+
+      // 3a. Background Bragg reflections behind the ROI
+      renderSpotBatch(backSpotList);
+
+      // 3b. Depth-buffered Two-color 2D Nodal Surfaces (Re=0 Cyan & Im=0 Coral / Antinodes) + 1D Vortices + 3D Morse Ellipsoids
+      renderSurfacesAndVortices3D(ctx, w, h, dpr, Rtot, center, invScale, Rpx, zoom, liveRoi, isExp, antinodeStats);
+
+      // Record screen-space 3D Morse ellipsoid hit targets & draw hover callout when active
+      screenMorseHits3D = [];
+      if (nodalData && nodalData.has_phases && st.showMorseCapsules && decodedMeshes.morseList) {
+        const mList = decodedMeshes.morseList;
+        const hitSig = Math.max(0.10, Math.min(3.0, Number(st.morseMahalSigma ?? 1.0) || 1.0));
+        for (let mi = 0; mi < mList.length; mi++) {
+          const mc = mList[mi];
+          if (Math.abs(Number(mc.re_val) || 0.0) < antinodeStats.tau - 1e-7) continue;
+          const pos = mc.pos_g;
+          if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
+          const prM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+          if (!prM[4]) continue;
+          const sMaj = (Array.isArray(mc.semi_1sigma_g) && mc.semi_1sigma_g.length === 3)
+            ? Number(mc.semi_1sigma_g[0])
+            : Math.max(1e-5, Number(mc.radius_g) || 0.004);
+          const rG = hitSig * Math.max(1e-5, sMaj || 0.004);
+          const rPx = Math.max(8.5, Math.min(32.0, rG * invScale * Rpx * zoom * prM[3] + 4.0));
+          screenMorseHits3D.push({ morse: mc, x: prM[0], y: prM[1], r: rPx, z: prM[2] });
+        }
+        screenMorseHits3D.sort((a, b) => a.z - b.z);
+      }
+
+      // 4. Reciprocal lattice basis axes {a*, b*, c*} through origin
+      if (ub) {
+        const axisCols = ["#f87171", "#4ade80", "#60a5fa"];
+        const axisNames = ["a⋆", "b⋆", "c⋆"];
+        const pOrig = projectPoint3D([0, 0, 0], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+        ctx.save();
+        for (let d = 0; d < 3; d++) {
+          const axVec = [ub[0][d], ub[1][d], ub[2][d]];
+          const axNorm = Math.hypot(axVec[0], axVec[1], axVec[2]) || 1.0;
+          const lenG = Math.min(sceneR * 0.85, Math.max(axNorm * 2.0, sceneR * 0.35));
+          const tip = [(axVec[0] / axNorm) * lenG, (axVec[1] / axNorm) * lenG, (axVec[2] / axNorm) * lenG];
+          const pTip = projectPoint3D(tip, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+          ctx.beginPath();
+          ctx.moveTo(pOrig[0], pOrig[1]);
+          ctx.lineTo(pTip[0], pTip[1]);
+          ctx.strokeStyle = axisCols[d];
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          ctx.font = isExp ? "bold 10.5px monospace" : "bold 9px monospace";
+          ctx.fillStyle = axisCols[d];
+          ctx.fillText(axisNames[d], pTip[0] + 4, pTip[1] - 3);
+        }
+        ctx.restore();
+      }
+
+      // 5. ROI & foreground 3D Bragg reflections (depth-sorted, interactive hover/click!)
+      renderSpotBatch(frontSpotList);
 
       // 6. Legend & Status Pill Overlay in 3D View
       ctx.save();
@@ -5562,8 +5623,8 @@ def get_nodal_surfaces_js() -> str:
       const bounds = get3DSceneBounds(curRoi);
       const Rpx = Math.min(cw, ch) * 0.41;
       const zoom = get3DZoom();
-      const D = 2.8;
-      const persp0 = Math.sqrt(D * D - 1.0) / D;
+      const camP = compute3DCamParams(bounds.center, 1.0 / bounds.radius);
+      const persp0 = camP.kD / camP.camDist;
       const pxPerNorm = Math.max(12.0, Rpx * zoom * persp0);
       const dCamX = -dx / pxPerNorm;
       const dCamY = dy / pxPerNorm;
@@ -5723,6 +5784,7 @@ def get_nodal_surfaces_js() -> str:
       setNodalData,
       hasPhases: () => Boolean(nodalData && nodalData.has_phases),
       invalidate3D: () => { last3DRenderSig = ""; },
+      get3DSceneBounds,
       resolveLiveRoi,
       applyCachedHeterodyneMode,
       onLiveRoiChanged,

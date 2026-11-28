@@ -24392,6 +24392,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         projectToWulff,
         getColorCrossover,
         getActiveZoneObjects: () => getActiveZoneObjectsCached(),
+        getRecip3DPeakPool: () => getWulffPoolCache().uniquePeaks,
         getWulffVisiblePool: () => getWulffLodState(Boolean(state.wulffExpanded)),
         getWulffPeakColor: (p) => peakStrokeColor(p, 0.92),
         isSameReflection,
@@ -25758,7 +25759,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
       if (state.stereoViewMode === "recip3d") {{
         const cur3d = Number.isFinite(state.recip3dZoom) && state.recip3dZoom > 0 ? state.recip3dZoom : 1.0;
-        state.recip3dZoom = Math.max(0.35, Math.min(3.6, cur3d * factor));
+        state.recip3dZoom = Math.max(0.15, Math.min(6.0, cur3d * factor));
       }} else {{
         const curW = Number.isFinite(state.wulffZoom) && state.wulffZoom > 0 ? state.wulffZoom : 1.0;
         state.wulffZoom = Math.max(0.6, Math.min(10.0, curW * factor));

@@ -2073,3 +2073,108 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
     assert t_out["hitOnEllId"] == 77
     assert t_out["hitOnPeakId"] == 77
     assert t_out["hitFarAwayId"] is None
+
+
+def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
+    """With phased MTZ loaded (ROI-anchored view scale), all valid d>=d_min peaks in the window render unclipped across full depth."""
+    if shutil.which("node") is None:
+        return
+
+    js_driver = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    const arcsDrawn = [];
+    const mockCtx = {{
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}},
+      arc(x, y, r) {{ arcsDrawn.push({{ x, y, r }}); }},
+      ellipse() {{}}, fillRect() {{}}, strokeRect() {{}}, roundRect() {{}},
+      clip() {{}}, setLineDash() {{}}, fillText() {{}}, drawImage() {{}},
+      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
+      stroke() {{}}, fill() {{}},
+      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+    }};
+    const mockCanvas = {{
+      width: 500, height: 500,
+      getBoundingClientRect: () => ({{ width: 500, height: 500 }}),
+      getContext: () => mockCtx,
+    }};
+    // Large unit cell (a* = 0.025 Å^-1) with d_min = 1.6 Å (invDmin = 0.625 Å^-1 = 25 * a*!)
+    // Local ROI radius is only 2.5 * a* = 0.0625 Å^-1 (sceneR = 3.5 * a* = 0.0875 Å^-1).
+    // Peaks at (0, 0, +20) [front of sphere, pz = +5.7 * sceneR!], (0, 0, -20) [back of sphere, pz = -5.7 * sceneR!],
+    // and co-directional Laue harmonics (1, 1, 5) & (2, 2, 10) must ALL render inside the 500x500 window without clipping!
+    const ub = [[0.025, 0, 0], [0, 0.025, 0], [0, 0, 0.025]];
+    const peaks = [
+      {{ id: 101, hkl: [1, 0, 0] }},      // inside ROI
+      {{ id: 102, hkl: [1, 0, 20] }},     // far in FRONT of ROI (previously clipped by D=2.8 AND distC > maxClipR!)
+      {{ id: 103, hkl: [-1, 0, -20] }},   // far BEHIND ROI (previously clipped by distC > maxClipR!)
+      {{ id: 104, hkl: [1, 1, 6] }},      // harmonic 1 outside ROI
+      {{ id: 105, hkl: [2, 2, 12] }},     // harmonic 2 co-directional with 104 (previously thinned by 2D Wulff LOD!)
+    ];
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      wulffYawDeg: 0.0, wulffPitchDeg: 0.0, recip3dZoom: 1.0, wulffExpanded: true,
+      showWulffFriedel: false, showZoneArcs: false,
+      showNodalSurfacesRe: false, showNodalSurfacesIm: false,
+      showPhaseVortices: false, showAntinodes: false, showMorseCapsules: false,
+      nodalRoiMode: "origin", nodalRoiRadiusMult: 2.5,
+      dMin: 1.6, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
+    }};
+    const phasedNd = {{
+      has_phases: true,
+      d_min: 1.6,
+      roi: {{ mode: "origin", center_g: [0, 0, 0], radius_g: 0.0625, mean_g_star: 0.025 }},
+      brick: {{ center_g: [0, 0, 0], radius_g: 0.0625, mean_g_star: 0.025 }},
+      antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i),
+      morse_maxima: [],
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: phasedNd,
+      state,
+      mat3Mul: (A, B) => A.map((r) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[40,0,0],[0,40,0],[0,0,40]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => ub,
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [],
+      projectRayToDetectorWithGap: () => ({{ onPanel: false }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: () => [0, 0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover: () => 0.38,
+      getActiveZoneObjects: () => [],
+      getRecip3DPeakPool: () => peaks,
+      getWulffVisiblePool: () => ({{ visiblePeaks: [peaks[0]] }}), // deliberately thinned to prove getRecip3DPeakPool is used!
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    // Hit-test every single reflection on the 500x500 canvas!
+    const foundIds = new Set();
+    for (const a of arcsDrawn) {{
+      const pHit = ctrl.findNearestPeak3D(a.x, a.y);
+      if (pHit) foundIds.add(pHit.id);
+    }}
+    const bounds = ctrl.get3DSceneBounds();
+    console.log(JSON.stringify({{
+      foundIds: Array.from(foundIds).sort((a, b) => a - b),
+      sceneRadius: bounds.radius,
+      invDmin: bounds.invDmin,
+    }}));
+    """
+    js_file = tmp_path / "run_recip3d_unclipped.js"
+    js_file.write_text(js_driver, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_file)], capture_output=True, text=True, check=True
+    )
+    out = json.loads(proc.stdout.strip())
+    # Scene scale remains anchored to ROI (~0.0875 Å^-1 << invDmin = 0.625 Å^-1),
+    # yet ALL 5 reflections across the full [-20, +20] depth range and Laue harmonics render unclipped!
+    assert np.isclose(out["sceneRadius"], 0.0875, rtol=1e-4)
+    assert out["sceneRadius"] < out["invDmin"] * 0.20
+    assert out["foundIds"] == [101, 102, 103, 104, 105]
