@@ -1156,9 +1156,9 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     ub_id = np.diag([0.1, 0.1, 0.1])
     grid = np.linspace(-3.0, 3.0, 41)
     hh, kk, ll = np.meshgrid(grid, grid, grid, indexing="ij")
-    # Positive elongated ridge maximum at hkl = (1.18, -0.72, 0.44), soft along h-axis (curvature 1.0 vs 6.0 transverse)
+    # Positive triaxial ridge maximum at hkl = (1.18, -0.72, 0.44), distinct curvatures along h (1.0), k (3.0), l (7.0)
     pos_peak = 120.0 * np.exp(
-        -(0.5 * (hh - 1.18) ** 2 + 3.0 * (kk + 0.72) ** 2 + 3.0 * (ll - 0.44) ** 2)
+        -(0.5 * (hh - 1.18) ** 2 + 1.5 * (kk + 0.72) ** 2 + 3.5 * (ll - 0.44) ** 2)
     )
     # Negative isotropic antinode (maximum of -Re W) at hkl = (-1.35, 0.88, -0.55)
     neg_peak = -95.0 * np.exp(
@@ -1187,13 +1187,21 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     # Sub-voxel refinement recovers true critical coordinates accurately
     assert np.allclose(pos_ext[0]["hkl_cont"], [1.18, -0.72, 0.44], atol=0.05)
     assert np.allclose(neg_ext[0]["hkl_cont"], [-1.35, 0.88, -0.55], atol=0.05)
-    # Anisotropic positive ridge aligns capsule axis with +h (softest curvature) and has half_len_g > 0
+    # Triaxial positive extremum provides right-handed orthonormal axes_g and ordered 1σ semi-axes s0 > s1 > s2
+    axes_pos = np.asarray(pos_ext[0]["axes_g"], dtype=np.float64)
+    semi_pos = np.asarray(pos_ext[0]["semi_1sigma_g"], dtype=np.float64)
+    assert axes_pos.shape == (3, 3)
+    assert np.allclose(axes_pos @ axes_pos.T, np.eye(3), atol=1e-5)
+    assert np.isclose(np.linalg.det(axes_pos), 1.0, atol=1e-5)
+    assert semi_pos[0] > semi_pos[1] * 1.25 > semi_pos[2] * 1.25 > 0.0
     assert abs(pos_ext[0]["axis_g"][0]) > 0.96
     assert pos_ext[0]["aspect"] > 1.8
     assert pos_ext[0]["half_len_g"] > 0.0
-    # Isotropic negative antinode has aspect ~ 1.0 -> compact spherical capsule (half_len_g ~ 0)
+    # Isotropic negative antinode has all three 1σ semi-axes nearly equal (s0 ≈ s1 ≈ s2)
+    semi_neg = np.asarray(neg_ext[0]["semi_1sigma_g"], dtype=np.float64)
+    assert semi_neg[0] / semi_neg[2] < 1.08
     assert neg_ext[0]["aspect"] < 1.08
-    assert neg_ext[0]["half_len_g"] < 1e-3
+    assert neg_ext[0]["half_len_g"] / neg_ext[0]["radius_g"] < 0.08
     # Saddle around (0, 1.8, 0) must be rejected by strict Hessian definiteness
     for e in extrema:
         assert (
@@ -1381,8 +1389,9 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     ctrl.render3DReciprocalView(mockCanvas, true);
     const fillsImOff100 = fillCalls;
 
-    // Verify Morse capsule hover callout renders cleanly
+    // Verify Morse ellipsoid hover callout + HUD pill ("ellipsoids • dM≤...σ") render cleanly
     state.showMorseCapsules = true;
+    state.morseMahalSigma = 1.65;
     const topM = {json.dumps(nd["morse_maxima"][0])};
     ctrl.setHoveredMorse(topM);
     textsDrawn.length = 0;
@@ -1440,6 +1449,7 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert not any("Im[" in t for t in out["textsImOff80"])
     assert out["strokesAt80"] > 0
     assert any("∇Re=0" in t for t in out["textsAfterHover"])
+    assert any("ellipsoids • dM≤1.65σ" in t for t in out["textsAfterHover"])
 
 
 def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
@@ -1884,3 +1894,182 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
     assert out["roiInvariant"] is True
     assert out["strokeCalls"] > 0
     assert out["hitMatches"] is True
+
+    # 3. Verify true G*-centered 2D triaxial covariance ellipse + cyan/blue (#00e5ff) tether handle
+    #    under an active cylindrical Laue detector raycast (non-empty panels, off-peak G* != G_hkl).
+    js_tether = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    const strokes = [];
+    const ellipses = [];
+    let curPath = [];
+    const mockCtx = {{
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{ curPath = []; }},
+      closePath() {{}},
+      moveTo(x, y) {{ curPath.push(["M", x, y]); }},
+      lineTo(x, y) {{ curPath.push(["L", x, y]); }},
+      arc(x, y, r) {{ curPath.push(["A", x, y, r]); }},
+      ellipse(cx, cy, rMaj, rMin, theta) {{
+        ellipses.push({{ cx, cy, rMaj, rMin, theta }});
+        curPath.push(["E", cx, cy, rMaj, rMin, theta]);
+      }},
+      setLineDash() {{}},
+      stroke() {{ strokes.push({{ color: String(this.strokeStyle), width: this.lineWidth, path: curPath.slice() }}); }},
+      fill() {{}},
+    }};
+    const ubMat = [[0.08, 0.0, 0.0], [0.0, 0.08, 0.0], [0.0, 0.0, 0.06]];
+    function projectG(hkl) {{
+      const gx = ubMat[0][0] * hkl[0], gy = ubMat[1][1] * hkl[1], gz = ubMat[2][2] * hkl[2];
+      const gn = Math.hypot(gx, gy, gz);
+      const sinTh = -gz / gn;
+      const kfx = 2 * sinTh * gx / gn;
+      const kfy = 2 * sinTh * gy / gn;
+      const kfz = 1 + 2 * sinTh * gz / gn;
+      const kfn = Math.hypot(kfx, kfy, kfz);
+      return {{
+        det_x: Math.atan2(kfx / kfn, kfz / kfn) * (180 / Math.PI),
+        det_y: kfy / kfn,
+      }};
+    }}
+    // Continuous Morse extremum G* displaced transversely from Bragg peak (4, 2, -5) by (+0.26, -0.18, 0.0)
+    const hPeak = [4, 2, -5];
+    const hStar = [4.26, 1.82, -5.00];
+    const pkDet = projectG(hPeak);
+    const starDet = projectG(hStar);
+
+    // Build 1-row 15-float detector_morse_b64 record with genuinely triaxial precision P_h = diag(5.5, 13.0, 26.0)
+    const row = new Float32Array([
+      hStar[0], hStar[1], hStar[2],
+      42.0, 0.0,
+      5.5, 13.0, 26.0, 0.0, 0.0, 0.0,
+      1.0, 0.0, 0.0,
+      2.6,
+    ]);
+    const b64 = Buffer.from(row.buffer).toString("base64");
+    const synNd = {{
+      has_phases: true,
+      d_min: 1.6,
+      antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
+      detector_antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
+      morse_maxima: [],
+      detector_morse_count: 1,
+      detector_morse_b64: b64,
+    }};
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      showAntinodes: true, showMorseCapsules: true,
+      antinodePercentile: 0.50, morseMahalSigma: 1.00,
+      dMin: 1.6, lamMin: 0.5, lamMax: 10.0, activeZones: new Set(),
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: synNd,
+      state,
+      mat3Mul: (A, B) => A.map((r) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[12.5,0,0],[0,12.5,0],[0,0,16.6667]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => ubMat,
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [{{ bank: 0 }}],
+      projectRayToDetectorWithGap: (kf) => ({{
+        onPanel: true,
+        visible: true,
+        bank: 0,
+        det_x: Math.atan2(kf[0], kf[2]) * (180 / Math.PI),
+        det_y: kf[1],
+        det_el: Math.asin(Math.max(-1, Math.min(1, kf[1]))) * (180 / Math.PI),
+      }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: (az, y) => [-550 + az * 12.0, 380 - y * 600.0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover: () => 0.38,
+      getActiveZoneObjects: () => [],
+      getWulffVisiblePool: () => ({{ visiblePeaks: [] }}),
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+
+    const peakObj = {{ id: 77, hkl: hPeak, det_x: pkDet.det_x, det_y: pkDet.det_y, det_el: 0.0 }};
+    const opts = {{
+      peaks: [peakObj],
+      affScaleX: 12.0,
+      affOffsetX: -550.0,
+      affScaleY: -600.0,
+      affOffsetY: 380.0,
+      baseR: 3.5,
+      getPeakVert: (p) => p.det_y,
+      isPeakHighlighted: () => false,
+    }};
+
+    state.morseMahalSigma = 1.00;
+    ellipses.length = 0; strokes.length = 0;
+    const nAt1 = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, opts);
+    const ell1 = ellipses[0];
+    const cyanTethers = strokes.filter((s) => s.color === "#00e5ff" && s.path.length === 2 && s.path[0][0] === "M" && s.path[1][0] === "L");
+
+    const xStarExp = 12.0 * starDet.det_x - 550.0;
+    const yStarExp = -600.0 * starDet.det_y + 380.0;
+    const xPeakExp = 12.0 * pkDet.det_x - 550.0;
+    const yPeakExp = -600.0 * pkDet.det_y + 380.0;
+
+    const hitOnEll = ctrl.findNearestDetectorMorsePeak(xStarExp, yStarExp);
+    const hitOnPeak = ctrl.findNearestDetectorMorsePeak(xPeakExp, yPeakExp);
+    const hitFarAway = ctrl.findNearestDetectorMorsePeak(50.0, 50.0);
+
+    // Increase σ to 2.0 -> 2D covariance ellipse scales up directly with σ!
+    state.morseMahalSigma = 2.00;
+    ellipses.length = 0;
+    ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, opts);
+    const ell2 = ellipses[0];
+
+    console.log(JSON.stringify({{
+      nAt1,
+      ell1, ell2,
+      xStarExp, yStarExp, xPeakExp, yPeakExp,
+      tetherCount: cyanTethers.length,
+      tetherStart: cyanTethers[0] ? cyanTethers[0].path[0] : null,
+      tetherEnd: cyanTethers[0] ? cyanTethers[0].path[1] : null,
+      hitOnEllId: hitOnEll ? hitOnEll.id : null,
+      hitOnPeakId: hitOnPeak ? hitOnPeak.id : null,
+      hitFarAwayId: hitFarAway ? hitFarAway.id : null,
+    }}));
+    """
+    js_tether_file = tmp_path / "run_det_tether.js"
+    js_tether_file.write_text(js_tether, encoding="utf-8")
+    proc_t = subprocess.run(
+        ["node", str(js_tether_file)], capture_output=True, text=True, check=True
+    )
+    t_out = json.loads(proc_t.stdout.strip())
+    assert t_out["nAt1"] == 1
+    # Separation between peak centroid and true G* is substantial (> 15 px), and ellipse is centered on G*!
+    sep_px = float(
+        np.hypot(
+            t_out["xStarExp"] - t_out["xPeakExp"],
+            t_out["yStarExp"] - t_out["yPeakExp"],
+        )
+    )
+    assert sep_px > 15.0
+    assert abs(t_out["ell1"]["cx"] - t_out["xStarExp"]) < 1e-4
+    assert abs(t_out["ell1"]["cy"] - t_out["yStarExp"]) < 1e-4
+    assert t_out["ell1"]["rMaj"] > t_out["ell1"]["rMin"] * 1.15
+    # Doubling σ doubles the projected 2D covariance ellipse radii!
+    assert np.isclose(t_out["ell2"]["rMaj"] / t_out["ell1"]["rMaj"], 2.0, rtol=0.05)
+    assert np.isclose(t_out["ell2"]["rMin"] / t_out["ell1"]["rMin"], 2.0, rtol=0.05)
+    # Cyan/blue tether connects G* ellipse center directly to Bragg peak centroid
+    assert t_out["tetherCount"] >= 1
+    assert abs(t_out["tetherStart"][1] - t_out["xStarExp"]) < 1e-4
+    assert abs(t_out["tetherStart"][2] - t_out["yStarExp"]) < 1e-4
+    assert abs(t_out["tetherEnd"][1] - t_out["xPeakExp"]) < 1e-4
+    assert abs(t_out["tetherEnd"][2] - t_out["yPeakExp"]) < 1e-4
+    # Both the G* ellipse and the peak centroid handle select peak #77; distant click misses
+    assert t_out["hitOnEllId"] == 77
+    assert t_out["hitOnPeakId"] == 77
+    assert t_out["hitFarAwayId"] is None

@@ -1174,23 +1174,33 @@ def extract_morse_maxima_3d(
     m_g = np.einsum("ai,nij,bj->nab", ub_inv_t, m_h, ub_inv)
     m_g = 0.5 * (m_g + np.swapaxes(m_g, -1, -2))
     kap, vecs = np.linalg.eigh(m_g)
-    axis_g_all = vecs[:, :, 0]
-    ax_norms = np.linalg.norm(axis_g_all, axis=1)
-    valid_ax = ax_norms > 1e-12
-    axis_g_all[valid_ax] /= ax_norms[valid_ax, None]
-    axis_g_all[~valid_ax] = np.array([0.0, 0.0, 1.0])
 
-    kap_soft = np.maximum(kap[:, 0], 1e-12)
-    kap_perp = np.sqrt(np.maximum(kap[:, 1], 1e-12) * np.maximum(kap[:, 2], 1e-12))
-    r_raw = np.sqrt(2.0 * 0.12 * abs_u / kap_perp)
-    a_raw = np.sqrt(2.0 * 0.12 * abs_u / kap_soft)
-    aspect_all = np.clip(a_raw / np.maximum(r_raw, 1e-9), 1.0, 3.2)
-    r_cap_all = np.clip(r_raw, 0.046 * g_scale, 0.112 * g_scale)
-    half_len_all = np.clip(r_cap_all * (aspect_all - 1.0), 0.0, 0.21 * g_scale)
+    # Exact 1σ principal semi-axes s_m = sqrt(|u_*| / kap_m) in sample reciprocal space (Å^-1),
+    # ordered s0 >= s1 >= s2 along eigenvectors vecs[:, :, 0..2], with gentle near-saddle bounds.
+    s2_raw = np.sqrt(abs_u / np.maximum(kap[:, 2], 1e-12))
+    s1_raw = np.sqrt(abs_u / np.maximum(kap[:, 1], 1e-12))
+    s0_raw = np.sqrt(abs_u / np.maximum(kap[:, 0], 1e-12))
+    s2_all = np.clip(s2_raw, 0.035 * g_scale, 0.95 * g_scale)
+    s1_all = np.clip(s1_raw, s2_all, np.minimum(1.10 * g_scale, 3.8 * s2_all))
+    s0_all = np.clip(s0_raw, s1_all, np.minimum(1.25 * g_scale, 4.2 * s2_all))
+
+    r_perp_all = np.sqrt(s1_all * s2_all)
+    aspect_all = np.clip(s0_all / np.maximum(r_perp_all, 1e-9), 1.0, 4.2)
+    r_cap_all = r_perp_all
+    half_len_all = np.maximum(0.0, s0_all - r_perp_all)
     dhkl_all = np.linalg.norm(
         h_star - nearest_hkl_arr.astype(np.float64),
         axis=1,
     )
+
+    def _canonical_sign(v: np.ndarray) -> np.ndarray:
+        out = v.copy()
+        for comp in out:
+            if abs(float(comp)) > 1e-6:
+                if comp < 0.0:
+                    out = -out
+                break
+        return out
 
     order = np.argsort(-abs_u)
     kept: list[dict[str, Any]] = []
@@ -1216,12 +1226,29 @@ def extract_morse_maxima_3d(
             continue
         vox_buckets.setdefault(bk, []).append(vp)
 
-        ax_v = axis_g_all[idx].copy()
-        for comp in ax_v:
-            if abs(float(comp)) > 1e-6:
-                if comp < 0.0:
-                    ax_v = -ax_v
-                break
+        v0 = vecs[idx, :, 0].copy()
+        n0 = float(np.linalg.norm(v0))
+        v0 = v0 / n0 if n0 > 1e-12 else np.array([1.0, 0.0, 0.0])
+        v0 = _canonical_sign(v0)
+
+        v1 = vecs[idx, :, 1].copy()
+        v1 = v1 - float(np.dot(v1, v0)) * v0
+        n1 = float(np.linalg.norm(v1))
+        if n1 > 1e-12:
+            v1 = v1 / n1
+        else:
+            ref = (
+                np.array([0.0, 1.0, 0.0])
+                if abs(float(v0[1])) < 0.85
+                else np.array([1.0, 0.0, 0.0])
+            )
+            v1 = ref - float(np.dot(ref, v0)) * v0
+            v1 = v1 / max(float(np.linalg.norm(v1)), 1e-12)
+        v1 = _canonical_sign(v1)
+        v2 = np.cross(v0, v1)
+        n2 = float(np.linalg.norm(v2))
+        v2 = v2 / n2 if n2 > 1e-12 else np.array([0.0, 0.0, 1.0])
+
         ph = prec_h[idx]
         kept.append(
             {
@@ -1242,7 +1269,17 @@ def extract_morse_maxima_3d(
                     float(f"{ph[0, 2]:.6g}"),
                     float(f"{ph[1, 2]:.6g}"),
                 ],
-                "axis_g": [round(float(x), 5) for x in ax_v],
+                "axis_g": [round(float(x), 5) for x in v0],
+                "axes_g": [
+                    [round(float(x), 5) for x in v0],
+                    [round(float(x), 5) for x in v1],
+                    [round(float(x), 5) for x in v2],
+                ],
+                "semi_1sigma_g": [
+                    round(float(s0_all[idx]), 5),
+                    round(float(s1_all[idx]), 5),
+                    round(float(s2_all[idx]), 5),
+                ],
                 "radius_g": round(float(r_cap_all[idx]), 5),
                 "half_len_g": round(float(half_len_all[idx]), 5),
                 "aspect": round(float(aspect_all[idx]), 3),
@@ -2232,6 +2269,7 @@ def get_nodal_surfaces_js() -> str:
     let decodedCacheSig = "";
     let decodedMeshes = { re: null, im: null, reBrick: null, antiPos: null, antiNeg: null, vortex: null, morsePos: null, morseNeg: null, morseList: [] };
     let antiMeshCacheSig = "";
+    let morseMeshCacheSig = "";
     let glCanvas = null;
     let gl = null;
     let glProg = null;
@@ -2781,24 +2819,135 @@ def get_nodal_surfaces_js() -> str:
       };
     }
 
-    function buildMorseCapsuleMesh(caps) {
+    function traceEllipsePath(ctx, cx, cy, rMaj, rMin, theta) {
+      if (typeof ctx.ellipse === "function") {
+        ctx.ellipse(cx, cy, rMaj, rMin, theta, 0.0, Math.PI * 2.0);
+        return;
+      }
+      const cTh = Math.cos(theta);
+      const sTh = Math.sin(theta);
+      const nPts = 24;
+      for (let i = 0; i <= nPts; i++) {
+        const a = (2.0 * Math.PI * i) / nPts;
+        const ex = rMaj * Math.cos(a);
+        const ey = rMin * Math.sin(a);
+        const px = cx + ex * cTh - ey * sTh;
+        const py = cy + ex * sTh + ey * cTh;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+    }
+
+    // Invert symmetric 3x3 precision tensor P_h = [phh, pkk, pll, phk, phl, pkl] and transform
+    // to 1σ sample-reciprocal covariance Σ_G = UB * P_h^-1 * UB^T (Å^-2).
+    function computeSigmaGFromPrecH(ph, ub) {
+      if (!Array.isArray(ph) || ph.length < 6 || !Array.isArray(ub) || ub.length !== 3) return null;
+      const phh = Number(ph[0]) || 0.0;
+      const pkk = Number(ph[1]) || 0.0;
+      const pll = Number(ph[2]) || 0.0;
+      const phk = Number(ph[3]) || 0.0;
+      const phl = Number(ph[4]) || 0.0;
+      const pkl = Number(ph[5]) || 0.0;
+      if (!(phh > 1e-9 && pkk > 1e-9 && pll > 1e-9)) return null;
+      const c00 = pkk * pll - pkl * pkl;
+      const c11 = phh * pll - phl * phl;
+      const c22 = phh * pkk - phk * phk;
+      const c01 = phl * pkl - phk * pll;
+      const c02 = phk * pkl - pkk * phl;
+      const c12 = phk * phl - phh * pkl;
+      const det = phh * c00 + phk * c01 + phl * c02;
+      if (!(det > 1e-12 && c00 > 0.0 && c11 > 0.0 && c22 > 0.0)) return null;
+      const invDet = 1.0 / det;
+      const sh00 = c00 * invDet, sh11 = c11 * invDet, sh22 = c22 * invDet;
+      const sh01 = c01 * invDet, sh02 = c02 * invDet, sh12 = c12 * invDet;
+      const sh = [
+        [sh00, sh01, sh02],
+        [sh01, sh11, sh12],
+        [sh02, sh12, sh22],
+      ];
+      // tmp = UB * sh, sg = tmp * UB^T
+      const sg = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+      for (let i = 0; i < 3; i++) {
+        const t0 = ub[i][0] * sh[0][0] + ub[i][1] * sh[1][0] + ub[i][2] * sh[2][0];
+        const t1 = ub[i][0] * sh[0][1] + ub[i][1] * sh[1][1] + ub[i][2] * sh[2][1];
+        const t2 = ub[i][0] * sh[0][2] + ub[i][1] * sh[1][2] + ub[i][2] * sh[2][2];
+        for (let j = 0; j < 3; j++) {
+          sg[i][j] = t0 * ub[j][0] + t1 * ub[j][1] + t2 * ub[j][2];
+        }
+      }
+      return sg;
+    }
+
+    function resolveMorseTriaxialG(c) {
+      if (
+        c &&
+        Array.isArray(c.axes_g) && c.axes_g.length === 3 &&
+        Array.isArray(c.semi_1sigma_g) && c.semi_1sigma_g.length === 3
+      ) {
+        const a0 = c.axes_g[0], a1 = c.axes_g[1], a2 = c.axes_g[2];
+        const n0 = Math.hypot(a0[0], a0[1], a0[2]) || 1.0;
+        const v0 = [a0[0] / n0, a0[1] / n0, a0[2] / n0];
+        const n1 = Math.hypot(a1[0], a1[1], a1[2]) || 1.0;
+        const v1 = [a1[0] / n1, a1[1] / n1, a1[2] / n1];
+        // Enforce right-handed det([v0, v1, v2]) = +1 so v1 x v2 = v0 and v2 x v0 = v1
+        let v2x = v0[1] * v1[2] - v0[2] * v1[1];
+        let v2y = v0[2] * v1[0] - v0[0] * v1[2];
+        let v2z = v0[0] * v1[1] - v0[1] * v1[0];
+        const n2 = Math.hypot(v2x, v2y, v2z) || 1.0;
+        const v2 = [v2x / n2, v2y / n2, v2z / n2];
+        const s0 = Math.max(1e-5, Number(c.semi_1sigma_g[0]) || 0.006);
+        const s1 = Math.max(1e-5, Number(c.semi_1sigma_g[1]) || s0);
+        const s2 = Math.max(1e-5, Number(c.semi_1sigma_g[2]) || s1);
+        return { v0, v1, v2, s0, s1, s2 };
+      }
+      const rawAx = (c && c.axis_g) || [0, 0, 1];
+      const axNorm = Math.hypot(rawAx[0], rawAx[1], rawAx[2]) || 1.0;
+      const ax = rawAx[0] / axNorm, ay = rawAx[1] / axNorm, az = rawAx[2] / axNorm;
+      const refX = Math.abs(ax) < 0.85 ? 1.0 : 0.0;
+      const refY = Math.abs(ax) < 0.85 ? 0.0 : 1.0;
+      let ux = ay * 0.0 - az * refY;
+      let uy = az * refX - ax * 0.0;
+      let uz = ax * refY - ay * refX;
+      const un = Math.hypot(ux, uy, uz) || 1.0;
+      ux /= un; uy /= un; uz /= un;
+      const vx = ay * uz - az * uy;
+      const vy = az * ux - ax * uz;
+      const vz = ax * uy - ay * ux;
+      const r = Math.max(1e-5, Number(c && c.radius_g) || 0.004);
+      const L = Math.max(0.0, Number(c && c.half_len_g) || 0.0);
+      return {
+        v0: [ax, ay, az],
+        v1: [ux, uy, uz],
+        v2: [vx, vy, vz],
+        s0: r + L,
+        s1: r,
+        s2: r,
+      };
+    }
+
+    function buildMorseEllipsoidMesh(caps, sigmaVal) {
       if (!Array.isArray(caps) || caps.length === 0) {
-        return { nVerts: 0, nTris: 0, verts: new Float32Array(0), norms: new Float32Array(0), scalars: new Float32Array(0), faces: new Uint32Array(0) };
+        return {
+          nVerts: 0, nTris: 0,
+          centers: new Float32Array(0), offsets1Sigma: new Float32Array(0),
+          verts: new Float32Array(0), norms: new Float32Array(0),
+          scalars: new Float32Array(0), faces: new Uint32Array(0),
+          appliedSigma: 1.0,
+        };
       }
-      const nAz = 14;
-      const capSteps = 4;
-      let totalVerts = 0;
-      let totalTris = 0;
-      for (let ci = 0; ci < caps.length; ci++) {
-        const L = Math.max(0.0, Number(caps[ci].half_len_g) || 0.0);
-        const nRings = (capSteps + 1) + (L > 1e-7 ? (capSteps + 1) : capSteps);
-        totalVerts += nRings * nAz;
-        totalTris += (nRings - 1) * nAz * 2;
-      }
+      const sig = Math.max(0.10, Math.min(3.0, Number(sigmaVal) || 1.0));
+      const nAz = 16;
+      const nLat = 8; // 9 latitude rings (-pi/2 .. +pi/2)
+      const nRings = nLat + 1;
+      const totalVerts = caps.length * nRings * nAz;
+      const totalTris = caps.length * nLat * nAz * 2;
+      const centers = new Float32Array(totalVerts * 3);
+      const offsets1Sigma = new Float32Array(totalVerts * 3);
       const verts = new Float32Array(totalVerts * 3);
       const norms = new Float32Array(totalVerts * 3);
       const scalars = new Float32Array(totalVerts);
       const faces = new Uint32Array(totalTris * 3);
+
       const cosPhi = new Float32Array(nAz);
       const sinPhi = new Float32Array(nAz);
       for (let a = 0; a < nAz; a++) {
@@ -2806,61 +2955,56 @@ def get_nodal_surfaces_js() -> str:
         cosPhi[a] = Math.cos(phi);
         sinPhi[a] = Math.sin(phi);
       }
+      const sinLat = new Float32Array(nRings);
+      const cosLat = new Float32Array(nRings);
+      for (let ri = 0; ri < nRings; ri++) {
+        const th = -0.5 * Math.PI + (Math.PI * ri) / nLat;
+        sinLat[ri] = Math.sin(th);
+        cosLat[ri] = Math.cos(th);
+      }
 
       let vCursor = 0;
       let fCursor = 0;
       for (let ci = 0; ci < caps.length; ci++) {
         const c = caps[ci];
         const pos = c.pos_g || [0, 0, 0];
-        const rawAx = c.axis_g || [0, 0, 1];
-        const axNorm = Math.hypot(rawAx[0], rawAx[1], rawAx[2]) || 1.0;
-        const ax = rawAx[0] / axNorm, ay = rawAx[1] / axNorm, az = rawAx[2] / axNorm;
-        const refX = Math.abs(ax) < 0.85 ? 1.0 : 0.0;
-        const refY = Math.abs(ax) < 0.85 ? 0.0 : 1.0;
-        let ux = ay * 0.0 - az * refY;
-        let uy = az * refX - ax * 0.0;
-        let uz = ax * refY - ay * refX;
-        const un = Math.hypot(ux, uy, uz) || 1.0;
-        ux /= un; uy /= un; uz /= un;
-        const vx = ay * uz - az * uy;
-        const vy = az * ux - ax * uz;
-        const vz = ax * uy - ay * ux;
-
-        const r = Math.max(1e-5, Number(c.radius_g) || 0.003);
-        const L = Math.max(0.0, Number(c.half_len_g) || 0.0);
+        const tri = resolveMorseTriaxialG(c);
+        const v0 = tri.v0, v1 = tri.v1, v2 = tri.v2;
+        const s0 = tri.s0, s1 = tri.s1, s2 = tri.s2;
+        const invS0 = 1.0 / s0, invS1 = 1.0 / s1, invS2 = 1.0 / s2;
         const reVal = Number(c.re_val) || 0.0;
-        const rings = [];
-        for (let s = 0; s <= capSteps; s++) {
-          const th = -0.5 * Math.PI + (0.5 * Math.PI * s) / capSteps;
-          rings.push([Math.sin(th), Math.cos(th), -L]);
-        }
-        for (let s = (L > 1e-7 ? 0 : 1); s <= capSteps; s++) {
-          const th = (0.5 * Math.PI * s) / capSteps;
-          rings.push([Math.sin(th), Math.cos(th), L]);
-        }
-
         const baseV = vCursor;
-        const nRings = rings.length;
+
         for (let ri = 0; ri < nRings; ri++) {
-          const sinTh = rings[ri][0], cosTh = rings[ri][1], zOff = rings[ri][2];
-          const cxR = pos[0] + zOff * ax;
-          const cyR = pos[1] + zOff * ay;
-          const czR = pos[2] + zOff * az;
+          const u0 = sinLat[ri];
+          const cTh = cosLat[ri];
           for (let a = 0; a < nAz; a++) {
-            const cp = cosPhi[a], sp = sinPhi[a];
-            const radX = cp * ux + sp * vx;
-            const radY = cp * uy + sp * vy;
-            const radZ = cp * uz + sp * vz;
-            const nx = cosTh * radX + sinTh * ax;
-            const ny = cosTh * radY + sinTh * ay;
-            const nz = cosTh * radZ + sinTh * az;
+            const u1 = cTh * cosPhi[a];
+            const u2 = cTh * sinPhi[a];
+            const ox = s0 * u0 * v0[0] + s1 * u1 * v1[0] + s2 * u2 * v2[0];
+            const oy = s0 * u0 * v0[1] + s1 * u1 * v1[1] + s2 * u2 * v2[1];
+            const oz = s0 * u0 * v0[2] + s1 * u1 * v1[2] + s2 * u2 * v2[2];
+
+            // Exact outward gradient normal of triaxial ellipsoid (u0/s0, u1/s1, u2/s2) — invariant to uniform σ!
+            let nx = (u0 * invS0) * v0[0] + (u1 * invS1) * v1[0] + (u2 * invS2) * v2[0];
+            let ny = (u0 * invS0) * v0[1] + (u1 * invS1) * v1[1] + (u2 * invS2) * v2[1];
+            let nz = (u0 * invS0) * v0[2] + (u1 * invS1) * v1[2] + (u2 * invS2) * v2[2];
+            const nn = Math.hypot(nx, ny, nz) || 1.0;
+            nx /= nn; ny /= nn; nz /= nn;
+
             const o3 = vCursor * 3;
+            centers[o3] = pos[0];
+            centers[o3 + 1] = pos[1];
+            centers[o3 + 2] = pos[2];
+            offsets1Sigma[o3] = ox;
+            offsets1Sigma[o3 + 1] = oy;
+            offsets1Sigma[o3 + 2] = oz;
+            verts[o3] = pos[0] + sig * ox;
+            verts[o3 + 1] = pos[1] + sig * oy;
+            verts[o3 + 2] = pos[2] + sig * oz;
             norms[o3] = nx;
             norms[o3 + 1] = ny;
             norms[o3 + 2] = nz;
-            verts[o3] = cxR + r * nx;
-            verts[o3 + 1] = cyR + r * ny;
-            verts[o3 + 2] = czR + r * nz;
             scalars[vCursor] = reVal;
             vCursor++;
           }
@@ -2876,7 +3020,7 @@ def get_nodal_surfaces_js() -> str:
           }
         }
       }
-      return { nVerts: totalVerts, nTris: totalTris, verts, norms, scalars, faces };
+      return { nVerts: totalVerts, nTris: totalTris, centers, offsets1Sigma, verts, norms, scalars, faces, appliedSigma: sig };
     }
 
     function decodeVortexRibbonGeometry(vList) {
@@ -3098,6 +3242,7 @@ def get_nodal_surfaces_js() -> str:
       if (!nodalData || !nodalData.has_phases) {
         decodedMeshes = { re: null, im: null, reBrick: null, antiPos: null, antiNeg: null, vortex: null, morsePos: null, morseNeg: null, morseList: [] };
         antiMeshCacheSig = "";
+        morseMeshCacheSig = "";
         detectorMorseMap = new Map();
         detectorMorseRecords = [];
         detectorMorseHkls = [];
@@ -3135,6 +3280,8 @@ def get_nodal_surfaces_js() -> str:
       decodedCacheSig = sig;
       antiMeshCacheSig = "";
       roiQuantileCacheSig = "";
+      const initSigma = Math.max(0.10, Math.min(3.0, Number(deps.state && deps.state.morseMahalSigma) || 1.0));
+      morseMeshCacheSig = `${decodedCacheSig}|${initSigma.toFixed(4)}`;
       const posCaps = [];
       const negCaps = [];
       for (let i = 0; i < mList.length; i++) {
@@ -3148,14 +3295,42 @@ def get_nodal_surfaces_js() -> str:
         antiPos: null,
         antiNeg: null,
         vortex: decodeVortexRibbonGeometry(vList),
-        morsePos: buildMorseCapsuleMesh(posCaps),
-        morseNeg: buildMorseCapsuleMesh(negCaps),
+        morsePos: buildMorseEllipsoidMesh(posCaps, initSigma),
+        morseNeg: buildMorseEllipsoidMesh(negCaps, initSigma),
         morseList: mList,
       };
       buildDetectorMorseIndex(nodalData, mList);
       uploadGlMeshes();
       last3DRenderSig = "";
       return decodedMeshes;
+    }
+
+    function ensureMorseEllipsoidSigma(sigmaVal) {
+      const sig = Math.max(0.10, Math.min(3.0, Number(sigmaVal) || 1.0));
+      const key = `${decodedCacheSig}|${sig.toFixed(4)}`;
+      if (key === morseMeshCacheSig) return;
+      morseMeshCacheSig = key;
+      const pairs = [
+        [decodedMeshes.morsePos, "morsePos"],
+        [decodedMeshes.morseNeg, "morseNeg"],
+      ];
+      for (let p = 0; p < 2; p++) {
+        const mesh = pairs[p][0];
+        const bufKey = pairs[p][1];
+        if (!mesh || !mesh.nVerts || !mesh.centers || !mesh.offsets1Sigma) continue;
+        const cArr = mesh.centers;
+        const oArr = mesh.offsets1Sigma;
+        const vArr = mesh.verts;
+        const n3 = vArr.length;
+        for (let i = 0; i < n3; i++) {
+          vArr[i] = cArr[i] + sig * oArr[i];
+        }
+        mesh.appliedSigma = sig;
+        if (gl && glProg && glBufs[bufKey] && glBufs[bufKey].vbo) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, glBufs[bufKey].vbo);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, vArr);
+        }
+      }
     }
 
     function ensureAntinode3DMeshes(aStats) {
@@ -3450,8 +3625,10 @@ def get_nodal_surfaces_js() -> str:
           "    outAlpha = clamp(uColor.a * (1.12 + 0.22 * crest), 0.18, 0.94);",
           "    specGain = 0.30;",
           "  } else if (uAntinodeMode > 1.5 && uAntinodeMode < 2.5) {",
-          "    specGain = 0.46;",
-          "    rimBoost = 0.10;",
+          "    float fresnel = pow(1.0 - abs(dot(N, V)), 1.75);",
+          "    specGain = 0.50;",
+          "    rimBoost = 0.22 * fresnel;",
+          "    outAlpha = clamp(uColor.a * (0.60 + 0.40 * fresnel), 0.26, 0.96);",
           "  } else if (uAntinodeMode > 2.5) {",
           "    specGain = 0.34;",
           "    rimBoost = 0.18;",
@@ -3724,9 +3901,13 @@ def get_nodal_surfaces_js() -> str:
       const aStats = antinodeStats || resolveAntinodeThreshold(liveRoi);
       const antinodeOn = Boolean(st.showAntinodes);
       const morseOn = Boolean(st.showMorseCapsules);
+      const curSigma = Math.max(0.10, Math.min(3.0, Number(st.morseMahalSigma ?? 1.0) || 1.0));
       const glCtx = initWebGLOverlay();
       if (antinodeOn && decodedMeshes.reBrick) {
         ensureAntinode3DMeshes(aStats);
+      }
+      if (morseOn) {
+        ensureMorseEllipsoidSigma(curSigma);
       }
       const hasRe = st.showNodalSurfacesRe && decodedMeshes.re && decodedMeshes.re.nTris > 0;
       const hasIm = st.showNodalSurfacesIm && decodedMeshes.im && decodedMeshes.im.nTris > 0;
@@ -3892,8 +4073,10 @@ def get_nodal_surfaces_js() -> str:
 
         if (hasMorse && (glBufs.morsePos || glBufs.morseNeg)) {
           bindProgCommonUniforms();
-          if (glBufs.morsePos) drawPass(glBufs.morsePos, [1.00, 0.76, 0.16, 0.95], glCtx.BACK, true, 2.0);
-          if (glBufs.morseNeg) drawPass(glBufs.morseNeg, [0.85, 0.42, 1.00, 0.95], glCtx.BACK, true, 2.0);
+          if (glBufs.morsePos) drawPass(glBufs.morsePos, [1.00, 0.76, 0.16, 0.62], glCtx.FRONT, false, 2.0);
+          if (glBufs.morseNeg) drawPass(glBufs.morseNeg, [0.85, 0.42, 1.00, 0.62], glCtx.FRONT, false, 2.0);
+          if (glBufs.morsePos) drawPass(glBufs.morsePos, [1.00, 0.76, 0.16, 0.90], glCtx.BACK, true, 2.0);
+          if (glBufs.morseNeg) drawPass(glBufs.morseNeg, [0.85, 0.42, 1.00, 0.90], glCtx.BACK, true, 2.0);
           glCtx.disableVertexAttribArray(glProg.aPos);
           glCtx.disableVertexAttribArray(glProg.aNorm);
           if (glProg.aScalar >= 0) glCtx.disableVertexAttribArray(glProg.aScalar);
@@ -3975,15 +4158,30 @@ def get_nodal_surfaces_js() -> str:
           if (Math.abs(reVal) < tau) continue;
           const pos = mc.pos_g;
           if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
-          const ax = mc.axis_g || [0, 0, 1];
-          const L = Math.max(0.0, Number(mc.half_len_g) || 0.0);
-          const rG = Math.max(1e-5, Number(mc.radius_g) || 0.003);
-          const pA = projectPoint3D([pos[0] - L * ax[0], pos[1] - L * ax[1], pos[2] - L * ax[2]], Rtot, center, invScale, cx, cy, Rpx, zoom);
-          const pB = projectPoint3D([pos[0] + L * ax[0], pos[1] + L * ax[1], pos[2] + L * ax[2]], Rtot, center, invScale, cx, cy, Rpx, zoom);
           const pM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom);
           if (!pM[4]) continue;
-          const rPx = Math.max(3.2, Math.min(22.0, rG * invScale * Rpx * zoom * pM[3]));
-          fgItems.push({ kind: "capsule", z: pM[2], pA, pB, rPx, isPos: reVal >= 0.0 });
+          const tri = resolveMorseTriaxialG(mc);
+          const axes3 = [
+            [curSigma * tri.s0 * tri.v0[0], curSigma * tri.s0 * tri.v0[1], curSigma * tri.s0 * tri.v0[2]],
+            [curSigma * tri.s1 * tri.v1[0], curSigma * tri.s1 * tri.v1[1], curSigma * tri.s1 * tri.v1[2]],
+            [curSigma * tri.s2 * tri.v2[0], curSigma * tri.s2 * tri.v2[1], curSigma * tri.s2 * tri.v2[2]],
+          ];
+          let sxx = 0.0, sxy = 0.0, syy = 0.0;
+          for (let k = 0; k < 3; k++) {
+            const ak = axes3[k];
+            const pK = projectPoint3D([pos[0] + ak[0], pos[1] + ak[1], pos[2] + ak[2]], Rtot, center, invScale, cx, cy, Rpx, zoom);
+            const jx = pK[0] - pM[0];
+            const jy = pK[1] - pM[1];
+            sxx += jx * jx;
+            sxy += jx * jy;
+            syy += jy * jy;
+          }
+          const halfTr = 0.5 * (sxx + syy);
+          const disc = Math.hypot(0.5 * (sxx - syy), sxy);
+          const rMaj = Math.max(3.0, Math.min(48.0, Math.sqrt(Math.max(0.0, halfTr + disc))));
+          const rMin = Math.max(2.4, Math.min(rMaj, Math.sqrt(Math.max(0.0, halfTr - disc))));
+          const theta = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
+          fgItems.push({ kind: "ellipsoid", z: pM[2], cx: pM[0], cy: pM[1], rMaj, rMin, theta, isPos: reVal >= 0.0 });
         }
       }
       items.sort((a, b) => a.z - b.z);
@@ -4014,16 +4212,15 @@ def get_nodal_surfaces_js() -> str:
           ctx.stroke();
         } else {
           ctx.beginPath();
-          ctx.moveTo(it.pA[0], it.pA[1]);
-          ctx.lineTo(it.pB[0] + (Math.hypot(it.pB[0] - it.pA[0], it.pB[1] - it.pA[1]) < 0.2 ? 0.01 : 0.0), it.pB[1]);
+          traceEllipsePath(ctx, it.cx, it.cy, it.rMaj, it.rMin, it.theta);
+          ctx.closePath();
+          ctx.fillStyle = it.isPos ? "rgba(245, 158, 11, 0.28)" : "rgba(192, 132, 252, 0.28)";
+          ctx.fill();
           ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.lineWidth = 2.0 * it.rPx + 2.2;
+          ctx.lineWidth = 3.0;
           ctx.stroke();
           ctx.strokeStyle = it.isPos ? "#f59e0b" : "#c084fc";
-          ctx.lineWidth = 2.0 * it.rPx;
-          ctx.stroke();
-          ctx.strokeStyle = it.isPos ? "#fef08a" : "#f5d0fe";
-          ctx.lineWidth = Math.max(1.4, 0.72 * it.rPx);
+          ctx.lineWidth = 1.65;
           ctx.stroke();
         }
       }
@@ -4318,10 +4515,11 @@ def get_nodal_surfaces_js() -> str:
         : { pct: 0.9625, tau: 0.0, maxAbs: 1.0, activeMorseCount: 0 };
       renderSurfacesAndVortices3D(ctx, w, h, dpr, Rtot, center, invScale, Rpx, zoom, liveRoi, isExp, antinodeStats);
 
-      // Record screen-space 3D Morse capsule hit targets & draw hover callout when active
+      // Record screen-space 3D Morse ellipsoid hit targets & draw hover callout when active
       screenMorseHits3D = [];
       if (nodalData && nodalData.has_phases && st.showMorseCapsules && decodedMeshes.morseList) {
         const mList = decodedMeshes.morseList;
+        const hitSig = Math.max(0.10, Math.min(3.0, Number(st.morseMahalSigma ?? 1.0) || 1.0));
         for (let mi = 0; mi < mList.length; mi++) {
           const mc = mList[mi];
           if (Math.abs(Number(mc.re_val) || 0.0) < antinodeStats.tau - 1e-7) continue;
@@ -4329,8 +4527,11 @@ def get_nodal_surfaces_js() -> str:
           if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
           const prM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom);
           if (!prM[4]) continue;
-          const rG = Math.max(1e-5, Number(mc.radius_g) || 0.003);
-          const rPx = Math.max(8.5, Math.min(24.0, rG * invScale * Rpx * zoom * prM[3] + 5.0));
+          const sMaj = (Array.isArray(mc.semi_1sigma_g) && mc.semi_1sigma_g.length === 3)
+            ? Number(mc.semi_1sigma_g[0])
+            : Math.max(1e-5, Number(mc.radius_g) || 0.004);
+          const rG = hitSig * Math.max(1e-5, sMaj || 0.004);
+          const rPx = Math.max(8.5, Math.min(32.0, rG * invScale * Rpx * zoom * prM[3] + 4.0));
           screenMorseHits3D.push({ morse: mc, x: prM[0], y: prM[1], r: rPx, z: prM[2] });
         }
         screenMorseHits3D.sort((a, b) => a.z - b.z);
@@ -4402,6 +4603,26 @@ def get_nodal_surfaces_js() -> str:
           const col = deps.getWulffPeakColor(it.p);
           const mHit = (!it.isFriedel && morseThresh3D) ? getPeakMorseMatch(it.p.hkl, morseThresh3D) : null;
           if (mHit) {
+            // Cyan/blue 3D tether from true Morse extremum G* to matched Bragg reflection G_hkl
+            if (Array.isArray(mHit.morse.hkl_cont) && mHit.morse.hkl_cont.length === 3) {
+              const hc = mHit.morse.hkl_cont;
+              const gsx = ub[0][0] * hc[0] + ub[0][1] * hc[1] + ub[0][2] * hc[2];
+              const gsy = ub[1][0] * hc[0] + ub[1][1] * hc[1] + ub[1][2] * hc[2];
+              const gsz = ub[2][0] * hc[0] + ub[2][1] * hc[1] + ub[2][2] * hc[2];
+              const prStar = projectPoint3D([gsx, gsy, gsz], Rtot, center, invScale, cx, cy, Rpx, zoom);
+              if (prStar[4] && Math.hypot(prStar[0] - it.x, prStar[1] - it.y) >= 1.5) {
+                ctx.beginPath();
+                ctx.moveTo(prStar[0], prStar[1]);
+                ctx.lineTo(it.x, it.y);
+                ctx.globalAlpha = 0.88;
+                ctx.strokeStyle = "rgba(7, 9, 19, 0.88)";
+                ctx.lineWidth = isExp ? 2.8 : 2.2;
+                ctx.stroke();
+                ctx.strokeStyle = "#00e5ff";
+                ctx.lineWidth = isExp ? 1.4 : 1.1;
+                ctx.stroke();
+              }
+            }
             ctx.beginPath();
             ctx.arc(it.x, it.y, rad + 2.6, 0, Math.PI * 2);
             ctx.strokeStyle = mHit.morse.re_val >= 0.0 ? "#f59e0b" : "#c084fc";
@@ -4470,7 +4691,7 @@ def get_nodal_surfaces_js() -> str:
         if (st.showMorseCapsules) {
           const mahalTxt = Number(st.morseMahalSigma ?? 1.0).toFixed(2).replace(/0$/, "");
           pills.push({
-            txt: `Morse ∇Re=0 (${antinodeStats.activeMorseCount} capsules • dM≤${mahalTxt}σ)`,
+            txt: `Morse ∇Re=0 (${antinodeStats.activeMorseCount} ellipsoids • dM≤${mahalTxt}σ)`,
             col: "#e879f9",
           });
         }
@@ -4786,9 +5007,11 @@ def get_nodal_surfaces_js() -> str:
     }
 
     // Map full-sphere 3D Morse extrema (∇Re W = 0) onto the 2D Detector whenever a Bragg peak
-    // falls within anisotropic Mahalanobis distance d_M(h_hkl, h_*) <= state.morseMahalSigma
-    // and |Re W(h_*)| >= τ(p). Pills remain peak-anchored so 2D radial Laue projection never
-    // creates harmonic/co-directional false positives, with a dashed crest-offset vector when zoomed in.
+    // falls within triaxial Mahalanobis distance d_M(h_hkl, h_*) <= state.morseMahalSigma
+    // and |Re W(h_*)| >= τ(p). Because 3D d_M matching already eliminates radial Laue harmonic
+    // ambiguity, each 2D ellipse is centered at its true Laue-projected G* position with exact
+    // projected triaxial covariance J * Σ_G * J^T (scaled by σ) and tethered to its matched
+    // Bragg peak centroid(s) via a cyan/blue handle.
     function renderDetectorMorseExtrema(ctx, w, h, detOpts) {
       screenMorseHitsDet = [];
       lastDetectorMorseSummary = null;
@@ -4837,16 +5060,22 @@ def get_nodal_surfaces_js() -> str:
         ? detOpts.isPeakHighlighted
         : (() => false);
 
+      function toScreenXY(detX, detV) {
+        if (hasAffine) {
+          return [affScaleX * detX + affOffsetX, affScaleY * detV + affOffsetY];
+        }
+        return deps.detToScreen(detX, detV, w, h, 0.45);
+      }
+
       const shiftList = [0.0, -360.0, 360.0];
       let drawnCount = 0;
       let totalMatched = 0;
       let bestPeak = null;
       let bestMatch = null;
 
-      ctx.save();
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-
+      // Group matched Bragg peaks by their 3D Morse extremum so each extremum renders one true
+      // G*-centered 2D ellipse with cyan/blue tether handles to all captured peak centroids.
+      const extremumGroups = new Map();
       for (let pIdx = 0; pIdx < peaks.length; pIdx++) {
         const p = peaks[pIdx];
         if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
@@ -4865,187 +5094,285 @@ def get_nodal_surfaces_js() -> str:
         }
 
         const m = match.morse;
+        let grp = extremumGroups.get(m);
+        if (!grp) {
+          grp = { morse: m, tethers: [] };
+          extremumGroups.set(m, grp);
+        }
+        grp.tethers.push({
+          peak: p,
+          dMahal: match.dMahal,
+          py: getVert(p),
+          isHov: Boolean(isHoveredFn(p)),
+          onScreen: false,
+        });
+      }
+
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      const sigmaCut = Math.max(0.15, thresh.maxMahal);
+      const sigma2 = sigmaCut * sigmaCut;
+
+      for (const grp of extremumGroups.values()) {
+        const m = grp.morse;
+        const tethers = grp.tethers;
+        if (tethers.length > 1) {
+          tethers.sort((a, b) => a.dMahal - b.dMahal);
+        }
+        const primaryTether = tethers[0];
+        const p0 = primaryTether.peak;
         const isPos = m.re_val >= 0.0;
-        const isHov = Boolean(isHoveredFn(p));
-        const py = getVert(p);
+        let anyHov = false;
+        for (let ti = 0; ti < tethers.length; ti++) {
+          if (tethers[ti].isHov) { anyHov = true; break; }
+        }
 
-        // Compute Laue-projected 2D uniaxial ridge direction & foreshortening from 3D axis_g
-        let dirAz = 1.0;
-        let dirV = 0.0;
-        let hasPanelDir = false;
-        let effAspect = 1.0;
-        let starDetX = null;
-        let starDetV = null;
-
-        if (ub && Array.isArray(m.axis_g) && m.axis_g.length === 3) {
-          const gx = ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2];
-          const gy = ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2];
-          const gz = ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2];
-          const gn = Math.hypot(gx, gy, gz);
-          if (gn > 1e-6) {
-            const ax = m.axis_g;
-            const axNorm = Math.hypot(ax[0], ax[1], ax[2]) || 1.0;
-            const ax0 = ax[0] / axNorm, ax1 = ax[1] / axNorm, ax2 = ax[2] / axNorm;
-            const dotRadial = Math.max(-1.0, Math.min(1.0, (ax0 * gx + ax1 * gy + ax2 * gz) / gn));
-            const sinPsi = Math.sqrt(Math.max(0.0, 1.0 - dotRadial * dotRadial));
-            const rawAspect = Math.max(1.0, Math.min(3.2, Number(m.aspect) || 1.0));
-            effAspect = 1.0 + (rawAspect - 1.0) * sinPsi;
-
-            if (effAspect > 1.04 && fullPanels && fullPanels.length > 0) {
-              const stepG = 0.06 * gn;
-              const prPlus = projectCrystalGToDetector(
-                [gx + stepG * ax0, gy + stepG * ax1, gz + stepG * ax2],
-                Rg, ki, sLab, fullPanels, isSph, true
-              );
-              const prMinus = projectCrystalGToDetector(
-                [gx - stepG * ax0, gy - stepG * ax1, gz - stepG * ax2],
-                Rg, ki, sLab, fullPanels, isSph, true
-              );
-              if (prPlus && prMinus) {
-                let dAzDir = prPlus.detX - prMinus.detX;
-                while (dAzDir > 180.0) dAzDir -= 360.0;
-                while (dAzDir < -180.0) dAzDir += 360.0;
-                if (Math.abs(dAzDir) < 25.0) {
-                  dirAz = dAzDir;
-                  dirV = prPlus.detV - prMinus.detV;
-                  hasPanelDir = (Math.hypot(dirAz, dirV) > 1e-7);
-                }
-              }
-            }
-
-            if (Array.isArray(m.hkl_cont) && m.hkl_cont.length === 3 && fullPanels && fullPanels.length > 0) {
-              const gsx = ub[0][0] * m.hkl_cont[0] + ub[0][1] * m.hkl_cont[1] + ub[0][2] * m.hkl_cont[2];
-              const gsy = ub[1][0] * m.hkl_cont[0] + ub[1][1] * m.hkl_cont[1] + ub[1][2] * m.hkl_cont[2];
-              const gsz = ub[2][0] * m.hkl_cont[0] + ub[2][1] * m.hkl_cont[1] + ub[2][2] * m.hkl_cont[2];
-              const starProj = projectCrystalGToDetector([gsx, gsy, gsz], Rg, ki, sLab, fullPanels, isSph, true);
+        // 1. Resolve true Laue-projected detector center (starDetX, starDetV) of G* = UB * hkl_cont
+        let starDetX = p0.det_x;
+        let starDetV = primaryTether.py;
+        let gStarVec = null;
+        if (ub && Array.isArray(m.hkl_cont) && m.hkl_cont.length === 3) {
+          const gsx = ub[0][0] * m.hkl_cont[0] + ub[0][1] * m.hkl_cont[1] + ub[0][2] * m.hkl_cont[2];
+          const gsy = ub[1][0] * m.hkl_cont[0] + ub[1][1] * m.hkl_cont[1] + ub[1][2] * m.hkl_cont[2];
+          const gsz = ub[2][0] * m.hkl_cont[0] + ub[2][1] * m.hkl_cont[1] + ub[2][2] * m.hkl_cont[2];
+          if (Math.hypot(gsx, gsy, gsz) > 1e-6) {
+            gStarVec = [gsx, gsy, gsz];
+            if (fullPanels && fullPanels.length > 0) {
+              const starProj = projectCrystalGToDetector(gStarVec, Rg, ki, sLab, fullPanels, isSph, true);
               if (starProj) {
-                let dAzStar = starProj.detX - p.det_x;
+                let dAzStar = starProj.detX - p0.det_x;
                 while (dAzStar > 180.0) dAzStar -= 360.0;
                 while (dAzStar < -180.0) dAzStar += 360.0;
-                if (Math.abs(dAzStar) < 18.0) {
-                  starDetX = p.det_x + dAzStar;
-                  starDetV = starProj.detV;
-                }
+                starDetX = p0.det_x + dAzStar;
+                starDetV = starProj.detV;
               }
             }
           }
         }
 
-        const rCap = Math.max(5.5, Math.min(13.5, baseR + (isHov ? 4.8 : 3.6)));
-        const halfL = rCap * Math.min(1.75, Math.max(0.0, effAspect - 1.0));
-        const proxFrac = Math.max(0.0, Math.min(1.0, match.dMahal / Math.max(0.15, thresh.maxMahal)));
-        const rimAlpha = isHov ? 1.0 : (0.96 - 0.24 * proxFrac);
+        // 2. Project exact 3D triaxial covariance Σ_G = UB * P_h^-1 * UB^T onto 2D screen pixels via Laue Jacobian J
+        let rMaj = Math.max(6.0, baseR + (anyHov ? 5.2 : 4.0)) * 1.45;
+        let rMin = Math.max(4.2, baseR + (anyHov ? 3.4 : 2.4));
+        let thetaEll = 0.0;
+        const sigmaG = (ub && Array.isArray(m.prec_h)) ? computeSigmaGFromPrecH(m.prec_h, ub) : null;
 
-        let anyCopyOnScreen = false;
+        if (gStarVec && sigmaG && fullPanels && fullPanels.length > 0) {
+          const gn = Math.hypot(gStarVec[0], gStarVec[1], gStarVec[2]);
+          const gHat = [gStarVec[0] / gn, gStarVec[1] / gn, gStarVec[2] / gn];
+          const ref = Math.abs(gHat[0]) < 0.85 ? [1.0, 0.0, 0.0] : [0.0, 1.0, 0.0];
+          let t1x = gHat[1] * ref[2] - gHat[2] * ref[1];
+          let t1y = gHat[2] * ref[0] - gHat[0] * ref[2];
+          let t1z = gHat[0] * ref[1] - gHat[1] * ref[0];
+          const t1n = Math.hypot(t1x, t1y, t1z) || 1.0;
+          t1x /= t1n; t1y /= t1n; t1z /= t1n;
+          const t2x = gHat[1] * t1z - gHat[2] * t1y;
+          const t2y = gHat[2] * t1x - gHat[0] * t1z;
+          const t2z = gHat[0] * t1y - gHat[1] * t1x;
+          const t1 = [t1x, t1y, t1z];
+          const t2 = [t2x, t2y, t2z];
+
+          const epsG = 0.004 * gn;
+          const p1p = projectCrystalGToDetector([gStarVec[0] + epsG * t1x, gStarVec[1] + epsG * t1y, gStarVec[2] + epsG * t1z], Rg, ki, sLab, fullPanels, isSph, true);
+          const p1m = projectCrystalGToDetector([gStarVec[0] - epsG * t1x, gStarVec[1] - epsG * t1y, gStarVec[2] - epsG * t1z], Rg, ki, sLab, fullPanels, isSph, true);
+          const p2p = projectCrystalGToDetector([gStarVec[0] + epsG * t2x, gStarVec[1] + epsG * t2y, gStarVec[2] + epsG * t2z], Rg, ki, sLab, fullPanels, isSph, true);
+          const p2m = projectCrystalGToDetector([gStarVec[0] - epsG * t2x, gStarVec[1] - epsG * t2y, gStarVec[2] - epsG * t2z], Rg, ki, sLab, fullPanels, isSph, true);
+
+          if (p1p && p1m && p2p && p2m) {
+            let dAz1 = p1p.detX - p1m.detX;
+            while (dAz1 > 180.0) dAz1 -= 360.0;
+            while (dAz1 < -180.0) dAz1 += 360.0;
+            let dAz2 = p2p.detX - p2m.detX;
+            while (dAz2 > 180.0) dAz2 -= 360.0;
+            while (dAz2 < -180.0) dAz2 += 360.0;
+            if (Math.abs(dAz1) < 35.0 && Math.abs(dAz2) < 35.0) {
+              const inv2Eps = 1.0 / (2.0 * epsG);
+              const dV1 = p1p.detV - p1m.detV;
+              const dV2 = p2p.detV - p2m.detV;
+              let j1x, j1y, j2x, j2y;
+              if (hasAffine) {
+                j1x = affScaleX * dAz1 * inv2Eps;
+                j1y = affScaleY * dV1 * inv2Eps;
+                j2x = affScaleX * dAz2 * inv2Eps;
+                j2y = affScaleY * dV2 * inv2Eps;
+              } else {
+                const s0 = toScreenXY(starDetX, starDetV);
+                const s1 = toScreenXY(starDetX + 0.5 * dAz1, starDetV + 0.5 * dV1);
+                const s2 = toScreenXY(starDetX + 0.5 * dAz2, starDetV + 0.5 * dV2);
+                j1x = (s1[0] - s0[0]) / epsG;
+                j1y = (s1[1] - s0[1]) / epsG;
+                j2x = (s2[0] - s0[0]) / epsG;
+                j2y = (s2[1] - s0[1]) / epsG;
+              }
+
+              // C_ab = t_a^T * Σ_G * t_b (2x2 tangent-plane covariance)
+              const qForm = (u, v) => (
+                u[0] * (sigmaG[0][0] * v[0] + sigmaG[0][1] * v[1] + sigmaG[0][2] * v[2]) +
+                u[1] * (sigmaG[1][0] * v[0] + sigmaG[1][1] * v[1] + sigmaG[1][2] * v[2]) +
+                u[2] * (sigmaG[2][0] * v[0] + sigmaG[2][1] * v[1] + sigmaG[2][2] * v[2])
+              );
+              const c11 = qForm(t1, t1);
+              const c12 = qForm(t1, t2);
+              const c22 = qForm(t2, t2);
+
+              // S_px = σ^2 * J_px * C * J_px^T
+              const jc00 = j1x * c11 + j2x * c12;
+              const jc01 = j1x * c12 + j2x * c22;
+              const jc10 = j1y * c11 + j2y * c12;
+              const jc11 = j1y * c12 + j2y * c22;
+              const sxx = sigma2 * (jc00 * j1x + jc01 * j2x);
+              const sxy = sigma2 * (jc00 * j1y + jc01 * j2y);
+              const syy = sigma2 * (jc10 * j1y + jc11 * j2y);
+
+              const halfTr = 0.5 * (sxx + syy);
+              const disc = Math.hypot(0.5 * (sxx - syy), sxy);
+              const rawMaj = Math.sqrt(Math.max(0.0, halfTr + disc));
+              const rawMin = Math.sqrt(Math.max(0.0, halfTr - disc));
+              if (rawMaj > 1e-4 && rawMin > 1e-4) {
+                thetaEll = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
+                const trueAspect = Math.min(4.2, Math.max(1.0, rawMaj / rawMin));
+                const minFloor = anyHov ? 4.8 : 3.6;
+                const maxCap = Math.max(96.0, 0.45 * Math.min(w, h));
+                rMin = Math.max(minFloor, Math.min(maxCap / trueAspect, rawMin));
+                rMaj = Math.min(maxCap, rMin * trueAspect);
+              }
+            }
+          }
+        }
+
+        const proxFrac = Math.max(0.0, Math.min(1.0, primaryTether.dMahal / sigmaCut));
+        const rimAlpha = anyHov ? 1.0 : (0.96 - 0.22 * proxFrac);
+        const cTh = Math.cos(thetaEll);
+        const sTh = Math.sin(thetaEll);
+
         for (let sIdx = 0; sIdx < 3; sIdx++) {
           const shiftAz = shiftList[sIdx];
-          let x = 0.0, y = 0.0;
-          if (hasAffine) {
-            x = affScaleX * (p.det_x + shiftAz) + affOffsetX;
-            y = affScaleY * py + affOffsetY;
-          } else {
-            const sc = deps.detToScreen(p.det_x + shiftAz, py, w, h, 0.45);
-            x = sc[0];
-            y = sc[1];
-          }
-          if (x < -44 || x > w + 44 || y < -44 || y > h + 44) continue;
-          anyCopyOnScreen = true;
+          const scEll = toScreenXY(starDetX + shiftAz, starDetV);
+          const xEll = scEll[0];
+          const yEll = scEll[1];
 
-          let ux = 1.0, uy = 0.0;
-          if (hasPanelDir) {
-            const sxDir = hasAffine ? (affScaleX * dirAz) : dirAz;
-            const syDir = hasAffine ? (affScaleY * dirV) : -dirV;
-            const sNorm = Math.hypot(sxDir, syDir);
-            if (sNorm > 1e-7) {
-              ux = sxDir / sNorm;
-              uy = syDir / sNorm;
+          const padVis = Math.max(72.0, rMaj + 16.0);
+          const tetherPts = [];
+          let anyInViewport = (xEll >= -padVis && xEll <= w + padVis && yEll >= -padVis && yEll <= h + padVis);
+          for (let ti = 0; ti < tethers.length; ti++) {
+            const t = tethers[ti];
+            let pkDetX = t.peak.det_x;
+            while (pkDetX - starDetX > 180.0) pkDetX -= 360.0;
+            while (pkDetX - starDetX < -180.0) pkDetX += 360.0;
+            const scPk = toScreenXY(pkDetX + shiftAz, t.py);
+            const xPk = scPk[0], yPk = scPk[1];
+            const pkVis = (xPk >= -48 && xPk <= w + 48 && yPk >= -48 && yPk <= h + 48);
+            if (pkVis) {
+              t.onScreen = true;
+              anyInViewport = true;
             }
+            tetherPts.push({ t, xPk, yPk, pkVis });
           }
+          if (!anyInViewport) continue;
 
-          // Subtle tether + crest pip when projected continuous extremum G* separates from the peak when zoomed in
-          if (starDetX !== null && starDetV !== null) {
-            let xs = 0.0, ys = 0.0;
-            if (hasAffine) {
-              xs = affScaleX * (starDetX + shiftAz) + affOffsetX;
-              ys = affScaleY * starDetV + affOffsetY;
-            } else {
-              const scS = deps.detToScreen(starDetX + shiftAz, starDetV, w, h, 0.45);
-              xs = scS[0];
-              ys = scS[1];
-            }
-            const dsPx = Math.hypot(xs - x, ys - y);
-            if (dsPx >= 2.2 && dsPx <= 52.0) {
-              ctx.save();
-              ctx.globalAlpha = 0.76 * rimAlpha;
-              ctx.setLineDash([2, 2]);
-              ctx.beginPath();
-              ctx.moveTo(x, y);
-              ctx.lineTo(xs, ys);
-              ctx.strokeStyle = isPos ? "#fde047" : "#f0abfc";
-              ctx.lineWidth = 1.15;
-              ctx.stroke();
-              ctx.setLineDash([]);
-              ctx.beginPath();
-              ctx.arc(xs, ys, 2.5, 0, Math.PI * 2);
-              ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
-              ctx.fill();
-              ctx.beginPath();
-              ctx.arc(xs, ys, 1.6, 0, Math.PI * 2);
-              ctx.fillStyle = isPos ? "#fef08a" : "#f5d0fe";
-              ctx.fill();
-              ctx.restore();
-            }
-          }
-
-          const epsSeg = halfL < 0.08 ? 0.01 : 0.0;
-          const axA = x - halfL * ux;
-          const ayA = y - halfL * uy;
-          const axB = x + halfL * ux + epsSeg;
-          const ayB = y + halfL * uy;
-
-          // Stadium translucent interior tint
-          ctx.globalAlpha = isHov ? 0.24 : 0.14;
+          // 3a. True-centered Gold (+Re W) / Violet (−Re W) 2D triaxial-projected ellipse at G*
           ctx.beginPath();
-          ctx.moveTo(axA, ayA);
-          ctx.lineTo(axB, ayB);
-          ctx.strokeStyle = isPos ? "#f59e0b" : "#c084fc";
-          ctx.lineWidth = 2.0 * rCap;
-          ctx.stroke();
-
-          // Crisp uniaxial stadium rim: dark contrast halo + Gold/Violet outer stroke + bright crest highlight
-          const ang = Math.atan2(uy, ux);
-          ctx.save();
-          ctx.translate(x, y);
-          ctx.rotate(ang);
-          ctx.beginPath();
-          ctx.arc(-halfL, 0, rCap, Math.PI * 0.5, Math.PI * 1.5);
-          ctx.arc(halfL, 0, rCap, -Math.PI * 0.5, Math.PI * 0.5);
+          traceEllipsePath(ctx, xEll, yEll, rMaj, rMin, thetaEll);
           ctx.closePath();
+          ctx.globalAlpha = anyHov ? 0.24 : 0.14;
+          ctx.fillStyle = isPos ? "#f59e0b" : "#c084fc";
+          ctx.fill();
 
           ctx.globalAlpha = rimAlpha;
           ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.lineWidth = isHov ? 4.4 : 3.6;
+          ctx.lineWidth = anyHov ? 4.2 : 3.4;
           ctx.stroke();
 
           ctx.strokeStyle = isPos ? "#f59e0b" : "#c084fc";
-          ctx.lineWidth = isHov ? 2.5 : 2.0;
+          ctx.lineWidth = anyHov ? 2.4 : 1.95;
           ctx.stroke();
 
           ctx.strokeStyle = isPos ? "#fef08a" : "#f5d0fe";
-          ctx.lineWidth = isHov ? 1.15 : 0.85;
+          ctx.lineWidth = anyHov ? 1.1 : 0.8;
           ctx.stroke();
-          ctx.restore();
 
+          // Subtle apex center pip at G*
+          ctx.beginPath();
+          ctx.arc(xEll, yEll, 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(7, 9, 19, 0.90)";
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(xEll, yEll, 1.35, 0, Math.PI * 2);
+          ctx.fillStyle = isPos ? "#fef08a" : "#f5d0fe";
+          ctx.fill();
+
+          // 3b. Cyan/Blue tether line + handle anchoring the G* ellipse to each matched Bragg peak centroid
+          for (let ti = 0; ti < tetherPts.length; ti++) {
+            const tp = tetherPts[ti];
+            const t = tp.t;
+            const xPk = tp.xPk, yPk = tp.yPk;
+            const dTetherPx = Math.hypot(xPk - xEll, yPk - yEll);
+            const hAlpha = t.isHov ? 1.0 : Math.max(0.76, rimAlpha);
+
+            if (dTetherPx >= 1.2 && dTetherPx <= Math.max(240.0, rMaj * 1.75)) {
+              ctx.globalAlpha = hAlpha;
+              ctx.beginPath();
+              ctx.moveTo(xEll, yEll);
+              ctx.lineTo(xPk, yPk);
+              ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
+              ctx.lineWidth = t.isHov ? 3.5 : 2.6;
+              ctx.stroke();
+
+              ctx.beginPath();
+              ctx.moveTo(xEll, yEll);
+              ctx.lineTo(xPk, yPk);
+              ctx.strokeStyle = t.isHov ? "#38bdf8" : "#00e5ff";
+              ctx.lineWidth = t.isHov ? 1.9 : 1.35;
+              ctx.stroke();
+            }
+
+            // Blue handle grip at the matched Bragg peak centroid
+            const rHandle = t.isHov ? 3.3 : 2.5;
+            ctx.globalAlpha = hAlpha;
+            ctx.beginPath();
+            ctx.arc(xPk, yPk, rHandle + 1.1, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(xPk, yPk, rHandle, 0, Math.PI * 2);
+            ctx.strokeStyle = t.isHov ? "#bae6fd" : "#00e5ff";
+            ctx.lineWidth = t.isHov ? 1.6 : 1.25;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(xPk, yPk, 1.15, 0, Math.PI * 2);
+            ctx.fillStyle = "#38bdf8";
+            ctx.fill();
+
+            // Register peak centroid hit target
+            screenMorseHitsDet.push({
+              peak: t.peak,
+              morse: m,
+              dMahal: t.dMahal,
+              x: xPk,
+              y: yPk,
+              r: Math.max(7.5, baseR + 4.0),
+            });
+          }
+
+          // Register rotated 2D ellipse hit target (selects closest-d_M tethered peak)
           screenMorseHitsDet.push({
-            peak: p,
+            peak: p0,
             morse: m,
-            dMahal: match.dMahal,
-            x,
-            y,
-            r: rCap + halfL + 3.5,
+            dMahal: primaryTether.dMahal,
+            x: xEll,
+            y: yEll,
+            r: rMaj + 3.5,
+            rMaj: rMaj + 3.0,
+            rMin: rMin + 3.0,
+            cTh,
+            sTh,
           });
         }
-        if (anyCopyOnScreen) drawnCount++;
+
+        for (let ti = 0; ti < tethers.length; ti++) {
+          if (tethers[ti].onScreen) drawnCount++;
+        }
       }
 
       lastDetectorMorseSummary = {
@@ -5066,13 +5393,28 @@ def get_nodal_surfaces_js() -> str:
         return null;
       }
       let best = null;
-      let bestDist = 1e9;
+      let bestScore = 1e9;
       for (let i = 0; i < screenMorseHitsDet.length; i++) {
         const h = screenMorseHitsDet[i];
-        const d = Math.hypot(mx - h.x, my - h.y);
-        if (d <= h.r && d < bestDist) {
-          bestDist = d;
-          best = h.peak;
+        const dx = mx - h.x;
+        const dy = my - h.y;
+        if (h.rMaj && h.rMin) {
+          const u = dx * h.cTh + dy * h.sTh;
+          const v = -dx * h.sTh + dy * h.cTh;
+          const normEll = Math.hypot(u / h.rMaj, v / h.rMin);
+          if (normEll <= 1.0) {
+            const eqDist = normEll * Math.min(h.rMaj, h.rMin);
+            if (eqDist < bestScore) {
+              bestScore = eqDist;
+              best = h.peak;
+            }
+          }
+        } else {
+          const d = Math.hypot(dx, dy);
+          if (d <= h.r && d < bestScore) {
+            bestScore = d;
+            best = h.peak;
+          }
         }
       }
       return best;

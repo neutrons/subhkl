@@ -13177,13 +13177,13 @@ def render_rainbow_html(
             <button id="btn-nodal-im" type="button" class="active-btn nodal-im-pill" title="Toggle simulated Im=0 nodal surface in 3D Reciprocal Space">Im=0</button>
             <button id="btn-nodal-vortices" type="button" class="active-btn nodal-vortex-pill" title="Toggle 1D phase vortices (Re=0 ∩ Im=0) across 3D Reciprocal Space, Wulff Net, and Detector Panels">Vortices</button>
             <button id="btn-nodal-antinodes" type="button" class="nodal-antinode-pill" title="Highlight 3D antinodal pockets |Re(W)| ≥ τ_global in reciprocal space (+Re gold, −Re purple)">Antinodes</button>
-            <button id="btn-nodal-morse" type="button" class="nodal-morse-pill" title="Toggle 3D Morse capsules (∇Re W = 0) and map Mahalanobis-proximal Morse extrema onto the 2D Detector">Morse</button>
+            <button id="btn-nodal-morse" type="button" class="nodal-morse-pill" title="Toggle 3D triaxial Morse ellipsoids (∇Re W = 0, d_M = σ) and true-centered 2D Detector ellipses tethered to Bragg peak centroids">Morse</button>
             <span class="antinode-slider-shell" id="antinode-slider-shell">
               <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="604" title="Global 3D Antinode |Re(W)| ≥ τ log-tail quantile (95% → 99.99% → 100%; drag past left stop for 0–95%)" />
             </span>
             <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.9, 99.98%) or tail q (e.g. 1e-3, 2e-4), or drag past left stop" />
-            <input type="range" id="slider-morse-mahal" min="0.20" max="2.50" step="0.05" value="1.00" title="Mahalanobis distance threshold d_M ≤ σ from Morse extremum for 2D Detector mapping (1.00σ)" />
-            <span id="lbl-morse-mahal" class="nodal-mahal-readout" title="Active Mahalanobis distance cutoff d_M for detector Morse mapping">1.0σ</span>
+            <input type="range" id="slider-morse-mahal" min="0.20" max="2.50" step="0.05" value="1.00" title="3D Mahalanobis ellipsoid radius &amp; peak-matching cutoff d_M ≤ σ around ∇Re W = 0 (1.00σ)" />
+            <span id="lbl-morse-mahal" class="nodal-mahal-readout" title="Active Mahalanobis ellipsoid radius &amp; detector matching cutoff d_M ≤ σ">1.0σ</span>
             <select id="sel-nodal-roi" title="3D Nodal Surface Region of Interest (Origin sphere, Selected Bragg Peak sphere, Active Laue Zone disk, or Shift+Drag / Right+Drag 3D Pan)">
               <option value="origin">ROI: Origin</option>
               <option value="peak">ROI: Peak</option>
@@ -24660,7 +24660,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (slMorseMahal) {{
       slMorseMahal.disabled = !hasPhasedMtz;
       slMorseMahal.value = mahalSigma.toFixed(2);
-      slMorseMahal.title = `Mahalanobis distance threshold d_M ≤ ${{mahalSigma.toFixed(2)}}σ from Morse extremum for 2D Detector mapping`;
+      slMorseMahal.title = `3D Mahalanobis ellipsoid radius & detector matching cutoff d_M ≤ ${{mahalSigma.toFixed(2)}}σ`;
     }}
     if (lblMorseMahal) {{
       lblMorseMahal.textContent = `${{mahalFmt}}σ`;
