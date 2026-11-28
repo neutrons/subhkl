@@ -1371,7 +1371,7 @@ def _compute_full_sphere_detector_morse(
 
     re_v = z_full.real
     ub = np.asarray(ub_matrix, dtype=np.float64)
-    step_3d = max(1, round((float(re_v.size) / 300000.0) ** (1.0 / 3.0)))
+    step_3d = max(1, round((float(re_v.size) / 500000.0) ** (1.0 / 3.0)))
     h0_s = hg0[::step_3d]
     h1_s = hg1[::step_3d]
     h2_s = hg2[::step_3d]
@@ -1407,6 +1407,11 @@ def _compute_full_sphere_detector_morse(
         round(float(x), 5) for x in np.quantile(q_pool, np.linspace(0.99, 1.0, 101))
     ]
     det_apex_quantiles[-1] = round(max(det_apex_quantiles[-1], top_3d_abs), 5)
+    # Log-spaced tail quantiles q = 10^-k for k in [1.0, 5.0] (p = 90% .. 99.999%, 50 pts/decade)
+    log_k = np.linspace(1.0, 5.0, 201)
+    det_log_tail_quantiles = [
+        round(float(x), 5) for x in np.quantile(q_pool, 1.0 - np.power(10.0, -log_k))
+    ]
     return {
         "all_sphere_morse": all_sphere_morse,
         "detector_morse_count": n_det,
@@ -1414,6 +1419,7 @@ def _compute_full_sphere_detector_morse(
         "detector_antinode_quantiles": det_quantiles,
         "detector_antinode_tail_quantiles": det_tail_quantiles,
         "detector_antinode_apex_quantiles": det_apex_quantiles,
+        "detector_antinode_log_tail_quantiles": det_log_tail_quantiles,
     }
 
 
@@ -1974,6 +1980,7 @@ def compute_nodal_surfaces_payload(
     global_q = list(det_morse_info["detector_antinode_quantiles"])
     global_tail_q = list(det_morse_info["detector_antinode_tail_quantiles"])
     global_apex_q = list(det_morse_info["detector_antinode_apex_quantiles"])
+    global_log_tail_q = list(det_morse_info["detector_antinode_log_tail_quantiles"])
 
     return {
         "has_phases": True,
@@ -2032,11 +2039,13 @@ def compute_nodal_surfaces_payload(
         "antinode_quantiles": global_q,
         "antinode_tail_quantiles": global_tail_q,
         "antinode_apex_quantiles": global_apex_q,
+        "antinode_log_tail_quantiles": global_log_tail_q,
         "detector_morse_count": det_morse_info["detector_morse_count"],
         "detector_morse_b64": det_morse_info["detector_morse_b64"],
         "detector_antinode_quantiles": global_q,
         "detector_antinode_tail_quantiles": global_tail_q,
         "detector_antinode_apex_quantiles": global_apex_q,
+        "detector_antinode_log_tail_quantiles": global_log_tail_q,
     }
 
 
@@ -3189,10 +3198,16 @@ def get_nodal_surfaces_js() -> str:
         : ((Array.isArray(nodalData.antinode_apex_quantiles) && nodalData.antinode_apex_quantiles.length > 1)
             ? nodalData.antinode_apex_quantiles
             : null);
+      const qLogTail = (Array.isArray(nodalData.detector_antinode_log_tail_quantiles) && nodalData.detector_antinode_log_tail_quantiles.length > 1)
+        ? nodalData.detector_antinode_log_tail_quantiles
+        : ((Array.isArray(nodalData.antinode_log_tail_quantiles) && nodalData.antinode_log_tail_quantiles.length > 1)
+            ? nodalData.antinode_log_tail_quantiles
+            : null);
 
       let globalMax = qArr.length > 0 ? Math.max(0.0, Number(qArr[qArr.length - 1]) || 0.0) : 0.0;
       if (qTail) globalMax = Math.max(globalMax, Number(qTail[qTail.length - 1]) || 0.0);
       if (qApex) globalMax = Math.max(globalMax, Number(qApex[qApex.length - 1]) || 0.0);
+      if (qLogTail) globalMax = Math.max(globalMax, Number(qLogTail[qLogTail.length - 1]) || 0.0);
       for (let i = 0; i < detectorMorseRecords.length; i++) {
         const av = Math.abs(Number(detectorMorseRecords[i].re_val) || 0.0);
         if (av > globalMax) globalMax = av;
@@ -3203,26 +3218,38 @@ def get_nodal_surfaces_js() -> str:
         if (av > globalMax) globalMax = av;
       }
 
-      function interpTable(tbl, u01) {
+      function interpTable(tbl, u01, capAtGlobalMax) {
         const fIdx = Math.max(0.0, Math.min(1.0, u01)) * (tbl.length - 1);
         const i0 = Math.floor(fIdx);
         const i1 = Math.min(tbl.length - 1, i0 + 1);
         const frac = fIdx - i0;
         const v0 = Math.max(0.0, Number(tbl[i0]) || 0.0);
-        const v1 = i1 === tbl.length - 1 ? globalMax : Math.max(0.0, Number(tbl[i1]) || 0.0);
+        const v1 = (capAtGlobalMax && i1 === tbl.length - 1) ? globalMax : Math.max(0.0, Number(tbl[i1]) || 0.0);
         return Math.min(globalMax * 0.9995, v0 * (1.0 - frac) + v1 * frac);
       }
 
       let tau = 0.0;
       if (pct > 0.0) {
-        if (pct >= 0.99995 && globalMax > 0.0) {
+        const tailQ = Math.max(0.0, 1.0 - pct);
+        if (tailQ <= 1e-7 && globalMax > 0.0) {
+          tau = globalMax * 0.9995;
+        } else if (pct >= 0.90 && qLogTail && qLogTail.length > 1) {
+          if (tailQ >= 1e-5) {
+            const kDecade = -Math.log10(tailQ); // [1.0, 5.0]
+            tau = interpTable(qLogTail, (kDecade - 1.0) / 4.0, false);
+          } else {
+            const v1e5 = Math.min(globalMax * 0.9995, Math.max(0.0, Number(qLogTail[qLogTail.length - 1]) || 0.0));
+            const alpha = tailQ / 1e-5;
+            tau = v1e5 * alpha + (globalMax * 0.9995) * (1.0 - alpha);
+          }
+        } else if (pct >= 0.99995 && globalMax > 0.0) {
           tau = globalMax * 0.9995;
         } else if (pct >= 0.99 && qApex && qApex.length > 1) {
-          tau = interpTable(qApex, (pct - 0.99) / 0.01);
+          tau = interpTable(qApex, (pct - 0.99) / 0.01, true);
         } else if (pct >= 0.90 && qTail && qTail.length > 1) {
-          tau = interpTable(qTail, (pct - 0.90) / 0.10);
+          tau = interpTable(qTail, (pct - 0.90) / 0.10, true);
         } else if (qArr.length > 1) {
-          tau = interpTable(qArr, pct);
+          tau = interpTable(qArr, pct, true);
         } else if (globalMax > 0.0) {
           tau = globalMax * Math.min(0.9995, pct);
         }
@@ -3233,7 +3260,7 @@ def get_nodal_surfaces_js() -> str:
     function resolveDetectorMorseThreshold() {
       ensureDecodedMeshes();
       const rawPct = Number(deps.state && deps.state.antinodePercentile);
-      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.9625));
+      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.999));
       const rawSig = Number(deps.state && deps.state.morseMahalSigma);
       const maxMahal = Math.max(0.10, Math.min(3.0, Number.isFinite(rawSig) ? rawSig : 1.0));
       const gTh = resolveGlobalAntinodeTau(pct);
@@ -3260,7 +3287,7 @@ def get_nodal_surfaces_js() -> str:
     function resolveAntinodeThreshold(liveRoi) {
       ensureDecodedMeshes();
       const rawPct = Number(deps.state && deps.state.antinodePercentile);
-      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.9625));
+      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.999));
       if (!nodalData || !nodalData.has_phases) {
         return { pct, tau: 0.0, maxAbs: 1.0, gridMaxAbs: 1.0, activeMorseCount: 0 };
       }
@@ -4079,7 +4106,7 @@ def get_nodal_surfaces_js() -> str:
         st.showPhaseVortices ? 1 : 0,
         st.showAntinodes ? 1 : 0,
         st.showMorseCapsules ? 1 : 0,
-        Number(st.antinodePercentile ?? 0.9625).toFixed(5),
+        Number(st.antinodePercentile ?? 0.999).toFixed(6),
         Number(st.morseMahalSigma ?? 1.0).toFixed(3),
         hovMorseKey,
         (st.nodalSurfaceAlpha || 0.56).toFixed(2),
@@ -4427,9 +4454,13 @@ def get_nodal_surfaces_js() -> str:
         }
         if (st.showAntinodes) {
           const pVal = antinodeStats.pct * 100;
-          const pctTxt = Math.abs(pVal - Math.round(pVal)) < 1e-3
-            ? String(Math.round(pVal))
-            : pVal.toFixed(2).replace(/0$/, "").replace(/\.$/, "");
+          const pctTxt = pVal >= 99.99995
+            ? "100"
+            : (pVal >= 99.989
+                ? pVal.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")
+                : (pVal >= 98.999
+                    ? pVal.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")
+                    : pVal.toFixed(1).replace(/0+$/, "").replace(/\.$/, "")));
           pills.push({
             txt: `3D Antinodes |Re[${fLbl}]|≥P${pctTxt}`,
             col: "#f59e0b",

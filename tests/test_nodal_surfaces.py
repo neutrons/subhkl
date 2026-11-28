@@ -1236,11 +1236,16 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert len(nd["antinode_quantiles"]) == 101
     assert len(nd["antinode_tail_quantiles"]) == 101
     assert len(nd["antinode_apex_quantiles"]) == 101
+    assert len(nd["antinode_log_tail_quantiles"]) == 201
     assert len(nd["detector_antinode_tail_quantiles"]) == 101
     assert len(nd["detector_antinode_apex_quantiles"]) == 101
+    assert len(nd["detector_antinode_log_tail_quantiles"]) == 201
     assert nd["antinode_quantiles"] == nd["detector_antinode_quantiles"]
     assert nd["antinode_tail_quantiles"] == nd["detector_antinode_tail_quantiles"]
     assert nd["antinode_apex_quantiles"] == nd["detector_antinode_apex_quantiles"]
+    assert (
+        nd["antinode_log_tail_quantiles"] == nd["detector_antinode_log_tail_quantiles"]
+    )
     assert len(nd["morse_maxima"]) >= 4
     max_morse_brick = max(abs(float(m["re_val"])) for m in nd["morse_maxima"])
     assert nd["antinode_quantiles"][-1] >= max_morse_brick - 1e-5
@@ -1251,8 +1256,11 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert 'id="btn-nodal-antinodes"' in html
     assert 'id="btn-nodal-morse"' in html
     assert 'id="antinode-slider-shell"' in html
-    assert 'id="slider-antinode-pct" min="95" max="100"' in html
-    assert '<input type="text" id="lbl-antinode-pct"' in html
+    assert 'id="slider-antinode-pct" min="0" max="1000"' in html
+    assert (
+        '<input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%"'
+        in html
+    )
     assert ".antinode-slider-shell.out-of-range::before" in html
 
     if shutil.which("node") is None:
@@ -1435,20 +1443,24 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
 
 
 def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
-    """Verify [95%, 100%] focused slider, pinned-knob left overdrag to 0% with hatched bar, and manual entry."""
+    """Verify non-linear log-tail [5e-2 -> 1e-4 -> 100%] slider, default 99.9% (1e-3), hatched overdrag to 0%, and percentile/q manual entry."""
     if shutil.which("node") is None:
         return
 
     html = render_rainbow_html(build_rainbow_zone_payload())
-    start_idx = html.index("const ANTI_FOCUS_MIN = 95.0;")
-    end_idx = html.index("const slMorseMahal =", start_idx)
-    slider_js_block = html[start_idx:end_idx]
+    helpers_start = html.index("const ANTI_DEFAULT_PCT01 = 0.999;")
+    helpers_end = html.index("function syncNodalUI()", helpers_start)
+    helpers_js = html[helpers_start:helpers_end]
 
     sync_start = html.index(
-        "const pctRaw = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile"
+        "const pct01Cur = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile"
     )
     sync_end = html.index("const mahalSigma =", sync_start)
     sync_js_block = html[sync_start:sync_end]
+
+    start_idx = html.index("function applyAntinodePercentile(pct01, announce)")
+    end_idx = html.index("const slMorseMahal =", start_idx)
+    slider_js_block = html[start_idx:end_idx]
 
     js_test = f"""
     function makeEl(initVal = "") {{
@@ -1478,13 +1490,13 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
         select() {{}},
         setPointerCapture() {{}},
         releasePointerCapture() {{}},
-        getBoundingClientRect: () => ({{ left: 200, width: 64 }}),
+        getBoundingClientRect: () => ({{ left: 200, width: 68 }}),
       }};
     }}
 
     const shAntiPct = makeEl();
-    const slAntiPct = makeEl("96.25");
-    const lblAntiPct = makeEl("96.25%");
+    const slAntiPct = makeEl("604");
+    const lblAntiPct = makeEl("99.9%");
     const dom = {{
       "antinode-slider-shell": shAntiPct,
       "slider-antinode-pct": slAntiPct,
@@ -1499,13 +1511,14 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       showAntinodes: true,
       showMorseCapsules: true,
       stereoViewMode: "recip3d",
-      antinodePercentile: 0.9625,
+      antinodePercentile: 0.999,
     }};
     let _lastDetRenderSig = "x";
     let _lastWulffRenderSig = "x";
     function renderStereoInset() {{}}
     function renderDetector() {{}}
     function announceDetectorMorseSummary() {{}}
+    {helpers_js}
     function syncNodalUI() {{
       {sync_js_block}
     }}
@@ -1519,16 +1532,18 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       hatched: shAntiPct.classList.contains("out-of-range"),
     }};
 
-    // 1. Midpoint of track (left=205, usableW=54 -> x=232 => 97.5%)
-    slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 1, clientX: 232 }});
-    const midSnap = {{
-      pct: state.antinodePercentile,
-      knob: slAntiPct.value,
-      lbl: lblAntiPct.value,
-      hatched: shAntiPct.classList.contains("out-of-range"),
-    }};
+    // 1. Log-tail landmarks along usableW=58 (trackLeft = 205):
+    // u=0 (x=205) -> 95% (q=5e-2); u=0.96 (x=205+55.68=260.68) -> 99.99% (q=1e-4); u=1.0 (x=263) -> 100%
+    slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 1, clientX: 205 }});
+    const leftStopSnap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
 
-    // 2. Overdrag 70px past left stop (x = 205 - 70 = 135 => 47.5%): knob stays pinned at 95, bar hatched!
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 205 + 0.96 * 58 }});
+    const q1e4Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 263 }});
+    const top100Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    // 2. Overdrag 70px past left stop (x = 205 - 70 = 135 => 47.5%): knob stays pinned at 0, bar hatched!
     slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 135 }});
     slAntiPct.dispatch("pointerup", {{ pointerId: 1 }});
     const overSnap1 = {{
@@ -1550,28 +1565,28 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       hatched: shAntiPct.classList.contains("out-of-range"),
     }};
 
-    // 4. Manual entry: "82.5%" -> hatched & knob=95; then "96.8" -> un-hatched & knob=96.8!
-    lblAntiPct.focus();
-    lblAntiPct.value = "82.5%";
-    lblAntiPct.dispatch("keydown", {{ key: "Enter" }});
-    const manualLow = {{
-      pct: state.antinodePercentile,
-      knob: slAntiPct.value,
-      lbl: lblAntiPct.value,
-      hatched: shAntiPct.classList.contains("out-of-range"),
+    // 4. Manual entry: percentile ("82.5%"), log-tail ("2e-4" => 99.98%, "10^-3" => 99.9%, "q=0.01" => 99%)
+    const enterText = (txt) => {{
+      lblAntiPct.focus();
+      lblAntiPct.value = txt;
+      lblAntiPct.dispatch("keydown", {{ key: "Enter" }});
+      return {{
+        pct: state.antinodePercentile,
+        knob: slAntiPct.value,
+        lbl: lblAntiPct.value,
+        hatched: shAntiPct.classList.contains("out-of-range"),
+      }};
     }};
+    const manualLow = enterText("82.5%");
+    const manual2e4 = enterText("2e-4");
+    const manualPow = enterText("10^-3");
+    const manualQ = enterText("q=0.01");
 
-    lblAntiPct.focus();
-    lblAntiPct.value = "96.8";
-    lblAntiPct.dispatch("keydown", {{ key: "Enter" }});
-    const manualHigh = {{
-      pct: state.antinodePercentile,
-      knob: slAntiPct.value,
-      lbl: lblAntiPct.value,
-      hatched: shAntiPct.classList.contains("out-of-range"),
-    }};
-
-    console.log(JSON.stringify({{ initSnap, midSnap, overSnap1, regrabNoJump, zeroSnap, manualLow, manualHigh }}));
+    console.log(JSON.stringify({{
+      initSnap, leftStopSnap, q1e4Snap, top100Snap,
+      overSnap1, regrabNoJump, zeroSnap,
+      manualLow, manual2e4, manualPow, manualQ,
+    }}));
     """
     f_js = tmp_path / "slider_overdrag_test.js"
     f_js.write_text(js_test, encoding="utf-8")
@@ -1579,33 +1594,47 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
         ["node", str(f_js)], capture_output=True, text=True, check=True
     )
     res = json.loads(proc.stdout.strip())
-    assert abs(res["initSnap"]["pct"] - 0.9625) < 1e-6
+    # Default is 99.9% (q = 1e-3), ~60.4% along track (knob = 604), un-hatched
+    assert abs(res["initSnap"]["pct"] - 0.999) < 1e-7
+    assert res["initSnap"]["knob"] == "604"
+    assert res["initSnap"]["lbl"] == "99.9%"
     assert res["initSnap"]["hatched"] is False
-    assert abs(res["midSnap"]["pct"] - 0.975) < 1e-6
-    assert res["midSnap"]["knob"] == "97.5"
-    assert res["midSnap"]["hatched"] is False
 
-    # Left overdrag keeps knob pinned at 95 while updating percentile & hatching the slider bar
+    # Log-tail track landmarks: 95% -> 99.99% -> 100%
+    assert abs(res["leftStopSnap"]["pct"] - 0.95) < 1e-7
+    assert res["leftStopSnap"]["knob"] == "0"
+    assert res["leftStopSnap"]["hatched"] is False
+    assert abs(res["q1e4Snap"]["pct"] - 0.9999) < 1e-7
+    assert res["q1e4Snap"]["knob"] == "960"
+    assert res["q1e4Snap"]["lbl"] == "99.99%"
+    assert res["top100Snap"]["pct"] == 1.0
+    assert res["top100Snap"]["knob"] == "1000"
+    assert res["top100Snap"]["lbl"] == "100%"
+
+    # Left overdrag keeps knob pinned at 0 while updating percentile & hatching the slider bar
     assert abs(res["overSnap1"]["pct"] - 0.475) < 1e-6
-    assert res["overSnap1"]["knob"] == "95"
+    assert res["overSnap1"]["knob"] == "0"
     assert res["overSnap1"]["lbl"] == "47.5%"
     assert res["overSnap1"]["hatched"] is True
 
     # Re-grabbing the pinned left knob preserves current <95% value without jumping, and reaches 0%
     assert abs(res["regrabNoJump"] - 0.475) < 1e-6
     assert res["zeroSnap"]["pct"] == 0.0
-    assert res["zeroSnap"]["knob"] == "95"
+    assert res["zeroSnap"]["knob"] == "0"
     assert res["zeroSnap"]["lbl"] == "0%"
     assert res["zeroSnap"]["hatched"] is True
 
-    # Manual entry works both below and inside [95%, 100%]
+    # Manual entry accepts both percentiles and log-tail q notation
     assert abs(res["manualLow"]["pct"] - 0.825) < 1e-6
-    assert res["manualLow"]["knob"] == "95"
+    assert res["manualLow"]["knob"] == "0"
     assert res["manualLow"]["hatched"] is True
-    assert abs(res["manualHigh"]["pct"] - 0.968) < 1e-6
-    assert res["manualHigh"]["knob"] == "96.8"
-    assert res["manualHigh"]["lbl"] == "96.8%"
-    assert res["manualHigh"]["hatched"] is False
+    assert abs(res["manual2e4"]["pct"] - 0.9998) < 1e-7
+    assert res["manual2e4"]["lbl"] == "99.98%"
+    assert res["manual2e4"]["hatched"] is False
+    assert abs(res["manualPow"]["pct"] - 0.999) < 1e-7
+    assert res["manualPow"]["lbl"] == "99.9%"
+    assert abs(res["manualQ"]["pct"] - 0.99) < 1e-7
+    assert res["manualQ"]["lbl"] == "99%"
 
 
 def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):

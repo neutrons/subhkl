@@ -11718,10 +11718,10 @@ def render_rainbow_html(
     position: relative;
     display: inline-flex;
     align-items: center;
-    width: 64px;
+    width: 68px;
     height: 12px;
     vertical-align: middle;
-    --anti-fill: 25%;
+    --anti-fill: 60.4%;
   }}
 
   .antinode-slider-shell::before {{
@@ -11810,7 +11810,7 @@ def render_rainbow_html(
     font-family: var(--font-display);
     font-size: 0.53rem;
     color: var(--text-dim);
-    width: 34px;
+    width: 42px;
     padding: 0 2px;
     margin: 0;
     background: transparent;
@@ -13179,9 +13179,9 @@ def render_rainbow_html(
             <button id="btn-nodal-antinodes" type="button" class="nodal-antinode-pill" title="Highlight 3D antinodal pockets |Re(W)| ≥ τ_global in reciprocal space (+Re gold, −Re purple)">Antinodes</button>
             <button id="btn-nodal-morse" type="button" class="nodal-morse-pill" title="Toggle 3D Morse capsules (∇Re W = 0) and map Mahalanobis-proximal Morse extrema onto the 2D Detector">Morse</button>
             <span class="antinode-slider-shell" id="antinode-slider-shell">
-              <input type="range" id="slider-antinode-pct" min="95" max="100" step="0.02" value="96.25" title="Global 3D Antinode |Re(W)| ≥ τ percentile (focused 95–100%; drag past left stop for 0–95%)" />
+              <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="604" title="Global 3D Antinode |Re(W)| ≥ τ log-tail quantile (95% → 99.99% → 100%; drag past left stop for 0–95%)" />
             </span>
-            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="96.25%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile threshold (0 to 100%)" title="Global |Re(W)| ≥ τ percentile cutoff — click to enter 0–100% manually, or drag slider past left stop" />
+            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.9, 99.98%) or tail q (e.g. 1e-3, 2e-4), or drag past left stop" />
             <input type="range" id="slider-morse-mahal" min="0.20" max="2.50" step="0.05" value="1.00" title="Mahalanobis distance threshold d_M ≤ σ from Morse extremum for 2D Detector mapping (1.00σ)" />
             <span id="lbl-morse-mahal" class="nodal-mahal-readout" title="Active Mahalanobis distance cutoff d_M for detector Morse mapping">1.0σ</span>
             <select id="sel-nodal-roi" title="3D Nodal Surface Region of Interest (Origin sphere, Selected Bragg Peak sphere, Active Laue Zone disk, or Shift+Drag / Right+Drag 3D Pan)">
@@ -15946,7 +15946,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     showPhaseVortices: true,       // 1D phase vortices (Re=0 ∩ Im=0) on 3D, Wulff & Detector
     showAntinodes: false,          // Highlight |Re(W)| >= τ(p) 3D antinode pockets
     showMorseCapsules: false,      // 3D capsules at Morse maxima (∇Re W = 0) & 2D Detector Mahalanobis mapping
-    antinodePercentile: 0.9625,    // 0.00 .. 1.00 global 3D sample percentile cutoff τ(p) for |Re(W)|
+    antinodePercentile: 0.999,     // 0.00 .. 1.00 global 3D sample percentile cutoff τ(p) (default 99.9%, q = 1e-3)
     morseMahalSigma: 1.0,          // 0.20 .. 2.50σ Mahalanobis distance cutoff d_M for mapping Morse extrema onto Bragg peaks
     _morseToggledManually: false,
     nodalSurfaceAlpha: 0.56,
@@ -22995,7 +22995,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showPhaseVortices ? 1 : 0,
       state.showAntinodes ? 1 : 0,
       state.showMorseCapsules ? 1 : 0,
-      Number(state.antinodePercentile ?? 0.9625).toFixed(5),
+      Number(state.antinodePercentile ?? 0.999).toFixed(6),
       Number(state.morseMahalSigma ?? 1.0).toFixed(3),
       (typeof nodalCtrl !== "undefined" && nodalCtrl) ? nodalCtrl.getDataSeq() : 0,
       holzKey,
@@ -24487,6 +24487,81 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
+  const ANTI_DEFAULT_PCT01 = 0.999; // q = 1e-3 (99.9%)
+  const ANTI_FOCUS_MIN = 95.0;      // q_max = 5e-2 (95%)
+  const ANTI_LOG_Q_MAX = 0.05;      // 5e-2 -> 95%
+  const ANTI_LOG_Q_MIN = 1e-4;      // 1e-4 -> 99.99%
+  const ANTI_LOG_SPAN_U = 0.96;     // [0, 0.96] log-tail 5e-2 -> 1e-4; (0.96, 1.0] final tick -> 100%
+  const ANTI_OVERDRAG_PX = 140.0;
+
+  function sliderUToAntinodePct01(uRaw) {{
+    const u = Math.max(0.0, Math.min(1.0, Number(uRaw) || 0.0));
+    if (u <= 0.0) return ANTI_FOCUS_MIN / 100.0;
+    if (u >= 1.0) return 1.0;
+    if (u <= ANTI_LOG_SPAN_U) {{
+      const t = u / ANTI_LOG_SPAN_U;
+      const logMax = Math.log10(ANTI_LOG_Q_MAX);
+      const logMin = Math.log10(ANTI_LOG_Q_MIN);
+      const q = Number(Math.pow(10.0, logMax + t * (logMin - logMax)).toPrecision(3));
+      return Math.max(ANTI_FOCUS_MIN / 100.0, Math.min(1.0 - ANTI_LOG_Q_MIN, 1.0 - q));
+    }}
+    const tTail = (u - ANTI_LOG_SPAN_U) / (1.0 - ANTI_LOG_SPAN_U);
+    const qTail = Math.round(ANTI_LOG_Q_MIN * (1.0 - tTail) * 1e5) / 1e5;
+    return Math.max(1.0 - ANTI_LOG_Q_MIN, Math.min(1.0, 1.0 - qTail));
+  }}
+
+  function antinodePct01ToSliderU(pct01Raw) {{
+    const p = Math.max(0.0, Math.min(1.0, Number(pct01Raw) || 0.0));
+    if (p <= ANTI_FOCUS_MIN / 100.0 + 1e-9) return 0.0;
+    if (p >= 1.0 - 1e-9) return 1.0;
+    const q = Math.max(0.0, 1.0 - p);
+    if (q >= ANTI_LOG_Q_MIN) {{
+      const logMax = Math.log10(ANTI_LOG_Q_MAX);
+      const logMin = Math.log10(ANTI_LOG_Q_MIN);
+      const t = (logMax - Math.log10(q)) / (logMax - logMin);
+      return Math.max(0.0, Math.min(ANTI_LOG_SPAN_U, t * ANTI_LOG_SPAN_U));
+    }}
+    return Math.max(
+      ANTI_LOG_SPAN_U,
+      Math.min(1.0, ANTI_LOG_SPAN_U + (1.0 - ANTI_LOG_SPAN_U) * (1.0 - q / ANTI_LOG_Q_MIN))
+    );
+  }}
+
+  function formatAntinodePctNumber(pct01Raw) {{
+    const p100 = Math.max(0.0, Math.min(100.0, (Number(pct01Raw) || 0.0) * 100.0));
+    if (p100 >= 99.99995) return "100";
+    if (p100 >= 99.989) return p100.toFixed(3).replace(/0+$/, "").replace(/\\.$/, "");
+    if (p100 >= 98.999) return p100.toFixed(2).replace(/0+$/, "").replace(/\\.$/, "");
+    return p100.toFixed(1).replace(/0+$/, "").replace(/\\.$/, "");
+  }}
+
+  function parseAntinodeCutoffInput(rawStr) {{
+    let s = String(rawStr || "").trim();
+    if (!s) return null;
+    const supMap = {{ "⁻": "-", "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9" }};
+    s = s.replace(/[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => (ch === "⁻" ? "^-" : supMap[ch] || ch)).replace(/\\^\\^+/g, "^");
+    const isExplicitQ = /^q\\s*[:=]/i.test(s);
+    if (isExplicitQ) s = s.replace(/^q\\s*[:=]\\s*/i, "").trim();
+    const hasPct = s.includes("%");
+    s = s.replace(/%/g, "").trim();
+    const mPow = s.match(/^([0-9]*\\.?[0-9]+\\s*[x×*]\\s*)?10\\s*\\^?\\s*(-[0-9]*\\.?[0-9]+)$/i);
+    if (!hasPct && mPow) {{
+      const coef = mPow[1] ? parseFloat(mPow[1]) : 1.0;
+      const exp = parseFloat(mPow[2]);
+      if (Number.isFinite(coef) && Number.isFinite(exp)) {{
+        const q = coef * Math.pow(10.0, exp);
+        return Math.max(0.0, Math.min(1.0, 1.0 - q));
+      }}
+    }}
+    const isSciTail = !hasPct && /[eE]\\s*-\\s*\\d+/.test(s);
+    const val = parseFloat(s);
+    if (!Number.isFinite(val)) return null;
+    if (isExplicitQ || isSciTail) {{
+      return Math.max(0.0, Math.min(1.0, 1.0 - val));
+    }}
+    return Math.max(0.0, Math.min(1.0, val / 100.0));
+  }}
+
   function syncNodalUI() {{
     const btnWulff = document.getElementById("btn-view-wulff");
     const btn3D = document.getElementById("btn-view-recip3d");
@@ -24549,14 +24624,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       btnMorse.disabled = !hasPhasedMtz;
       btnMorse.classList.toggle("active-btn", hasPhasedMtz && Boolean(state.showMorseCapsules));
     }}
-    const pctRaw = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? 0.9625))) * 100.0;
-    const pctVal = Math.round(pctRaw * 100.0) / 100.0;
-    const pctStr = Math.abs(pctVal - Math.round(pctVal)) < 1e-4
-      ? String(Math.round(pctVal))
-      : pctVal.toFixed(2).replace(/0$/, "");
-    const isOutOfRangeLeft = pctVal < 95.0 - 1e-5;
-    const clampedKnob = Math.max(95.0, Math.min(100.0, pctVal));
-    const fillFrac = ((clampedKnob - 95.0) / 5.0) * 100.0;
+    const pct01Cur = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
+    const pctStr = formatAntinodePctNumber(pct01Cur);
+    const tailQDisp = Math.max(0.0, 1.0 - pct01Cur);
+    const qSciTxt = tailQDisp > 0.0 ? `q=${{tailQDisp.toExponential(1).replace(".0e", "e")}}` : "q=0";
+    const isOutOfRangeLeft = pct01Cur * 100.0 < ANTI_FOCUS_MIN - 1e-5;
+    const sliderU = antinodePct01ToSliderU(pct01Cur);
+    const clampedKnob = Math.round(sliderU * 1000.0);
+    const fillFrac = sliderU * 100.0;
     const anyAntiActive = hasPhasedMtz && Boolean(state.showAntinodes || state.showMorseCapsules);
     if (shAntiPct) {{
       shAntiPct.classList.toggle("out-of-range", isOutOfRangeLeft);
@@ -24567,8 +24642,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       slAntiPct.disabled = !hasPhasedMtz;
       slAntiPct.value = String(clampedKnob);
       slAntiPct.title = isOutOfRangeLeft
-        ? `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}% — below 95% focus window; drag right or click readout to adjust)`
-        : `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}% — focused 95–100%; drag past left stop for 0–95%)`;
+        ? `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — below 95% log window; drag right or type percentile/q)`
+        : `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — log-tail 5e-2 → 1e-4 → 100%; drag past left stop for 0–95%)`;
     }}
     if (lblAntiPct) {{
       lblAntiPct.disabled = !hasPhasedMtz;
@@ -24684,7 +24759,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showPhaseVortices ? 1 : 0,
       state.showAntinodes ? 1 : 0,
       state.showMorseCapsules ? 1 : 0,
-      Number(state.antinodePercentile ?? 0.9625).toFixed(5),
+      Number(state.antinodePercentile ?? 0.999).toFixed(6),
       Number(state.morseMahalSigma ?? 1.0).toFixed(3),
       state.nodalRoiMode || "origin",
       (Number(state.nodalRoiRadiusMult) || 2.5).toFixed(2),
@@ -26636,7 +26711,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       : null;
     if (!mSum) return;
     if (mSum.totalMatched === 0) {{
-      const pDisp = (mSum.pct * 100).toFixed(2).replace(/0$/, "").replace(/\\.$/, "");
+      const pDisp = formatAntinodePctNumber(mSum.pct);
       setStatusLine(
         "[MORSE ∇Re=0]",
         `0 detector peaks within <strong>d_M ≤ ${{mSum.maxMahal.toFixed(2)}}σ</strong> at <strong>${{pDisp}}%</strong> global antinode cutoff`
@@ -26657,10 +26732,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     );
   }}
 
-  const ANTI_FOCUS_MIN = 95.0;
-  const ANTI_FOCUS_MAX = 100.0;
-  const ANTI_OVERDRAG_PX = 140.0;
-
   function applyAntinodePercentile(pct01, announce) {{
     state.antinodePercentile = Math.max(0.0, Math.min(1.0, Number(pct01) || 0.0));
     if (!state.showAntinodes && !state.showMorseCapsules) {{
@@ -26678,20 +26749,42 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (announce) announceDetectorMorseSummary();
   }}
 
+  function stepAntinodeCutoff(dir, bigStep) {{
+    const curPct01 = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
+    const cur100 = curPct01 * 100.0;
+    if (cur100 > ANTI_FOCUS_MIN + 1e-5 || (dir > 0 && cur100 >= ANTI_FOCUS_MIN - 1e-5)) {{
+      const uCur = antinodePct01ToSliderU(curPct01);
+      const du = bigStep ? 0.08 : 0.025;
+      const uNext = uCur + dir * du;
+      if (uNext < 0.0) {{
+        applyAntinodePercentile(Math.max(0.0, ANTI_FOCUS_MIN - (bigStep ? 2.0 : 0.5)) / 100.0, true);
+      }} else {{
+        applyAntinodePercentile(sliderUToAntinodePct01(Math.min(1.0, uNext)), true);
+      }}
+    }} else {{
+      const stepPct = bigStep ? 2.0 : 0.5;
+      const next100 = Math.max(0.0, cur100 + dir * stepPct);
+      if (next100 > ANTI_FOCUS_MIN) {{
+        applyAntinodePercentile(sliderUToAntinodePct01(0.025), true);
+      }} else {{
+        applyAntinodePercentile(next100 / 100.0, true);
+      }}
+    }}
+  }}
+
   const slAntinodePct = document.getElementById("slider-antinode-pct");
   if (slAntinodePct) {{
     let antiDragActive = false;
     let antiDragPointerId = null;
     let antiZeroRefX = 0.0;
     let antiTrackLeft = 0.0;
-    let antiUsableW = 54.0;
+    let antiUsableW = 58.0;
 
     function updateAntiFromPointerX(clientX) {{
-      let pct100;
       if (antiZeroRefX !== antiTrackLeft) {{
         const overPx = antiZeroRefX - clientX;
         if (overPx > 0.0) {{
-          pct100 = Math.max(0.0, Math.round((ANTI_FOCUS_MIN - (overPx / ANTI_OVERDRAG_PX) * ANTI_FOCUS_MIN) * 2.0) / 2.0);
+          const pct100 = Math.max(0.0, Math.round((ANTI_FOCUS_MIN - (overPx / ANTI_OVERDRAG_PX) * ANTI_FOCUS_MIN) * 2.0) / 2.0);
           applyAntinodePercentile(pct100 / 100.0, true);
           return;
         }}
@@ -26699,12 +26792,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
       if (clientX >= antiTrackLeft) {{
         const u = Math.min(1.0, (clientX - antiTrackLeft) / antiUsableW);
-        pct100 = Math.round((ANTI_FOCUS_MIN + (ANTI_FOCUS_MAX - ANTI_FOCUS_MIN) * u) * 50.0) / 50.0;
+        applyAntinodePercentile(sliderUToAntinodePct01(u), true);
       }} else {{
         const overPx = antiTrackLeft - clientX;
-        pct100 = Math.max(0.0, Math.round((ANTI_FOCUS_MIN - (overPx / ANTI_OVERDRAG_PX) * ANTI_FOCUS_MIN) * 2.0) / 2.0);
+        const pct100 = Math.max(0.0, Math.round((ANTI_FOCUS_MIN - (overPx / ANTI_OVERDRAG_PX) * ANTI_FOCUS_MIN) * 2.0) / 2.0);
+        applyAntinodePercentile(pct100 / 100.0, true);
       }}
-      applyAntinodePercentile(pct100 / 100.0, true);
     }}
 
     slAntinodePct.addEventListener("pointerdown", (e) => {{
@@ -26715,7 +26808,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const pad = 5.0;
       antiTrackLeft = rect.left + pad;
       antiUsableW = Math.max(16.0, rect.width - 2.0 * pad);
-      const curPct100 = Math.max(0.0, Math.min(100.0, Number(state.antinodePercentile ?? 0.9625) * 100.0));
+      const curPct100 = Math.max(0.0, Math.min(100.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01) * 100.0));
       if (curPct100 < ANTI_FOCUS_MIN - 1e-5 && e.clientX <= antiTrackLeft + 7.0) {{
         antiZeroRefX = e.clientX + ((ANTI_FOCUS_MIN - curPct100) / ANTI_FOCUS_MIN) * ANTI_OVERDRAG_PX;
       }} else {{
@@ -26744,57 +26837,47 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
     slAntinodePct.addEventListener("keydown", (e) => {{
       if (slAntinodePct.disabled) return;
-      const cur = Math.max(0.0, Math.min(100.0, Number(state.antinodePercentile ?? 0.9625) * 100.0));
       if (e.key === "ArrowLeft" || e.key === "ArrowDown") {{
         e.preventDefault();
-        const step = cur > ANTI_FOCUS_MIN ? 0.05 : 0.5;
-        applyAntinodePercentile(Math.max(0.0, cur - step) / 100.0, true);
+        stepAntinodeCutoff(-1.0, Boolean(e.shiftKey));
       }} else if (e.key === "ArrowRight" || e.key === "ArrowUp") {{
         e.preventDefault();
-        const step = cur >= ANTI_FOCUS_MIN ? 0.05 : 0.5;
-        applyAntinodePercentile(Math.min(100.0, cur + step) / 100.0, true);
+        stepAntinodeCutoff(1.0, Boolean(e.shiftKey));
       }}
     }});
 
     slAntinodePct.addEventListener("wheel", (e) => {{
       if (slAntinodePct.disabled) return;
       e.preventDefault();
-      const cur = Math.max(0.0, Math.min(100.0, Number(state.antinodePercentile ?? 0.9625) * 100.0));
-      const dir = e.deltaY < 0 ? 1.0 : -1.0;
-      const step = cur >= ANTI_FOCUS_MIN ? 0.05 : 1.0;
-      applyAntinodePercentile(Math.max(0.0, Math.min(100.0, cur + dir * step)) / 100.0, true);
+      stepAntinodeCutoff(e.deltaY < 0 ? 1.0 : -1.0, Boolean(e.shiftKey));
     }}, {{ passive: false }});
 
     slAntinodePct.addEventListener("input", () => {{
       if (antiDragActive) return;
       const v = parseFloat(slAntinodePct.value);
       if (Number.isFinite(v)) {{
-        applyAntinodePercentile(v / 100.0, true);
+        applyAntinodePercentile(sliderUToAntinodePct01(v / 1000.0), true);
       }}
     }});
 
     slAntinodePct.addEventListener("dblclick", () => {{
       if (slAntinodePct.disabled) return;
-      applyAntinodePercentile(0.9625, true);
+      applyAntinodePercentile(ANTI_DEFAULT_PCT01, true);
     }});
   }}
 
   const lblAntinodePct = document.getElementById("lbl-antinode-pct");
   if (lblAntinodePct) {{
     const commitManualAntinodePct = () => {{
-      const cleaned = String(lblAntinodePct.value || "").replace(/%/g, "").trim();
-      const parsed = parseFloat(cleaned);
-      if (Number.isFinite(parsed)) {{
-        applyAntinodePercentile(Math.max(0.0, Math.min(100.0, parsed)) / 100.0, true);
+      const parsed = parseAntinodeCutoffInput(lblAntinodePct.value);
+      if (parsed !== null) {{
+        applyAntinodePercentile(parsed, true);
       }} else {{
         syncNodalUI();
       }}
     }};
     lblAntinodePct.addEventListener("focus", () => {{
-      const pctCur = Math.round(Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? 0.9625))) * 10000.0) / 100.0;
-      lblAntinodePct.value = Math.abs(pctCur - Math.round(pctCur)) < 1e-4
-        ? String(Math.round(pctCur))
-        : pctCur.toFixed(2).replace(/0$/, "");
+      lblAntinodePct.value = formatAntinodePctNumber(state.antinodePercentile ?? ANTI_DEFAULT_PCT01);
       lblAntinodePct.select();
     }});
     lblAntinodePct.addEventListener("blur", commitManualAntinodePct);
@@ -26809,14 +26892,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         syncNodalUI();
       }} else if (e.key === "ArrowUp" || e.key === "ArrowDown") {{
         e.preventDefault();
-        const cur = Math.max(0.0, Math.min(100.0, Number(state.antinodePercentile ?? 0.9625) * 100.0));
-        const dir = e.key === "ArrowUp" ? 1.0 : -1.0;
-        const step = e.shiftKey ? 1.0 : (cur >= ANTI_FOCUS_MIN ? 0.05 : 0.5);
-        applyAntinodePercentile(Math.max(0.0, Math.min(100.0, cur + dir * step)) / 100.0, true);
-        const nextPct = Math.round(state.antinodePercentile * 10000.0) / 100.0;
-        lblAntinodePct.value = Math.abs(nextPct - Math.round(nextPct)) < 1e-4
-          ? String(Math.round(nextPct))
-          : nextPct.toFixed(2).replace(/0$/, "");
+        stepAntinodeCutoff(e.key === "ArrowUp" ? 1.0 : -1.0, Boolean(e.shiftKey));
+        lblAntinodePct.value = formatAntinodePctNumber(state.antinodePercentile ?? ANTI_DEFAULT_PCT01);
       }}
     }});
   }}
