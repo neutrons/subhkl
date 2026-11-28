@@ -1224,7 +1224,7 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
         d_min=2.0,
         ref_mtz_path=str(f_ref),
         heterodyne_mode="delta",
-        roi_radius_mult=3.0,
+        roi_radius_mult=6.5,
         roi_grid_size=36,
         vortex_grid_size=30,
     )
@@ -1235,7 +1235,12 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert len(nd["re_brick"]["vals_i16_b64"]) > 0
     assert len(nd["antinode_quantiles"]) == 101
     assert len(nd["antinode_tail_quantiles"]) == 101
+    assert len(nd["antinode_apex_quantiles"]) == 101
     assert len(nd["detector_antinode_tail_quantiles"]) == 101
+    assert len(nd["detector_antinode_apex_quantiles"]) == 101
+    assert nd["antinode_quantiles"] == nd["detector_antinode_quantiles"]
+    assert nd["antinode_tail_quantiles"] == nd["detector_antinode_tail_quantiles"]
+    assert nd["antinode_apex_quantiles"] == nd["detector_antinode_apex_quantiles"]
     assert len(nd["morse_maxima"]) >= 4
     max_morse_brick = max(abs(float(m["re_val"])) for m in nd["morse_maxima"])
     assert nd["antinode_quantiles"][-1] >= max_morse_brick - 1e-5
@@ -1245,7 +1250,10 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     html = render_rainbow_html(pl)
     assert 'id="btn-nodal-antinodes"' in html
     assert 'id="btn-nodal-morse"' in html
-    assert 'id="slider-antinode-pct"' in html
+    assert 'id="antinode-slider-shell"' in html
+    assert 'id="slider-antinode-pct" min="95" max="100"' in html
+    assert '<input type="text" id="lbl-antinode-pct"' in html
+    assert ".antinode-slider-shell.out-of-range::before" in html
 
     if shutil.which("node") is None:
         return
@@ -1280,7 +1288,7 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
       showWulffFriedel: false, showNodalPoints: false, showZoneArcs: false,
       showNodalSurfacesRe: false, showNodalSurfacesIm: true, showPhaseVortices: false,
       showAntinodes: true, showMorseCapsules: true, antinodePercentile: 0.0,
-      nodalSurfaceAlpha: 0.56, nodalRoiMode: "origin", nodalRoiRadiusMult: 3.0,
+      nodalSurfaceAlpha: 0.56, nodalRoiMode: "origin", nodalRoiRadiusMult: 6.5,
       dMin: 2.0, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
     }};
     const ctrl = createNodalSurfacesController({{
@@ -1307,6 +1315,15 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
       onUpdated: () => {{}},
     }});
     const roi = ctrl.resolveLiveRoi();
+    const subPeakRoi = {{
+      mode: "peak",
+      centerG: [0.16, 0.0, 0.0],
+      radiusG: 0.14,
+      slabActive: false,
+      slabNormal: [0, 0, 1],
+      slabCenterDot: 0,
+      slabHalfThick: 1,
+    }};
     state.antinodePercentile = 0.0;
     const st0 = ctrl.resolveAntinodeThreshold(roi);
     ctrl.render3DReciprocalView(mockCanvas, true);
@@ -1315,11 +1332,23 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     fillCalls = 0; strokeCalls = 0; textsDrawn.length = 0;
     state.antinodePercentile = 0.80;
     const st80 = ctrl.resolveAntinodeThreshold(roi);
+    const st80Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
+    const detTh80 = ctrl.resolveDetectorMorseThreshold();
     ctrl.render3DReciprocalView(mockCanvas, true);
     const fills80 = fillCalls;
 
+    state.antinodePercentile = 0.9625;
+    const st9625 = ctrl.resolveAntinodeThreshold(roi);
+    const st9625Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
+    const detTh9625 = ctrl.resolveDetectorMorseThreshold();
+
+    state.antinodePercentile = 0.9995;
+    const st9995 = ctrl.resolveAntinodeThreshold(roi);
+    const detTh9995 = ctrl.resolveDetectorMorseThreshold();
+
     state.antinodePercentile = 1.00;
     const st100 = ctrl.resolveAntinodeThreshold(roi);
+    const st100Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
     ctrl.render3DReciprocalView(mockCanvas, true);
     const detTh100 = ctrl.resolveDetectorMorseThreshold();
 
@@ -1352,7 +1381,10 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     ctrl.render3DReciprocalView(mockCanvas, true);
 
     console.log(JSON.stringify({{
-      st0, st80, st100, detTh100,
+      st0, st80, st80Sub, detTh80,
+      st9625, st9625Sub, detTh9625,
+      st9995, detTh9995,
+      st100, st100Sub, detTh100,
       fills0, fills80,
       fillsImOff0, fillsImOff80, fillsImOff100,
       textsImOff80,
@@ -1367,17 +1399,32 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     )
     out = json.loads(proc.stdout.strip())
     assert out["st0"]["tau"] == 0.0
-    assert out["st80"]["tau"] > 0.0
-    assert out["st100"]["tau"] > out["st80"]["tau"]
+    assert (
+        0.0
+        < out["st80"]["tau"]
+        < out["st9625"]["tau"]
+        < out["st9995"]["tau"]
+        < out["st100"]["tau"]
+    )
+    # Unified global sample quantile: 3D ROI threshold === sub-ROI threshold === 2D detector threshold
+    assert abs(out["st80"]["tau"] - out["st80Sub"]["tau"]) < 1e-9
+    assert abs(out["st80"]["tau"] - out["detTh80"]["tau"]) < 1e-9
+    assert abs(out["st9625"]["tau"] - out["st9625Sub"]["tau"]) < 1e-9
+    assert abs(out["st9625"]["tau"] - out["detTh9625"]["tau"]) < 1e-9
+    assert abs(out["st9995"]["tau"] - out["detTh9995"]["tau"]) < 1e-9
+    assert abs(out["st100"]["tau"] - out["st100Sub"]["tau"]) < 1e-9
+    assert abs(out["st100"]["tau"] - out["detTh100"]["tau"]) < 1e-9
     assert (
         out["st0"]["activeMorseCount"]
-        > out["st80"]["activeMorseCount"]
+        >= out["st80"]["activeMorseCount"]
+        >= out["st9625"]["activeMorseCount"]
+        >= out["st9995"]["activeMorseCount"]
         >= out["st100"]["activeMorseCount"]
         >= 1
     )
-    # At 100%, only the global/ROI top Morse extremum (and any exact Friedel mate) survives
+    assert out["st0"]["activeMorseCount"] > out["st9995"]["activeMorseCount"]
+    # At 100%, only the global top Morse extremum (and its exact Friedel mate) survives
     assert out["st100"]["activeMorseCount"] <= 2
-    assert out["detTh100"]["tau"] > 0.0
     assert out["fills0"] > out["fills80"] > 0
     # 3D antinode pockets render independently of Im=0 and shrink monotonically 0% -> 80% -> 100%
     assert out["fillsImOff0"] > out["fillsImOff80"] > out["fillsImOff100"] > 0
@@ -1385,6 +1432,180 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert not any("Im[" in t for t in out["textsImOff80"])
     assert out["strokesAt80"] > 0
     assert any("∇Re=0" in t for t in out["textsAfterHover"])
+
+
+def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
+    """Verify [95%, 100%] focused slider, pinned-knob left overdrag to 0% with hatched bar, and manual entry."""
+    if shutil.which("node") is None:
+        return
+
+    html = render_rainbow_html(build_rainbow_zone_payload())
+    start_idx = html.index("const ANTI_FOCUS_MIN = 95.0;")
+    end_idx = html.index("const slMorseMahal =", start_idx)
+    slider_js_block = html[start_idx:end_idx]
+
+    sync_start = html.index(
+        "const pctRaw = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile"
+    )
+    sync_end = html.index("const mahalSigma =", sync_start)
+    sync_js_block = html[sync_start:sync_end]
+
+    js_test = f"""
+    function makeEl(initVal = "") {{
+      const listeners = {{}};
+      const classes = new Set();
+      const styles = {{}};
+      return {{
+        value: initVal,
+        disabled: false,
+        title: "",
+        listeners,
+        classList: {{
+          toggle(c, on) {{ if (on) classes.add(c); else classes.delete(c); }},
+          contains(c) {{ return classes.has(c); }},
+        }},
+        style: {{
+          setProperty(k, v) {{ styles[k] = v; }},
+          getProperty(k) {{ return styles[k]; }},
+        }},
+        addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+        dispatch(ev, payload = {{}}) {{
+          const evObj = Object.assign({{ preventDefault() {{}} }}, payload);
+          (listeners[ev] || []).forEach(fn => fn(evObj));
+        }},
+        focus() {{ document.activeElement = this; this.dispatch("focus"); }},
+        blur() {{ if (document.activeElement === this) document.activeElement = null; this.dispatch("blur"); }},
+        select() {{}},
+        setPointerCapture() {{}},
+        releasePointerCapture() {{}},
+        getBoundingClientRect: () => ({{ left: 200, width: 64 }}),
+      }};
+    }}
+
+    const shAntiPct = makeEl();
+    const slAntiPct = makeEl("96.25");
+    const lblAntiPct = makeEl("96.25%");
+    const dom = {{
+      "antinode-slider-shell": shAntiPct,
+      "slider-antinode-pct": slAntiPct,
+      "lbl-antinode-pct": lblAntiPct,
+    }};
+    const document = {{
+      activeElement: null,
+      getElementById: (id) => dom[id] || null,
+    }};
+    const hasPhasedMtz = true;
+    const state = {{
+      showAntinodes: true,
+      showMorseCapsules: true,
+      stereoViewMode: "recip3d",
+      antinodePercentile: 0.9625,
+    }};
+    let _lastDetRenderSig = "x";
+    let _lastWulffRenderSig = "x";
+    function renderStereoInset() {{}}
+    function renderDetector() {{}}
+    function announceDetectorMorseSummary() {{}}
+    function syncNodalUI() {{
+      {sync_js_block}
+    }}
+    {slider_js_block}
+
+    syncNodalUI();
+    const initSnap = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 1. Midpoint of track (left=205, usableW=54 -> x=232 => 97.5%)
+    slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 1, clientX: 232 }});
+    const midSnap = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 2. Overdrag 70px past left stop (x = 205 - 70 = 135 => 47.5%): knob stays pinned at 95, bar hatched!
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 135 }});
+    slAntiPct.dispatch("pointerup", {{ pointerId: 1 }});
+    const overSnap1 = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 3. Grab pinned left knob again (clientX = 205) -> NO jump, then drag another 100px left -> clamps to 0%!
+    slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 2, clientX: 205 }});
+    const regrabNoJump = state.antinodePercentile;
+    slAntiPct.dispatch("pointermove", {{ pointerId: 2, clientX: 105 }});
+    slAntiPct.dispatch("pointerup", {{ pointerId: 2 }});
+    const zeroSnap = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 4. Manual entry: "82.5%" -> hatched & knob=95; then "96.8" -> un-hatched & knob=96.8!
+    lblAntiPct.focus();
+    lblAntiPct.value = "82.5%";
+    lblAntiPct.dispatch("keydown", {{ key: "Enter" }});
+    const manualLow = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    lblAntiPct.focus();
+    lblAntiPct.value = "96.8";
+    lblAntiPct.dispatch("keydown", {{ key: "Enter" }});
+    const manualHigh = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    console.log(JSON.stringify({{ initSnap, midSnap, overSnap1, regrabNoJump, zeroSnap, manualLow, manualHigh }}));
+    """
+    f_js = tmp_path / "slider_overdrag_test.js"
+    f_js.write_text(js_test, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(f_js)], capture_output=True, text=True, check=True
+    )
+    res = json.loads(proc.stdout.strip())
+    assert abs(res["initSnap"]["pct"] - 0.9625) < 1e-6
+    assert res["initSnap"]["hatched"] is False
+    assert abs(res["midSnap"]["pct"] - 0.975) < 1e-6
+    assert res["midSnap"]["knob"] == "97.5"
+    assert res["midSnap"]["hatched"] is False
+
+    # Left overdrag keeps knob pinned at 95 while updating percentile & hatching the slider bar
+    assert abs(res["overSnap1"]["pct"] - 0.475) < 1e-6
+    assert res["overSnap1"]["knob"] == "95"
+    assert res["overSnap1"]["lbl"] == "47.5%"
+    assert res["overSnap1"]["hatched"] is True
+
+    # Re-grabbing the pinned left knob preserves current <95% value without jumping, and reaches 0%
+    assert abs(res["regrabNoJump"] - 0.475) < 1e-6
+    assert res["zeroSnap"]["pct"] == 0.0
+    assert res["zeroSnap"]["knob"] == "95"
+    assert res["zeroSnap"]["lbl"] == "0%"
+    assert res["zeroSnap"]["hatched"] is True
+
+    # Manual entry works both below and inside [95%, 100%]
+    assert abs(res["manualLow"]["pct"] - 0.825) < 1e-6
+    assert res["manualLow"]["knob"] == "95"
+    assert res["manualLow"]["hatched"] is True
+    assert abs(res["manualHigh"]["pct"] - 0.968) < 1e-6
+    assert res["manualHigh"]["knob"] == "96.8"
+    assert res["manualHigh"]["lbl"] == "96.8%"
+    assert res["manualHigh"]["hatched"] is False
 
 
 def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
