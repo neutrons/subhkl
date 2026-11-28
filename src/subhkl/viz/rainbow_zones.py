@@ -25743,23 +25743,21 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         return;
       }}
       let factor = 1.0;
+      const is3d = state.stereoViewMode === "recip3d";
       if (ev.ctrlKey) {{
-        // Trackpad pinch-to-zoom (gentle 1:1 rate)
-        const dyPinch = Math.max(-14.0, Math.min(14.0, Number(ev.deltaY) || 0.0));
-        factor = Math.exp(-dyPinch * 0.0020);
-      }} else if (ev.deltaMode === 0) {{
-        // High-frequency pixel-mode trackpad two-finger scroll (strongly damped against momentum spikes)
-        const dyPad = Math.max(-14.0, Math.min(14.0, Number(ev.deltaY) || 0.0));
-        factor = Math.exp(-dyPad * 0.00060);
+        // Trackpad pinch-to-zoom (small pixel deltas with ctrlKey)
+        const dyPinch = Math.max(-35.0, Math.min(35.0, Number(ev.deltaY) || 0.0));
+        factor = Math.exp(-dyPinch * (is3d ? 0.0070 : 0.0045));
       }} else {{
-        // Discrete line/page mouse wheel (~5.5% per wheel click)
-        const rawDy = (ev.deltaMode === 1 ? ev.deltaY * 16.0 : ev.deltaY * 80.0) || 0.0;
-        const clampedDy = Math.max(-32.0, Math.min(32.0, rawDy));
-        factor = Math.exp(-clampedDy * 0.0017);
+        // Normalize discrete line/page wheels and pixel wheels (~15% per wheel notch in 3D, smooth on trackpads)
+        const rawDy = (ev.deltaMode === 1 ? ev.deltaY * 32.0 : (ev.deltaMode === 2 ? ev.deltaY * 120.0 : ev.deltaY)) || 0.0;
+        const maxStep = is3d ? 90.0 : 65.0;
+        const clampedDy = Math.max(-maxStep, Math.min(maxStep, rawDy));
+        factor = Math.exp(-clampedDy * (is3d ? 0.0016 : 0.0014));
       }}
-      if (state.stereoViewMode === "recip3d") {{
+      if (is3d) {{
         const cur3d = Number.isFinite(state.recip3dZoom) && state.recip3dZoom > 0 ? state.recip3dZoom : 1.0;
-        state.recip3dZoom = Math.max(0.15, Math.min(6.0, cur3d * factor));
+        state.recip3dZoom = Math.max(0.05, Math.min(12.0, cur3d * factor));
       }} else {{
         const curW = Number.isFinite(state.wulffZoom) && state.wulffZoom > 0 ? state.wulffZoom : 1.0;
         state.wulffZoom = Math.max(0.6, Math.min(10.0, curW * factor));

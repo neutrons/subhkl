@@ -2161,10 +2161,17 @@ def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
       if (pHit) foundIds.add(pHit.id);
     }}
     const bounds = ctrl.get3DSceneBounds();
+    // Zooming all the way out to 0.08 fits the full 1/d_min sphere comfortably inside the 500x500 window
+    state.recip3dZoom = 0.08;
+    arcsDrawn.length = 0;
+    ctrl.invalidate3D();
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    const zoomedOutArcCount = arcsDrawn.length;
     console.log(JSON.stringify({{
       foundIds: Array.from(foundIds).sort((a, b) => a - b),
       sceneRadius: bounds.radius,
       invDmin: bounds.invDmin,
+      zoomedOutArcCount,
     }}));
     """
     js_file = tmp_path / "run_recip3d_unclipped.js"
@@ -2178,3 +2185,4 @@ def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
     assert np.isclose(out["sceneRadius"], 0.0875, rtol=1e-4)
     assert out["sceneRadius"] < out["invDmin"] * 0.20
     assert out["foundIds"] == [101, 102, 103, 104, 105]
+    assert out["zoomedOutArcCount"] >= 5

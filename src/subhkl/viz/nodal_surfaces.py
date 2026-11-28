@@ -3865,7 +3865,7 @@ def get_nodal_surfaces_js() -> str:
     function get3DZoom() {
       const z = Number(deps.state && deps.state.recip3dZoom);
       if (!Number.isFinite(z) || z <= 0.0) return 1.0;
-      return Math.max(0.15, Math.min(6.0, z));
+      return Math.max(0.05, Math.min(12.0, z));
     }
 
     function get3DSceneBounds(liveRoi) {
@@ -4584,12 +4584,13 @@ def get_nodal_surfaces_js() -> str:
           }
         }
         drawList.sort((a, b) => a.z - b.z);
+        const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(zoom, 0.32)));
         for (let i = 0; i < drawList.length; i++) {
           const it = drawList[i];
           if (!it.isFriedel) {
-            const rBase = (isExp ? 3.5 : 2.7) * Math.max(0.58, Math.min(1.55, it.sc));
+            const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
             const rad = it.isFocus ? rBase + 2.4 : rBase;
-            screenPeakHits3D.push({ peak: it.p, x: it.x, y: it.y, r: Math.max(7.5, rad + 3.5), z: it.z });
+            screenPeakHits3D.push({ peak: it.p, x: it.x, y: it.y, r: Math.max(6.5, rad + 3.5), z: it.z });
           }
           if (it.z < -0.20 && !it.isFocus && !it.mHit && !it.inRoi) {
             backSpotList.push(it);
@@ -4601,10 +4602,11 @@ def get_nodal_surfaces_js() -> str:
 
       function renderSpotBatch(spotBatch) {
         if (spotBatch.length === 0) return;
+        const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(zoom, 0.32)));
         ctx.save();
         for (let i = 0; i < spotBatch.length; i++) {
           const it = spotBatch[i];
-          const rBase = (isExp ? 3.5 : 2.7) * Math.max(0.58, Math.min(1.55, it.sc));
+          const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
           const rad = it.isFocus ? rBase + 2.4 : (it.isFriedel ? rBase * 0.78 : rBase);
           const col = deps.getWulffPeakColor(it.p);
           const mHit = it.mHit;
