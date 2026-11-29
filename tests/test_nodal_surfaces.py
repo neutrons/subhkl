@@ -395,8 +395,9 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
     assert 'id="stereo-nodal-bar"' in html
     assert 'id="mtz-status-badge"' in html
     assert "Unit Cell..." in html
+    assert '<option value="peak">ROI: Peak / Pan</option>' in html
     assert '<option value="zone">ROI: Zone Disk</option>' in html
-    assert '<option value="pan">ROI: Pan 3D</option>' in html
+    assert '<option value="pan">' not in html
     assert 'id="btn-nodal-reset"' in html
     assert "createNodalSurfacesController" in html
 
@@ -536,7 +537,7 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
     assert counts["strokesAfterDet"] > counts["strokesAfterWulff"]
     assert counts["fetchesDuringCachedRoi"] == 0
     assert counts["panFinite"] is True
-    assert counts["modeAfterPan"] == "pan"
+    assert counts["modeAfterPan"] == "peak"
     assert counts["modeAfterReset"] == "origin"
     assert counts["zoomAfterReset"] == 1.0
     assert counts["clearedActive"] is False
@@ -2186,3 +2187,280 @@ def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
     assert out["sceneRadius"] < out["invDmin"] * 0.20
     assert out["foundIds"] == [101, 102, 103, 104, 105]
     assert out["zoomedOutArcCount"] >= 5
+
+
+def test_detector_peak_click_focuses_3d_view_and_unifies_peak_pan(tmp_path: Path):
+    """Clicking any peak on the detector panel focuses the 3D view on that peak and unifies Peak/Pan 3D ROI."""
+    import re
+
+    if shutil.which("node") is None:
+        return
+
+    payload = {
+        "instrument": "CG4D",
+        "space_group": "P 21 21 21",
+        "unit_cell": [50.0, 50.0, 50.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 0.02]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [2.0, 4.5],
+        "d_min": 1.6,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 11,
+                "hkl": [3, -2, 4],
+                "asu_hkl": [2, 3, 4],
+                "det_x": -80.0,
+                "det_y": 0.05,
+                "det_el": 4.0,
+                "d_spacing": 2.3,
+                "wavelength": 3.1,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.557086, -0.371391, 0.742781],
+                "q_hat_lab": [0.557086, -0.371391, 0.742781],
+            },
+            {
+                "id": 22,
+                "hkl": [-4, 1, 2],
+                "asu_hkl": [1, 2, 4],
+                "det_x": 95.0,
+                "det_y": -0.10,
+                "det_el": -8.0,
+                "d_spacing": 2.4,
+                "wavelength": 3.3,
+                "intensity": 210.0,
+                "sigma": 6.0,
+                "q_hat": [-0.872872, 0.218218, 0.436436],
+                "q_hat_lab": [-0.872872, 0.218218, 0.436436],
+            },
+        ],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzFocus = { state, nodalCtrl, detToScreen, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const stereoArcs = [];
+function makeCtx(isStereo) {
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {},
+    arc(x, y, r) { if (isStereo) stereoArcs.push({ x, y, r }); },
+    ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {}, stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+    setLineDash() {}, fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0.05", max: "0.95", step: "0.01",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() { if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo"); return el._ctx; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let rafQueue = [];
+let nextRafId = 1;
+globalThis.requestAnimationFrame = (fn) => { const id = nextRafId++; rafQueue.push({ id, fn }); return id; };
+globalThis.cancelAnimationFrame = (id) => { rafQueue = rafQueue.filter(it => it.id !== id); };
+function drainRaf(maxFrames = 60) {
+  let frames = 0;
+  while (rafQueue.length > 0 && frames < maxFrames) {
+    const batch = rafQueue.slice();
+    rafQueue = [];
+    for (const item of batch) item.fn();
+    frames++;
+  }
+  return frames;
+}
+globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const { state, nodalCtrl, detToScreen, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector } = globalThis.__rzFocus;
+// Open 3D Reciprocal Space in Split View (WITHOUT any phased MTZ loaded!)
+state.showStereo = true;
+state.wulffExpanded = true;
+state.stereoViewMode = "recip3d";
+syncWulffUI();
+syncNodalUI();
+renderDetector();
+renderStereoInset(true);
+drainRaf();
+
+const selRoiEl = getEl("sel-nodal-roi");
+const roiDisabledWithoutPhases = selRoiEl.disabled;
+
+// Click peak #11 (-80.0, 0.05) on detector canvas -> must focus 3D view on G(3, -2, 4) = [0.06, -0.04, 0.08]
+const pk1 = PEAKS.find(p => p.id === 11);
+const [sx1, sy1] = detToScreen(pk1.det_x, getPeakVert(pk1), 600, 600, 0.45);
+const detCanvas = getEl("canvas-detector");
+rafQueue = [];
+detCanvas.dispatchEvent({ type: "click", clientX: sx1, clientY: sy1, preventDefault() {}, stopPropagation() {} });
+const glideFramesPeak1 = drainRaf();
+const boundsPeak1 = nodalCtrl.get3DSceneBounds();
+const modePeak1 = state.nodalRoiMode;
+const selValuePeak1 = selRoiEl.value;
+// Peak #11 must now sit right at the 3D canvas center (300, 300)!
+const hitAtCenter1 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
+
+// Pan 3D away from peak #11 -> stays in unified "peak" mode and translates center smoothly
+nodalCtrl.panByScreenDelta(30.0, -20.0, 600.0, 600.0);
+renderStereoInset(true);
+const boundsAfterPan = nodalCtrl.get3DSceneBounds();
+const modeAfterPan = state.nodalRoiMode;
+
+// Click peak #22 (+95.0, -0.10) on detector canvas -> clears pan offset and glides 3D view to G(-4, 1, 2) = [-0.08, 0.02, 0.04]
+const pk2 = PEAKS.find(p => p.id === 22);
+const [sx2, sy2] = detToScreen(pk2.det_x, getPeakVert(pk2), 600, 600, 0.45);
+rafQueue = [];
+detCanvas.dispatchEvent({ type: "click", clientX: sx2, clientY: sy2, preventDefault() {}, stopPropagation() {} });
+const glideFramesPeak2 = drainRaf();
+const boundsPeak2 = nodalCtrl.get3DSceneBounds();
+const hitAtCenter2 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
+
+// Reset 3D button restores origin focus
+getEl("btn-nodal-reset").click();
+const boundsReset = nodalCtrl.get3DSceneBounds();
+const modeReset = state.nodalRoiMode;
+
+console.log(JSON.stringify({
+  roiDisabledWithoutPhases,
+  selectedId1: state.selectedPeakId,
+  glideFramesPeak1,
+  boundsPeak1: boundsPeak1.center,
+  modePeak1,
+  selValuePeak1,
+  hitAtCenter1Id: hitAtCenter1 ? hitAtCenter1.id : null,
+  boundsAfterPan: boundsAfterPan.center,
+  modeAfterPan,
+  glideFramesPeak2,
+  boundsPeak2: boundsPeak2.center,
+  hitAtCenter2Id: hitAtCenter2 ? hitAtCenter2.id : null,
+  boundsReset: boundsReset.center,
+  modeReset,
+}));
+"""
+    )
+    js_path = tmp_path / "focus_3d_on_det_click.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["roiDisabledWithoutPhases"] is False
+    assert out["modePeak1"] == "peak"
+    assert out["selValuePeak1"] == "peak"
+    assert out["glideFramesPeak1"] >= 2
+    assert np.allclose(out["boundsPeak1"], [0.06, -0.04, 0.08], atol=1e-4)
+    assert out["hitAtCenter1Id"] == 11
+    # 3D pan stays in unified "peak" mode while translating away from G(3,-2,4)
+    assert out["modeAfterPan"] == "peak"
+    assert (
+        np.linalg.norm(np.array(out["boundsAfterPan"]) - np.array([0.06, -0.04, 0.08]))
+        > 0.01
+    )
+    # Clicking second detector peak re-focuses 3D view onto G(-4, 1, 2) = [-0.08, 0.02, 0.04]
+    assert out["glideFramesPeak2"] >= 2
+    assert np.allclose(out["boundsPeak2"], [-0.08, 0.02, 0.04], atol=1e-4)
+    assert out["hitAtCenter2Id"] == 22
+    # Reset 3D restores origin
+    assert out["modeReset"] == "origin"
+    assert np.allclose(out["boundsReset"], [0.0, 0.0, 0.0], atol=1e-6)

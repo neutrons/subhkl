@@ -13191,11 +13191,10 @@ def render_rainbow_html(
             <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.9, 99.98%) or tail q (e.g. 1e-3, 2e-4), or drag past left stop" />
             <input type="range" id="slider-morse-mahal" min="0.20" max="2.50" step="0.05" value="1.00" title="3D Mahalanobis ellipsoid radius &amp; peak-matching cutoff d_M ≤ σ around ∇Re W = 0 (1.00σ)" />
             <span id="lbl-morse-mahal" class="nodal-mahal-readout" title="Active Mahalanobis ellipsoid radius &amp; detector matching cutoff d_M ≤ σ">1.0σ</span>
-            <select id="sel-nodal-roi" title="3D Nodal Surface Region of Interest (Origin sphere, Selected Bragg Peak sphere, Active Laue Zone disk, or Shift+Drag / Right+Drag 3D Pan)">
+            <select id="sel-nodal-roi" title="3D Focus &amp; Nodal ROI (Origin, Clicked Bragg Peak / Shift+Drag or Right+Drag 3D Pan, or Active Laue Zone disk)">
               <option value="origin">ROI: Origin</option>
-              <option value="peak">ROI: Peak</option>
+              <option value="peak">ROI: Peak / Pan</option>
               <option value="zone">ROI: Zone Disk</option>
-              <option value="pan">ROI: Pan 3D</option>
             </select>
             <input type="range" id="slider-nodal-roi" min="0.8" max="5.5" step="0.1" value="2.5" title="Adjust 3D nodal surface ROI radius (2.5× a⋆)" />
             <button id="btn-load-ref-mtz" type="button" title="Load heterodyne reference F₀ .mtz (with phase, e.g. heavy-atom / reference structure factor) for interference nodal surfaces &amp; vortices">Ref F₀</button>
@@ -24760,8 +24759,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       lblMorseMahal.classList.toggle("active-mahal", hasPhasedMtz && Boolean(state.showMorseCapsules));
     }}
     if (selRoi) {{
-      selRoi.disabled = !hasPhasedMtz;
-      selRoi.value = state.nodalRoiMode || "origin";
+      selRoi.disabled = false;
+      const normRoi = state.nodalRoiMode === "pan" ? "peak" : (state.nodalRoiMode || "origin");
+      selRoi.value = normRoi;
     }}
     if (slRoi) {{
       slRoi.disabled = !hasPhasedMtz;
@@ -24806,12 +24806,34 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return (doc && doc.nodal_data) ? doc.nodal_data : null;
   }}
 
+  function focusRecip3DOnPeak(peakObj) {{
+    if (!nodalCtrl || !peakObj) return;
+    if (typeof nodalCtrl.focusOnPeak === "function") {{
+      nodalCtrl.focusOnPeak(peakObj);
+    }} else {{
+      state.nodalRoiMode = "peak";
+      nodalCtrl.onLiveRoiChanged();
+    }}
+    syncNodalUI();
+    _lastWulffRenderSig = "";
+    renderStereoInset(true);
+    renderDetector();
+  }}
+
   function maybeRefreshNodalRoiOnSelection(kind) {{
-    if (!nodalCtrl || !nodalCtrl.hasPhases()) return;
-    if (
-      (kind === "peak" && state.nodalRoiMode === "peak") ||
-      (kind === "zone" && state.nodalRoiMode === "zone")
-    ) {{
+    if (!nodalCtrl) return;
+    const normMode = state.nodalRoiMode === "pan" ? "peak" : (state.nodalRoiMode || "origin");
+    if (kind === "peak" && normMode === "peak") {{
+      if (state.selectedPeakObj && typeof nodalCtrl.focusOnPeak === "function") {{
+        nodalCtrl.focusOnPeak(state.selectedPeakObj);
+      }} else {{
+        nodalCtrl.onLiveRoiChanged();
+      }}
+      syncNodalUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
+    }} else if (kind === "zone" && normMode === "zone") {{
       nodalCtrl.onLiveRoiChanged();
       _lastWulffRenderSig = "";
       renderStereoInset(true);
@@ -25717,12 +25739,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.selectedPeakObj = hit;
       state.activeOrbitId = hit.asu_orbit_id || null;
       updatePeakInspector(hit);
-      maybeRefreshNodalRoiOnSelection("peak");
+      focusRecip3DOnPeak(hit);
     }} else if (nodalHit) {{
       state.selectedPeakId = null;
       state.selectedPeakObj = null;
       state.activeOrbitId = null;
       updateNodalInspector(nodalHit.nodal);
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
     }} else {{
       state.selectedPeakId = null;
       state.selectedPeakObj = null;
@@ -25734,6 +25759,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         updateZoneInspector(arcHit.zone, arcHit.holzN || 0);
         maybeRefreshNodalRoiOnSelection("zone");
       }}
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
     }}
   }});
 
@@ -27032,6 +27060,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   if (selNodalRoi) {{
     selNodalRoi.addEventListener("change", () => {{
       state.nodalRoiMode = selNodalRoi.value || "origin";
+      if (state.nodalRoiMode === "peak" && nodalCtrl && typeof nodalCtrl.clearCustomPanOffset === "function") {{
+        nodalCtrl.clearCustomPanOffset();
+      }}
       syncNodalUI();
       if (nodalCtrl) nodalCtrl.onLiveRoiChanged();
       _lastWulffRenderSig = "";

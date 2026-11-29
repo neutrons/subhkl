@@ -1682,16 +1682,15 @@ def compute_nodal_surfaces_payload(
     slab_offset_g = 0.0
     slab_half_thickness_g: float | None = None
 
-    if mode_roi == "peak" and roi_center_hkl is not None and len(roi_center_hkl) == 3:
-        center_hkl = np.asarray(roi_center_hkl, dtype=np.float64)
-    elif (
-        mode_roi == "pan"
-        and roi_center_g_override is not None
-        and len(roi_center_g_override) == 3
-    ):
-        center_hkl = ub_inv @ np.asarray(roi_center_g_override, dtype=np.float64)
-    elif mode_roi == "pan" and roi_center_hkl is not None and len(roi_center_hkl) == 3:
-        center_hkl = np.asarray(roi_center_hkl, dtype=np.float64)
+    if mode_roi in ("peak", "pan"):
+        if roi_center_g_override is not None and len(roi_center_g_override) == 3:
+            center_hkl = ub_inv @ np.asarray(roi_center_g_override, dtype=np.float64)
+            mode_roi = "peak"
+        elif roi_center_hkl is not None and len(roi_center_hkl) == 3:
+            center_hkl = np.asarray(roi_center_hkl, dtype=np.float64)
+            mode_roi = "peak"
+        else:
+            mode_roi = "origin"
     elif mode_roi == "zone" and roi_zone_uvw is not None and len(roi_zone_uvw) == 3:
         uvw = np.asarray(roi_zone_uvw, dtype=np.float64)
         t_sample = ub_inv_t @ uvw
@@ -2294,8 +2293,22 @@ def get_nodal_surfaces_js() -> str:
     let brickFetchInProgress = false;
     const brickCache = new Map();
     let lastSingleOriginData = (nodalData && nodalData.has_phases && !nodalData.ref_has_phases) ? nodalData : null;
-    let panCenterG = [0.0, 0.0, 0.0];
-    let animCenterG = [0.0, 0.0, 0.0];
+    const initPanG = (deps.state && Array.isArray(deps.state.nodalPanCenterG) && deps.state.nodalPanCenterG.length === 3)
+      ? deps.state.nodalPanCenterG.slice(0, 3)
+      : ((nodalData && nodalData.roi && (nodalData.roi.mode === "peak" || nodalData.roi.mode === "pan") && Array.isArray(nodalData.roi.center_g) && nodalData.roi.center_g.length === 3)
+          ? nodalData.roi.center_g.slice(0, 3)
+          : [0.0, 0.0, 0.0]);
+    let panCenterG = [
+      Number(initPanG[0]) || 0.0,
+      Number(initPanG[1]) || 0.0,
+      Number(initPanG[2]) || 0.0,
+    ];
+    let hasCustomPanOffset = Boolean(
+      deps.state && Array.isArray(deps.state.nodalPanCenterG) && deps.state.nodalPanCenterG.length === 3
+    );
+    let animCenterG = [panCenterG[0], panCenterG[1], panCenterG[2]];
+    let glideAnimRafId = null;
+    let lastGlideCanvas = null;
 
     function makeBrickKey(nd) {
       if (!nd || !nd.has_phases) return "";
@@ -2336,6 +2349,23 @@ def get_nodal_surfaces_js() -> str:
       return Math.max(1e-4, (a + b + c) / 3.0);
     }
 
+    function computePeakCenterG(sp, ubOpt) {
+      if (!sp) return null;
+      const ub = ubOpt !== undefined ? ubOpt : deps.getActiveUbMatrix();
+      if (Array.isArray(sp.hkl) && sp.hkl.length === 3 && ub && (sp.hkl[0] || sp.hkl[1] || sp.hkl[2])) {
+        return [
+          ub[0][0] * sp.hkl[0] + ub[0][1] * sp.hkl[1] + ub[0][2] * sp.hkl[2],
+          ub[1][0] * sp.hkl[0] + ub[1][1] * sp.hkl[1] + ub[1][2] * sp.hkl[2],
+          ub[2][0] * sp.hkl[0] + ub[2][1] * sp.hkl[1] + ub[2][2] * sp.hkl[2],
+        ];
+      }
+      if (Array.isArray(sp.q_hat) && sp.q_hat.length >= 3 && Number(sp.d_spacing) > 1e-6) {
+        const invD = 1.0 / Number(sp.d_spacing);
+        return [sp.q_hat[0] * invD, sp.q_hat[1] * invD, sp.q_hat[2] * invD];
+      }
+      return null;
+    }
+
     function resolveLiveRoi() {
       const st = deps.state;
       const ub = deps.getActiveUbMatrix();
@@ -2346,7 +2376,8 @@ def get_nodal_surfaces_js() -> str:
             : computeMeanGStarFromUb(ub));
       const mult = Math.max(0.6, Math.min(8.0, Number(st.nodalRoiRadiusMult) || 2.5));
       const radiusG = Math.max(1e-4, mult * meanGStar);
-      const mode = st.nodalRoiMode || "origin";
+      const rawMode = st.nodalRoiMode || "origin";
+      const mode = rawMode === "pan" ? "peak" : rawMode;
       let centerG = [0.0, 0.0, 0.0];
       let slabActive = false;
       let slabNormal = [0.0, 0.0, 1.0];
@@ -2356,18 +2387,24 @@ def get_nodal_surfaces_js() -> str:
       let zoneLabel = "";
 
       if (mode === "peak") {
-        const sp = st.selectedPeakObj;
-        if (sp && Array.isArray(sp.hkl) && sp.hkl.length === 3 && ub) {
-          centerG = [
-            ub[0][0] * sp.hkl[0] + ub[0][1] * sp.hkl[1] + ub[0][2] * sp.hkl[2],
-            ub[1][0] * sp.hkl[0] + ub[1][1] * sp.hkl[1] + ub[1][2] * sp.hkl[2],
-            ub[2][0] * sp.hkl[0] + ub[2][1] * sp.hkl[1] + ub[2][2] * sp.hkl[2],
-          ];
-        } else if (nodalData && nodalData.roi && nodalData.roi.mode === "peak" && Array.isArray(nodalData.roi.center_g)) {
-          centerG = nodalData.roi.center_g.slice(0, 3);
+        if (hasCustomPanOffset) {
+          centerG = [panCenterG[0], panCenterG[1], panCenterG[2]];
+        } else {
+          const spG = computePeakCenterG(st.selectedPeakObj, ub);
+          if (spG) {
+            panCenterG = [spG[0], spG[1], spG[2]];
+            centerG = [spG[0], spG[1], spG[2]];
+          } else if (Math.hypot(panCenterG[0], panCenterG[1], panCenterG[2]) > 1e-8) {
+            centerG = [panCenterG[0], panCenterG[1], panCenterG[2]];
+          } else if (
+            nodalData &&
+            nodalData.roi &&
+            (nodalData.roi.mode === "peak" || nodalData.roi.mode === "pan") &&
+            Array.isArray(nodalData.roi.center_g)
+          ) {
+            centerG = nodalData.roi.center_g.slice(0, 3);
+          }
         }
-      } else if (mode === "pan") {
-        centerG = [panCenterG[0], panCenterG[1], panCenterG[2]];
       } else if (mode === "zone") {
         const actZones = deps.getActiveZoneObjects() || [];
         const selZone = actZones.find(z => z.zone_id === st.selectedZoneId) || actZones[0] || null;
@@ -4293,20 +4330,31 @@ def get_nodal_surfaces_js() -> str:
       const zoom3d = get3DZoom();
 
       // Smoothly glide camera center toward liveRoi.centerG when translating between Origin / Peak / Pan
+      lastGlideCanvas = stereoCanvas;
       const tgt = liveRoi.centerG;
       const remDist = Math.hypot(tgt[0] - animCenterG[0], tgt[1] - animCenterG[1], tgt[2] - animCenterG[2]);
+      let animStillGliding = false;
       if (remDist > 1e-6) {
         const snapEps = Math.max(1e-5, liveRoi.meanGStar * 0.008);
-        if (remDist <= snapEps) {
+        if (remDist <= snapEps || typeof requestAnimationFrame !== "function") {
           animCenterG = [tgt[0], tgt[1], tgt[2]];
         } else {
-          const alpha = 0.28;
+          const alpha = 0.32;
           animCenterG = [
             animCenterG[0] + (tgt[0] - animCenterG[0]) * alpha,
             animCenterG[1] + (tgt[1] - animCenterG[1]) * alpha,
             animCenterG[2] + (tgt[2] - animCenterG[2]) * alpha,
           ];
+          animStillGliding = true;
         }
+      }
+      if (animStillGliding && glideAnimRafId === null && typeof requestAnimationFrame === "function") {
+        glideAnimRafId = requestAnimationFrame(() => {
+          glideAnimRafId = null;
+          if (lastGlideCanvas && deps.state.showStereo && deps.state.stereoViewMode === "recip3d") {
+            render3DReciprocalView(lastGlideCanvas, true);
+          }
+        });
       }
 
       const hovRef = st.hoveredPeakObj ? `${st.hoveredPeakObj.id}:${(st.hoveredPeakObj.hkl || []).join(",")}` : String(st.hoveredPeakId);
@@ -4452,6 +4500,17 @@ def get_nodal_surfaces_js() -> str:
         }
       } else {
         drawCircle3D([0, 0, 0], sceneR, camRight, camUp, "rgba(56, 189, 248, 0.24)", 1.0, [4, 4]);
+        if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
+          const pC = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom);
+          ctx.save();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.72)";
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(pC[0] - 5, pC[1]); ctx.lineTo(pC[0] + 5, pC[1]);
+          ctx.moveTo(pC[0], pC[1] - 5); ctx.lineTo(pC[0], pC[1] + 5);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
 
       // 2. Active Laue Zone reciprocal planes (nodal planes G . t_uvw = 0) & zone-intersection lines
@@ -4460,7 +4519,7 @@ def get_nodal_surfaces_js() -> str:
         const invUb = deps.mat3Inv(ub);
         if (invUb) {
           const planeR = (nodalData && nodalData.has_phases) ? liveRoi.radiusG : sceneR * 0.92;
-          const planeCenter = (nodalData && nodalData.has_phases) ? liveRoi.centerG : [0, 0, 0];
+          const planeCenter = liveRoi.centerG;
           const zNormals = [];
           ctx.save();
           for (let zi = 0; zi < Math.min(actZones.length, 6); zi++) {
@@ -5516,11 +5575,13 @@ def get_nodal_surfaces_js() -> str:
       const selPeak = st.selectedPeakObj;
       const actZones = deps.getActiveZoneObjects();
       const selZone = actZones.find(z => z.zone_id === st.selectedZoneId) || actZones[0] || null;
+      const liveRoiReq = resolveLiveRoi();
+      const normRoiMode = (st.nodalRoiMode === "pan") ? "peak" : (st.nodalRoiMode || "origin");
       const body = Object.assign({
         heterodyne_mode: st.heterodyneMode || "delta",
-        roi_mode: st.nodalRoiMode || "origin",
+        roi_mode: normRoiMode,
         roi_center_hkl: (selPeak && Array.isArray(selPeak.hkl)) ? selPeak.hkl : null,
-        roi_center_g: st.nodalRoiMode === "pan" ? panCenterG.slice() : null,
+        roi_center_g: normRoiMode === "peak" ? liveRoiReq.centerG.slice() : null,
         roi_zone_uvw: (selZone && Array.isArray(selZone.uvw)) ? selZone.uvw : null,
         roi_zone_order: 0,
         roi_radius_mult: Number(st.nodalRoiRadiusMult) || 2.5,
@@ -5600,6 +5661,24 @@ def get_nodal_surfaces_js() -> str:
       }, typeof delayMs === "number" ? delayMs : 110);
     }
 
+    function focusOnPeak(peakObj) {
+      const pg = computePeakCenterG(peakObj);
+      if (!pg) return false;
+      panCenterG = [pg[0], pg[1], pg[2]];
+      hasCustomPanOffset = false;
+      deps.state.nodalRoiMode = "peak";
+      onLiveRoiChanged();
+      return true;
+    }
+
+    function clearCustomPanOffset() {
+      hasCustomPanOffset = false;
+      const pg = computePeakCenterG(deps.state.selectedPeakObj);
+      if (pg) {
+        panCenterG = [pg[0], pg[1], pg[2]];
+      }
+    }
+
     // Translate 3D reciprocal-space ROI smoothly via Shift+drag / right-drag on the 3D canvas
     function panByScreenDelta(dxPx, dyPx, canvasW, canvasH) {
       const dx = Math.max(-80.0, Math.min(80.0, Number(dxPx) || 0.0));
@@ -5612,13 +5691,24 @@ def get_nodal_surfaces_js() -> str:
         panCenterG = [0.0, 0.0, 0.0];
       }
       const curRoi = resolveLiveRoi();
-      if (st.nodalRoiMode !== "pan") {
+      if (st.nodalRoiMode !== "peak" && st.nodalRoiMode !== "pan") {
         panCenterG = [
           Number.isFinite(curRoi.centerG[0]) ? curRoi.centerG[0] : 0.0,
           Number.isFinite(curRoi.centerG[1]) ? curRoi.centerG[1] : 0.0,
           Number.isFinite(curRoi.centerG[2]) ? curRoi.centerG[2] : 0.0,
         ];
-        st.nodalRoiMode = "pan";
+      } else if (!hasCustomPanOffset) {
+        panCenterG = [
+          Number.isFinite(curRoi.centerG[0]) ? curRoi.centerG[0] : 0.0,
+          Number.isFinite(curRoi.centerG[1]) ? curRoi.centerG[1] : 0.0,
+          Number.isFinite(curRoi.centerG[2]) ? curRoi.centerG[2] : 0.0,
+        ];
+      }
+      st.nodalRoiMode = "peak";
+      hasCustomPanOffset = true;
+      if (glideAnimRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(glideAnimRafId);
+        glideAnimRafId = null;
       }
       const Rg = deps.getActiveGoniometerR();
       const Rtot = buildCameraTransform(Rg);
@@ -5646,9 +5736,14 @@ def get_nodal_surfaces_js() -> str:
     }
 
     function resetPanToOrigin() {
+      if (glideAnimRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(glideAnimRafId);
+        glideAnimRafId = null;
+      }
       panCenterG = [0.0, 0.0, 0.0];
       animCenterG = [0.0, 0.0, 0.0];
-      if (deps.state.nodalRoiMode === "pan") {
+      hasCustomPanOffset = false;
+      if (deps.state.nodalRoiMode === "peak" || deps.state.nodalRoiMode === "pan") {
         deps.state.nodalRoiMode = "origin";
       }
       last3DRenderSig = "";
@@ -5656,10 +5751,15 @@ def get_nodal_surfaces_js() -> str:
     }
 
     function resetView3D() {
+      if (glideAnimRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(glideAnimRafId);
+        glideAnimRafId = null;
+      }
       panCenterG = [0.0, 0.0, 0.0];
       animCenterG = [0.0, 0.0, 0.0];
+      hasCustomPanOffset = false;
       deps.state.recip3dZoom = 1.0;
-      if (deps.state.nodalRoiMode === "pan") {
+      if (deps.state.nodalRoiMode === "peak" || deps.state.nodalRoiMode === "pan") {
         deps.state.nodalRoiMode = "origin";
       }
       last3DRenderSig = "";
@@ -5788,6 +5888,8 @@ def get_nodal_surfaces_js() -> str:
       invalidate3D: () => { last3DRenderSig = ""; },
       get3DSceneBounds,
       resolveLiveRoi,
+      focusOnPeak,
+      clearCustomPanOffset,
       applyCachedHeterodyneMode,
       onLiveRoiChanged,
       panByScreenDelta,
