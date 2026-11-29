@@ -1691,19 +1691,6 @@ def compute_nodal_surfaces_payload(
             mode_roi = "peak"
         else:
             mode_roi = "origin"
-    elif mode_roi == "zone" and roi_zone_uvw is not None and len(roi_zone_uvw) == 3:
-        uvw = np.asarray(roi_zone_uvw, dtype=np.float64)
-        t_sample = ub_inv_t @ uvw
-        t_norm = float(np.linalg.norm(t_sample))
-        if t_norm > 1e-8:
-            slab_normal_g = t_sample / t_norm
-            slab_offset_g = float(roi_zone_order) / t_norm
-            slab_half_thickness_g = max(0.48 * mean_g_star, 0.20 * roi_radius_g)
-            roi_radius_g = min(g_max, max(roi_radius_g, 1.35 * r_mult * mean_g_star))
-            center_g_zone = slab_offset_g * slab_normal_g
-            center_hkl = ub_inv @ center_g_zone
-        else:
-            mode_roi = "origin"
     else:
         mode_roi = "origin"
 
@@ -2377,16 +2364,10 @@ def get_nodal_surfaces_js() -> str:
       const mult = Math.max(0.6, Math.min(8.0, Number(st.nodalRoiRadiusMult) || 2.5));
       const radiusG = Math.max(1e-4, mult * meanGStar);
       const rawMode = st.nodalRoiMode || "origin";
-      const mode = rawMode === "pan" ? "peak" : rawMode;
+      const wantPeakMode = rawMode === "peak" || rawMode === "pan";
       let centerG = [0.0, 0.0, 0.0];
-      let slabActive = false;
-      let slabNormal = [0.0, 0.0, 1.0];
-      let slabOffset = 0.0;
-      let slabHalfThick = radiusG;
-      let zoneColor = "#38bdf8";
-      let zoneLabel = "";
 
-      if (mode === "peak") {
+      if (wantPeakMode) {
         if (hasCustomPanOffset) {
           centerG = [panCenterG[0], panCenterG[1], panCenterG[2]];
         } else {
@@ -2405,28 +2386,9 @@ def get_nodal_surfaces_js() -> str:
             centerG = nodalData.roi.center_g.slice(0, 3);
           }
         }
-      } else if (mode === "zone") {
-        const actZones = deps.getActiveZoneObjects() || [];
-        const selZone = actZones.find(z => z.zone_id === st.selectedZoneId) || actZones[0] || null;
-        if (selZone && Array.isArray(selZone.uvw) && selZone.uvw.length === 3 && ub) {
-          const invUb = deps.mat3Inv(ub);
-          if (invUb) {
-            const u = selZone.uvw[0], v = selZone.uvw[1], ww = selZone.uvw[2];
-            const tx = invUb[0][0] * u + invUb[1][0] * v + invUb[2][0] * ww;
-            const ty = invUb[0][1] * u + invUb[1][1] * v + invUb[2][1] * ww;
-            const tz = invUb[0][2] * u + invUb[1][2] * v + invUb[2][2] * ww;
-            const tn = Math.hypot(tx, ty, tz);
-            if (tn > 1e-8) {
-              slabNormal = [tx / tn, ty / tn, tz / tn];
-              slabActive = true;
-              slabOffset = 0.0;
-              slabHalfThick = Math.max(0.38 * meanGStar, 0.22 * radiusG);
-              zoneColor = selZone.rainbow_color || "#38bdf8";
-              zoneLabel = selZone.label || `[${u} ${v} ${ww}]`;
-            }
-          }
-        }
       }
+
+      const mode = Math.hypot(centerG[0], centerG[1], centerG[2]) > 1e-6 ? "peak" : "origin";
 
       return {
         mode,
@@ -2434,12 +2396,12 @@ def get_nodal_surfaces_js() -> str:
         radiusG,
         meanGStar,
         mult,
-        slabActive,
-        slabNormal,
-        slabOffset,
-        slabHalfThick,
-        zoneColor,
-        zoneLabel,
+        slabActive: false,
+        slabNormal: [0.0, 0.0, 1.0],
+        slabOffset: 0.0,
+        slabHalfThick: radiusG,
+        zoneColor: "#38bdf8",
+        zoneLabel: "",
       };
     }
 
@@ -4467,36 +4429,18 @@ def get_nodal_surfaces_js() -> str:
         if (bounds.invDmin > liveRoi.radiusG * 1.15) {
           drawCircle3D([0, 0, 0], bounds.invDmin, camRight, camUp, "rgba(148, 163, 184, 0.16)", 1.0, [2, 4]);
         }
-        if (liveRoi.slabActive) {
-          const nh = liveRoi.slabNormal;
-          const ref = Math.abs(nh[0]) < 0.85 ? [1, 0, 0] : [0, 1, 0];
-          let e1 = [nh[1] * ref[2] - nh[2] * ref[1], nh[2] * ref[0] - nh[0] * ref[2], nh[0] * ref[1] - nh[1] * ref[0]];
-          const e1n = Math.hypot(e1[0], e1[1], e1[2]) || 1.0;
-          e1 = [e1[0] / e1n, e1[1] / e1n, e1[2] / e1n];
-          const e2 = [nh[1] * e1[2] - nh[2] * e1[1], nh[2] * e1[0] - nh[0] * e1[2], nh[0] * e1[1] - nh[1] * e1[0]];
-          const rimR = Math.sqrt(Math.max(0.0, liveRoi.radiusG * liveRoi.radiusG - liveRoi.slabHalfThick * liveRoi.slabHalfThick));
-          for (let sgn = -1; sgn <= 1; sgn += 2) {
-            const cRim = [
-              liveRoi.centerG[0] + sgn * liveRoi.slabHalfThick * nh[0],
-              liveRoi.centerG[1] + sgn * liveRoi.slabHalfThick * nh[1],
-              liveRoi.centerG[2] + sgn * liveRoi.slabHalfThick * nh[2],
-            ];
-            drawCircle3D(cRim, rimR, e1, e2, liveRoi.zoneColor || "rgba(56, 189, 248, 0.55)", 1.2, [4, 3]);
-          }
-        } else {
-          drawCircle3D(liveRoi.centerG, liveRoi.radiusG, camRight, camUp, "rgba(56, 189, 248, 0.34)", 1.15, [4, 4]);
-          // Subtle center reticle when ROI is translated away from (0,0,0)
-          if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
-            const pC = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom);
-            ctx.save();
-            ctx.strokeStyle = "rgba(56, 189, 248, 0.72)";
-            ctx.lineWidth = 1.1;
-            ctx.beginPath();
-            ctx.moveTo(pC[0] - 5, pC[1]); ctx.lineTo(pC[0] + 5, pC[1]);
-            ctx.moveTo(pC[0], pC[1] - 5); ctx.lineTo(pC[0], pC[1] + 5);
-            ctx.stroke();
-            ctx.restore();
-          }
+        drawCircle3D(liveRoi.centerG, liveRoi.radiusG, camRight, camUp, "rgba(56, 189, 248, 0.34)", 1.15, [4, 4]);
+        // Subtle center reticle when ROI is translated away from (0,0,0)
+        if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
+          const pC = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom);
+          ctx.save();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.72)";
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(pC[0] - 5, pC[1]); ctx.lineTo(pC[0] + 5, pC[1]);
+          ctx.moveTo(pC[0], pC[1] - 5); ctx.lineTo(pC[0], pC[1] + 5);
+          ctx.stroke();
+          ctx.restore();
         }
       } else {
         drawCircle3D([0, 0, 0], sceneR, camRight, camUp, "rgba(56, 189, 248, 0.24)", 1.0, [4, 4]);
@@ -4784,9 +4728,7 @@ def get_nodal_surfaces_js() -> str:
       if (nodalData && nodalData.has_phases) {
         const fLbl = nodalData.formula_label || "F(G)";
         const nVor = countLiveVortices(liveRoi);
-        const roiTag = liveRoi.slabActive
-          ? `Zone ${liveRoi.zoneLabel || "disk"}`
-          : `${liveRoi.mult.toFixed(1)}×a⋆`;
+        const roiTag = `${liveRoi.mult.toFixed(1)}×a⋆`;
         const zoomTag = Math.abs(zoom - 1.0) > 0.03 ? ` • ${zoom.toFixed(2)}×` : "";
         if (st.showNodalSurfacesRe) pills.push({ txt: `Re[${fLbl}]=0 • ${roiTag}${zoomTag}`, col: "#22d3ee" });
         if (st.showNodalSurfacesIm) {
@@ -5573,17 +5515,12 @@ def get_nodal_surfaces_js() -> str:
       brickFetchInProgress = true;
       last3DRenderSig = "";
       const selPeak = st.selectedPeakObj;
-      const actZones = deps.getActiveZoneObjects();
-      const selZone = actZones.find(z => z.zone_id === st.selectedZoneId) || actZones[0] || null;
       const liveRoiReq = resolveLiveRoi();
-      const normRoiMode = (st.nodalRoiMode === "pan") ? "peak" : (st.nodalRoiMode || "origin");
       const body = Object.assign({
         heterodyne_mode: st.heterodyneMode || "delta",
-        roi_mode: normRoiMode,
+        roi_mode: liveRoiReq.mode,
         roi_center_hkl: (selPeak && Array.isArray(selPeak.hkl)) ? selPeak.hkl : null,
-        roi_center_g: normRoiMode === "peak" ? liveRoiReq.centerG.slice() : null,
-        roi_zone_uvw: (selZone && Array.isArray(selZone.uvw)) ? selZone.uvw : null,
-        roi_zone_order: 0,
+        roi_center_g: liveRoiReq.mode === "peak" ? liveRoiReq.centerG.slice() : null,
         roi_radius_mult: Number(st.nodalRoiRadiusMult) || 2.5,
       }, extraBody || {});
       try {
@@ -5743,9 +5680,7 @@ def get_nodal_surfaces_js() -> str:
       panCenterG = [0.0, 0.0, 0.0];
       animCenterG = [0.0, 0.0, 0.0];
       hasCustomPanOffset = false;
-      if (deps.state.nodalRoiMode === "peak" || deps.state.nodalRoiMode === "pan") {
-        deps.state.nodalRoiMode = "origin";
-      }
+      deps.state.nodalRoiMode = "origin";
       last3DRenderSig = "";
       onLiveRoiChanged();
     }
@@ -5759,9 +5694,7 @@ def get_nodal_surfaces_js() -> str:
       animCenterG = [0.0, 0.0, 0.0];
       hasCustomPanOffset = false;
       deps.state.recip3dZoom = 1.0;
-      if (deps.state.nodalRoiMode === "peak" || deps.state.nodalRoiMode === "pan") {
-        deps.state.nodalRoiMode = "origin";
-      }
+      deps.state.nodalRoiMode = "origin";
       last3DRenderSig = "";
       onLiveRoiChanged();
     }

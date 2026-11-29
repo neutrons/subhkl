@@ -267,19 +267,6 @@ def test_phase_vortices_lie_on_simultaneous_zero_locus_and_roi_modes(tmp_path: P
         nodal_peak["roi"]["center_g"], ub @ np.array([1.0, 1.0, 0.0]), atol=1e-4
     )
 
-    nodal_zone = compute_nodal_surfaces_payload(
-        mtz_path=str(mtz_path),
-        ub_matrix=ub,
-        d_min=2.5,
-        roi_mode="zone",
-        roi_zone_uvw=[0, 0, 1],
-        roi_radius_mult=2.4,
-        roi_grid_size=22,
-        vortex_grid_size=24,
-    )
-    assert nodal_zone["roi"]["mode"] == "zone"
-    assert nodal_zone["roi"]["slab_half_thickness_g"] is not None
-
 
 def test_heterodyne_reference_mtz_protonation_interference(tmp_path: Path):
     """Heterodyne F0* * (s*F - F0) isolates single-site protonation shift and switches cleanly via API helper."""
@@ -395,9 +382,8 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
     assert 'id="stereo-nodal-bar"' in html
     assert 'id="mtz-status-badge"' in html
     assert "Unit Cell..." in html
-    assert '<option value="peak">ROI: Peak / Pan</option>' in html
-    assert '<option value="zone">ROI: Zone Disk</option>' in html
-    assert '<option value="pan">' not in html
+    assert 'id="sel-nodal-roi"' not in html
+    assert 'id="slider-nodal-roi"' in html
     assert 'id="btn-nodal-reset"' in html
     assert "createNodalSurfacesController" in html
 
@@ -483,12 +469,10 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
       ctrl.renderDetectorVortices(mockCtx, 800, 500);
       const strokesAfterDet = strokeCalls;
 
-      // Live slider & ROI mode switches inside cached brick must NOT hit fetch()!
+      // Live slider & Peak/Pan switches inside cached brick must NOT hit fetch()!
       state.nodalRoiRadiusMult = 1.6;
       ctrl.onLiveRoiChanged();
       state.nodalRoiMode = "peak";
-      ctrl.onLiveRoiChanged();
-      state.nodalRoiMode = "zone";
       ctrl.onLiveRoiChanged();
       ctrl.panByScreenDelta(18, -12);
       const panCenter2Arg = ctrl.resolveLiveRoi().centerG.slice();
@@ -2246,13 +2230,49 @@ def test_detector_peak_click_focuses_3d_view_and_unifies_peak_pan(tmp_path: Path
                 "q_hat_lab": [-0.872872, 0.218218, 0.436436],
             },
         ],
+        "sample_peaks": [
+            {
+                "id": 11,
+                "run_index": 0,
+                "hkl": [3, -2, 4],
+                "asu_hkl": [2, 3, 4],
+                "d_spacing": 2.3,
+                "wavelength": 3.1,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.557086, -0.371391, 0.742781],
+            },
+            {
+                "id": 22,
+                "run_index": 0,
+                "hkl": [-4, 1, 2],
+                "asu_hkl": [1, 2, 4],
+                "d_spacing": 2.4,
+                "wavelength": 3.3,
+                "intensity": 210.0,
+                "sigma": 6.0,
+                "q_hat": [-0.872872, 0.218218, 0.436436],
+            },
+            {
+                "id": 33,
+                "run_index": 2,
+                "hkl": [0, 5, 0],
+                "asu_hkl": [0, 5, 0],
+                "d_spacing": 2.2,
+                "wavelength": 2.9,
+                "intensity": 260.0,
+                "sigma": 5.0,
+                "q_hat": [0.0, 1.0, 0.0],
+            },
+        ],
         "zones": [],
     }
     html_doc = render_rainbow_html(payload=payload)
+    assert 'id="sel-nodal-roi"' not in html_doc
     inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
     instrumented_js = (
         inline_js.rstrip()[: -len("})();")]
-        + "\nglobalThis.__rzFocus = { state, nodalCtrl, detToScreen, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+        + "\nglobalThis.__rzFocus = { state, nodalCtrl, detToScreen, getDetectorPlotBox, getCenteredDetectorAzimuthDeg, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
     )
     vm_js = (
         """
@@ -2374,7 +2394,7 @@ globalThis.document = {
 """
         + instrumented_js
         + """
-const { state, nodalCtrl, detToScreen, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector } = globalThis.__rzFocus;
+const { state, nodalCtrl, detToScreen, getDetectorPlotBox, getCenteredDetectorAzimuthDeg, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector } = globalThis.__rzFocus;
 // Open 3D Reciprocal Space in Split View (WITHOUT any phased MTZ loaded!)
 state.showStereo = true;
 state.wulffExpanded = true;
@@ -2385,10 +2405,7 @@ renderDetector();
 renderStereoInset(true);
 drainRaf();
 
-const selRoiEl = getEl("sel-nodal-roi");
-const roiDisabledWithoutPhases = selRoiEl.disabled;
-
-// Click peak #11 (-80.0, 0.05) on detector canvas -> must focus 3D view on G(3, -2, 4) = [0.06, -0.04, 0.08]
+// 1. Click peak #11 (-80.0, 0.05) on detector canvas -> must focus 3D view on G(3, -2, 4) = [0.06, -0.04, 0.08]
 const pk1 = PEAKS.find(p => p.id === 11);
 const [sx1, sy1] = detToScreen(pk1.det_x, getPeakVert(pk1), 600, 600, 0.45);
 const detCanvas = getEl("canvas-detector");
@@ -2397,17 +2414,16 @@ detCanvas.dispatchEvent({ type: "click", clientX: sx1, clientY: sy1, preventDefa
 const glideFramesPeak1 = drainRaf();
 const boundsPeak1 = nodalCtrl.get3DSceneBounds();
 const modePeak1 = state.nodalRoiMode;
-const selValuePeak1 = selRoiEl.value;
 // Peak #11 must now sit right at the 3D canvas center (300, 300)!
 const hitAtCenter1 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
 
-// Pan 3D away from peak #11 -> stays in unified "peak" mode and translates center smoothly
+// 2. Pan 3D away from peak #11 -> stays in unified "peak" mode and translates center smoothly
 nodalCtrl.panByScreenDelta(30.0, -20.0, 600.0, 600.0);
 renderStereoInset(true);
 const boundsAfterPan = nodalCtrl.get3DSceneBounds();
 const modeAfterPan = state.nodalRoiMode;
 
-// Click peak #22 (+95.0, -0.10) on detector canvas -> clears pan offset and glides 3D view to G(-4, 1, 2) = [-0.08, 0.02, 0.04]
+// 3. Click peak #22 (+95.0, -0.10) on detector canvas -> clears pan offset and glides 3D view to G(-4, 1, 2) = [-0.08, 0.02, 0.04]
 const pk2 = PEAKS.find(p => p.id === 22);
 const [sx2, sy2] = detToScreen(pk2.det_x, getPeakVert(pk2), 600, 600, 0.45);
 rafQueue = [];
@@ -2416,18 +2432,68 @@ const glideFramesPeak2 = drainRaf();
 const boundsPeak2 = nodalCtrl.get3DSceneBounds();
 const hitAtCenter2 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
 
-// Reset 3D button restores origin focus
+// 4. Reset 3D button restores origin focus [0, 0, 0]
 getEl("btn-nodal-reset").click();
 const boundsReset = nodalCtrl.get3DSceneBounds();
 const modeReset = state.nodalRoiMode;
 
+// 5. Reverse direction: clicking peak #11 in 3D Reciprocal Space (visible on detector!) focuses zoomed-in detector view!
+state.detZoom = 2.4;
+state.detPanX = 40.0;
+state.detPanY = -35.0;
+state.wulffScope = "all_runs";
+stereoArcs.length = 0;
+renderStereoInset(true);
+let p1Spot3D = null;
+let p33Spot3D = null;
+for (const a of stereoArcs) {
+  const h = nodalCtrl.findNearestPeak3D(a.x, a.y);
+  if (h && h.id === 11 && !p1Spot3D) p1Spot3D = a;
+  if (h && h.id === 33 && !p33Spot3D) p33Spot3D = a;
+}
+const stereoEl = getEl("canvas-stereo");
+const stRect = stereoEl.getBoundingClientRect();
+rafQueue = [];
+stereoEl.dispatchEvent({
+  type: "click",
+  clientX: stRect.left + p1Spot3D.x,
+  clientY: stRect.top + p1Spot3D.y,
+  preventDefault() {},
+  stopPropagation() {},
+});
+drainRaf();
+const detChiAfter3DClick = getCenteredDetectorAzimuthDeg();
+const box = getDetectorPlotBox(600, 600);
+const [pk1FocusedScreenX, pk1FocusedScreenY] = detToScreen(pk1.det_x, getPeakVert(pk1), 600, 600, 0.0);
+const detBoxCenter = [box.originX + 0.5 * box.plotW, box.originY + 0.5 * box.plotH];
+const panSnapBeforeOffDet = [state.detPanX, state.detPanY];
+
+// 6. Clicking peak #33 in 3D (run_index=2, NOT visible on active detector frame) focuses 3D on G(0,5,0)=[0, 0.10, 0]
+//    while leaving detector pan completely untouched!
+stereoArcs.length = 0;
+renderStereoInset(true);
+p33Spot3D = null;
+for (const a of stereoArcs) {
+  const h = nodalCtrl.findNearestPeak3D(a.x, a.y);
+  if (h && h.id === 33) { p33Spot3D = a; break; }
+}
+rafQueue = [];
+stereoEl.dispatchEvent({
+  type: "click",
+  clientX: stRect.left + p33Spot3D.x,
+  clientY: stRect.top + p33Spot3D.y,
+  preventDefault() {},
+  stopPropagation() {},
+});
+drainRaf();
+const boundsPeak33 = nodalCtrl.get3DSceneBounds();
+const panSnapAfterOffDet = [state.detPanX, state.detPanY];
+
 console.log(JSON.stringify({
-  roiDisabledWithoutPhases,
   selectedId1: state.selectedPeakId,
   glideFramesPeak1,
   boundsPeak1: boundsPeak1.center,
   modePeak1,
-  selValuePeak1,
   hitAtCenter1Id: hitAtCenter1 ? hitAtCenter1.id : null,
   boundsAfterPan: boundsAfterPan.center,
   modeAfterPan,
@@ -2436,6 +2502,12 @@ console.log(JSON.stringify({
   hitAtCenter2Id: hitAtCenter2 ? hitAtCenter2.id : null,
   boundsReset: boundsReset.center,
   modeReset,
+  detChiAfter3DClick,
+  pk1FocusedScreen: [pk1FocusedScreenX, pk1FocusedScreenY],
+  detBoxCenter,
+  boundsPeak33: boundsPeak33.center,
+  panSnapBeforeOffDet,
+  panSnapAfterOffDet,
 }));
 """
     )
@@ -2445,9 +2517,7 @@ console.log(JSON.stringify({
         ["node", str(js_path)], check=True, capture_output=True, text=True
     )
     out = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert out["roiDisabledWithoutPhases"] is False
     assert out["modePeak1"] == "peak"
-    assert out["selValuePeak1"] == "peak"
     assert out["glideFramesPeak1"] >= 2
     assert np.allclose(out["boundsPeak1"], [0.06, -0.04, 0.08], atol=1e-4)
     assert out["hitAtCenter1Id"] == 11
@@ -2464,3 +2534,9 @@ console.log(JSON.stringify({
     # Reset 3D restores origin
     assert out["modeReset"] == "origin"
     assert np.allclose(out["boundsReset"], [0.0, 0.0, 0.0], atol=1e-6)
+    # Reverse direction: clicking peak #11 in 3D centers zoomed detector both horizontally and vertically!
+    assert np.isclose(out["detChiAfter3DClick"], -80.0, atol=1e-4)
+    assert np.allclose(out["pk1FocusedScreen"], out["detBoxCenter"], atol=1e-3)
+    # Clicking off-detector peak #33 in 3D focuses 3D on [0, 0.10, 0] without moving detector pan!
+    assert np.allclose(out["boundsPeak33"], [0.0, 0.10, 0.0], atol=1e-4)
+    assert np.allclose(out["panSnapAfterOffDet"], out["panSnapBeforeOffDet"], atol=1e-6)
