@@ -2459,10 +2459,12 @@ const glideFramesPeak2 = drainRaf();
 const boundsPeak2 = nodalCtrl.get3DSceneBounds();
 const hitAtCenter2 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
 
-// 4. Reset 3D button restores origin focus [0, 0, 0]
+// 4. Reset 3D crosshairs button restores origin focus [0, 0, 0] WITHOUT resetting zoom level!
+state.recip3dZoom = 0.85;
 getEl("btn-nodal-reset").click();
 const boundsReset = nodalCtrl.get3DSceneBounds();
 const modeReset = state.nodalRoiMode;
+const zoomAfterCrosshairsReset = state.recip3dZoom;
 
 // 5. Reverse direction: clicking peak #11 in 3D Reciprocal Space (visible on detector!) focuses zoomed-in detector view!
 state.detZoom = 2.4;
@@ -2529,6 +2531,7 @@ console.log(JSON.stringify({
   hitAtCenter2Id: hitAtCenter2 ? hitAtCenter2.id : null,
   boundsReset: boundsReset.center,
   modeReset,
+  zoomAfterCrosshairsReset,
   detChiAfter3DClick,
   pk1FocusedScreen: [pk1FocusedScreenX, pk1FocusedScreenY],
   detBoxCenter,
@@ -2558,9 +2561,10 @@ console.log(JSON.stringify({
     assert out["glideFramesPeak2"] >= 2
     assert np.allclose(out["boundsPeak2"], [-0.08, 0.02, 0.04], atol=1e-4)
     assert out["hitAtCenter2Id"] == 22
-    # Reset 3D restores origin
+    # Reset 3D crosshairs restores origin without resetting zoom level
     assert out["modeReset"] == "origin"
     assert np.allclose(out["boundsReset"], [0.0, 0.0, 0.0], atol=1e-6)
+    assert np.isclose(out["zoomAfterCrosshairsReset"], 0.85, atol=1e-6)
     # Reverse direction: clicking peak #11 in 3D centers zoomed detector both horizontally and vertically!
     assert np.isclose(out["detChiAfter3DClick"], -80.0, atol=1e-4)
     assert np.allclose(out["pk1FocusedScreen"], out["detBoxCenter"], atol=1e-3)
@@ -4925,7 +4929,42 @@ const afterPhiMinus90Summary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3
 const hasBrightYellowFillAfter = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
 const hasBrightPurpleFillAfter = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
 
+// 4b. Virtual goniometer mode (unlocked φ, 1-Run scope, Peaks ON):
+//     Verify reciprocal Bravais sublattice LOD filters peaks smoothly (including in-horn peaks!)
+//     AND reuses the cached 3D sublattice LOD in O(1) across goniometer rotations!
+state.wulffScope = "single";
+state.showBraggPeaks = true;
+state.dMin = 1.00;
+syncWulffUI();
+applyGoniometerAngleChange([0.0, 0.0, -45.0], { dragging: true });
+const virtPoolBefore = getWulffPoolCache().uniquePeaks;
+const virtInHornTotal = virtPoolBefore.filter(p => p && p._inEwaldHorn === true).length;
+const virtLodBeforeRot = getRecip3DLodInfo();
+
+const virtGonioZoomCounts = [];
+for (const vz of [0.10, 0.14, 0.22]) {
+  state.recip3dZoom = vz;
+  stereoFills.length = 0;
+  nodalCtrl.invalidate3D();
+  renderStereoInset(true);
+  virtGonioZoomCounts.push(
+    stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0).length
+  );
+}
+applyGoniometerAngleChange([0.0, 0.0, -72.0], { dragging: true });
+const virtLodAfterRot = getRecip3DLodInfo();
+const virtLodReusedAcrossRot = (virtLodBeforeRot === virtLodAfterRot);
+
+// Also verify crosshairs reset button (#btn-nodal-reset) resets 3D origin while preserving zoom!
+state.recip3dZoom = 0.27;
+nodalCtrl.panByScreenDelta(42.0, -28.0, 600.0, 600.0);
+const centerBeforeResetBtn = nodalCtrl.resolveLiveRoi().centerG.slice();
+getEl("btn-nodal-reset").click();
+const centerAfterResetBtn = nodalCtrl.resolveLiveRoi().centerG.slice();
+const zoomAfterResetBtn = state.recip3dZoom;
+
 // 5. Verify high-resolution (>2,000,000 lattice points) direct sphere sampler fallback also spans full 1/d_min!
+state.wulffScope = "all_peaks";
 state.dMin = 0.50;
 const highResPool = getAllReciprocalPeaksPool();
 let minHighResD = 999.0;
@@ -4961,6 +5000,13 @@ console.log(JSON.stringify({
   afterPhiMinus90Summary,
   hasBrightYellowFillAfter,
   hasBrightPurpleFillAfter,
+  virtPoolLen: virtPoolBefore.length,
+  virtInHornTotal,
+  virtGonioZoomCounts,
+  virtLodReusedAcrossRot,
+  centerBeforeResetBtn,
+  centerAfterResetBtn,
+  zoomAfterResetBtn,
   highResPoolLen: highResPool.length,
   minHighResD,
 }));
@@ -5027,6 +5073,18 @@ console.log(JSON.stringify({
     assert by_rot["6,0,-6"] is False
     assert out["hasBrightYellowFillAfter"] is False
     assert out["hasBrightPurpleFillAfter"] is True
+
+    # 4b. Virtual goniometer mode (unlocked φ, 1-Run scope, Peaks ON) applies smooth reciprocal LOD + O(1) rotation LOD reuse,
+    #     and crosshairs reset (#btn-nodal-reset) resets origin [0,0,0] without changing recip3dZoom!
+    assert out["virtPoolLen"] > 20000
+    assert out["virtInHornTotal"] > 250
+    vzc = out["virtGonioZoomCounts"]
+    assert vzc[0] < vzc[1] < vzc[2]
+    assert vzc[1] < out["virtPoolLen"] * 0.10
+    assert out["virtLodReusedAcrossRot"] is True
+    assert np.linalg.norm(out["centerBeforeResetBtn"]) > 0.01
+    assert np.allclose(out["centerAfterResetBtn"], [0.0, 0.0, 0.0], atol=1e-6)
+    assert np.isclose(out["zoomAfterResetBtn"], 0.27, atol=1e-6)
 
     # 5. Huge-sphere fallback (> 2,000,000 lattice points at d_min = 0.50 Å) samples right out to d_min = 0.50 Å
     assert out["highResPoolLen"] > 20000

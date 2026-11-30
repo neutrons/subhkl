@@ -4951,8 +4951,7 @@ def get_nodal_surfaces_js() -> str:
             const hk = p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`;
             const mHit = hasActiveMorse3D ? (activeMorseMap3D.get(hk) || null) : null;
             const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
-            const inHornPriority = p._inEwaldHorn === true && st.goniometerLocked === false;
-            const mustKeep = Boolean(mHit || isFocus || inHornPriority);
+            const mustKeep = Boolean(mHit || isFocus);
 
             const gx = hasLatticeLod ? lodInfo.gx[idx] : (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
             const gy = hasLatticeLod ? lodInfo.gy[idx] : (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
@@ -5010,15 +5009,8 @@ def get_nodal_surfaces_js() -> str:
               }
               startRank = endRank;
             }
-            // Ensure active Ewald-horn peaks (during virtual goniometer planning) and focused peaks are always included
+            // Ensure focused peaks are always included even when their sublattice shell is culled
             if (stoppedBeforeFull) {
-              if (st.goniometerLocked === false) {
-                for (let i = 0; i < peaks.length; i++) {
-                  const p = peaks[i];
-                  if (!p || p._inEwaldHorn !== true) break;
-                  emitPeakByIdx(i, 0.0);
-                }
-              }
               const focusCandidates = [st.selectedPeakObj, st.hoveredPeakObj];
               for (let fc = 0; fc < focusCandidates.length; fc++) {
                 const fp = focusCandidates[fc];
@@ -6706,6 +6698,7 @@ def get_nodal_surfaces_js() -> str:
       panCenterG = [0.0, 0.0, 0.0];
       animCenterG = [0.0, 0.0, 0.0];
       hasCustomPanOffset = false;
+      clearAllResizeModes();
       deps.state.nodalRoiMode = "origin";
       last3DRenderSig = "";
       onLiveRoiChanged();

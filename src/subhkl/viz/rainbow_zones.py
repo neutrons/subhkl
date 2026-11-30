@@ -13792,7 +13792,7 @@ def render_rainbow_html(
               <option value="product">F₀*·F</option>
               <option value="single">Single F</option>
             </select>
-            <button id="btn-nodal-reset" type="button" class="nodal-reset-icon-btn" aria-label="Reset 3D Reciprocal Space" title="Reset 3D Reciprocal Space zoom, camera angle, ROI radius, and ROI center to Origin (or double-click 3D view)"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><line x1="8" y1="1.2" x2="8" y2="4.2"/><line x1="8" y1="11.8" x2="8" y2="14.8"/><line x1="1.2" y1="8" x2="4.2" y2="8"/><line x1="11.8" y1="8" x2="14.8" y2="8"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/></svg></button>
+            <button id="btn-nodal-reset" type="button" class="nodal-reset-icon-btn" aria-label="Reset 3D Origin" title="Reset 3D center to reciprocal-space Origin (0,0,0) while preserving zoom (or double-click 3D view)"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><line x1="8" y1="1.2" x2="8" y2="4.2"/><line x1="8" y1="11.8" x2="8" y2="14.8"/><line x1="1.2" y1="8" x2="4.2" y2="8"/><line x1="11.8" y1="8" x2="14.8" y2="8"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/></svg></button>
             <input type="file" id="inp-ref-mtz-file" accept=".mtz" style="display:none;" />
           </div>
           <canvas id="canvas-stereo" style="flex:1;width:100%;min-height:0;cursor:grab;"></canvas>
@@ -16173,10 +16173,13 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   let _ewaldHornsCacheVal = null;
   let _planningPoolCacheSig = "";
   let _planningPoolCacheArr = [];
+  let _planningMergedSig = "";
+  let _planningMergedArr = [];
   let _allPeaksPoolCacheSig = "";
   let _allPeaksPoolCacheArr = [];
   let _allPeaksMergedSig = "";
   let _allPeaksMergedArr = [];
+  let _sharedBaseRecip3DLod = null;
   let _dynZolzCacheSig = "";
   let _dynZolzCacheMap = new Map();
 
@@ -17385,17 +17388,19 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const pool = ensureDynamicHklPool(dMinEff);
     const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
     const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}`;
-    const maxPoolSpots = 24000;
+    const maxPoolSpots = 60000;
+    let baseSig = "";
     if (!pool) {{
-      const directSig = `direct|${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{mtzSig}}`;
-      if (_planningPoolCacheSig !== directSig) {{
-        _planningPoolCacheSig = directSig;
+      baseSig = `direct|${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{mtzSig}}`;
+      if (_planningPoolCacheSig !== baseSig) {{
+        _planningPoolCacheSig = baseSig;
         _planningPoolCacheArr = _sampleDirectReciprocalSphere(ub, dMinEff, lamMin, lamMax, maxPoolSpots);
+        _planningMergedSig = "";
       }}
     }} else {{
       const nActive = countPoolPrefixForDMin(pool, dMinEff);
       if (nActive <= 0) return null;
-      const baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
+      baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
       if (_planningPoolCacheSig !== baseSig) {{
         const arr = [];
         const {{
@@ -17443,31 +17448,56 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         }}
         _planningPoolCacheSig = baseSig;
         _planningPoolCacheArr = arr;
+        _planningMergedSig = "";
       }}
     }}
 
-    // Overlay live in-horn PEAKS so active reflections carry exact detector bank/x/y/wavelength and light up!
+    const firstPkId = PEAKS.length > 0 && PEAKS[0] ? PEAKS[0].id : "";
+    const lastPkId = PEAKS.length > 0 && PEAKS[PEAKS.length - 1] ? PEAKS[PEAKS.length - 1].id : "";
+    const mergeSig = `${{baseSig}}|${{typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0}}|${{PEAKS.length}}|${{firstPkId}}|${{lastPkId}}|${{state.peakSource}}|${{state.showUncertainPeaks ? 1 : 0}}`;
+    if (_planningMergedSig === mergeSig && _planningMergedArr.length > 0) {{
+      return _planningMergedArr;
+    }}
+
+    // Overlay live in-horn PEAKS in-place at matching base-lattice indices so sublattice LOD order is rotation-invariant!
     const inHornByHkl = new Map();
     for (let i = 0; i < PEAKS.length; i++) {{
       const p = PEAKS[i];
       if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      const hk = p._hklKey || `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+      p._hklKey = hk;
+      p._friedelKey = p._friedelKey || `${{-p.hkl[0]}},${{-p.hkl[1]}},${{-p.hkl[2]}}`;
       p._inEwaldHorn = true;
-      inHornByHkl.set(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`, p);
+      inHornByHkl.set(hk, p);
     }}
-    const merged = [];
-    const includedHkls = new Set();
-    inHornByHkl.forEach((p, hk) => {{
-      includedHkls.add(hk);
-      merged.push(p);
-    }});
-    for (let i = 0; i < _planningPoolCacheArr.length; i++) {{
+    const baseLen = _planningPoolCacheArr.length;
+    const merged = new Array(baseLen);
+    let matchedInHorn = 0;
+    for (let i = 0; i < baseLen; i++) {{
       const gp = _planningPoolCacheArr[i];
-      const hk = `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
-      if (!includedHkls.has(hk)) {{
+      const hk = gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
+      const hp = inHornByHkl.get(hk);
+      if (hp) {{
+        merged[i] = hp;
+        matchedInHorn++;
+      }} else {{
         gp._inEwaldHorn = false;
-        merged.push(gp);
+        merged[i] = gp;
       }}
     }}
+    if (matchedInHorn < inHornByHkl.size) {{
+      const baseSet = new Set();
+      for (let i = 0; i < baseLen; i++) {{
+        const gp = _planningPoolCacheArr[i];
+        baseSet.add(gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`);
+      }}
+      inHornByHkl.forEach((hp, hk) => {{
+        if (!baseSet.has(hk)) merged.push(hp);
+      }});
+    }}
+    merged._sameHklLayoutAs = merged.length === baseLen ? _planningPoolCacheArr : null;
+    _planningMergedSig = mergeSig;
+    _planningMergedArr = merged;
     return merged;
   }}
 
@@ -17604,20 +17634,32 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       p._inEwaldHorn = planningActive ? true : undefined;
       inHornByHkl.set(hk, p);
     }}
-    const merged = [];
-    const includedHkls = new Set();
-    inHornByHkl.forEach((p, hk) => {{
-      includedHkls.add(hk);
-      merged.push(p);
-    }});
-    for (let i = 0; i < _allPeaksPoolCacheArr.length; i++) {{
+    const baseLen = _allPeaksPoolCacheArr.length;
+    const merged = new Array(baseLen);
+    let matchedInHorn = 0;
+    for (let i = 0; i < baseLen; i++) {{
       const gp = _allPeaksPoolCacheArr[i];
       const hk = gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
-      if (!includedHkls.has(hk)) {{
+      const hp = inHornByHkl.get(hk);
+      if (hp) {{
+        merged[i] = hp;
+        matchedInHorn++;
+      }} else {{
         gp._inEwaldHorn = planningActive ? false : undefined;
-        merged.push(gp);
+        merged[i] = gp;
       }}
     }}
+    if (matchedInHorn < inHornByHkl.size) {{
+      const baseSet = new Set();
+      for (let i = 0; i < baseLen; i++) {{
+        const gp = _allPeaksPoolCacheArr[i];
+        baseSet.add(gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`);
+      }}
+      inHornByHkl.forEach((hp, hk) => {{
+        if (!baseSet.has(hk)) merged.push(hp);
+      }});
+    }}
+    merged._sameHklLayoutAs = merged.length === baseLen ? _allPeaksPoolCacheArr : null;
     _allPeaksMergedSig = mergeSig;
     _allPeaksMergedArr = merged;
     return merged;
@@ -26919,9 +26961,23 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const ub = getActiveUbMatrix();
     const ubSig = ub ? `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}}` : "0";
     if (!cache.recip3dLod || cache.recip3dLod.ubSig !== ubSig) {{
-      const built = buildRecip3DSpatialLod(cache.uniquePeaks, ub, cache.indexByHklKey);
-      built.ubSig = ubSig;
-      cache.recip3dLod = built;
+      const baseRef = cache.uniquePeaks && cache.uniquePeaks._sameHklLayoutAs;
+      if (
+        baseRef &&
+        _sharedBaseRecip3DLod &&
+        _sharedBaseRecip3DLod.baseRef === baseRef &&
+        _sharedBaseRecip3DLod.ubSig === ubSig &&
+        _sharedBaseRecip3DLod.lod.order.length === cache.uniquePeaks.length
+      ) {{
+        cache.recip3dLod = _sharedBaseRecip3DLod.lod;
+      }} else {{
+        const built = buildRecip3DSpatialLod(cache.uniquePeaks, ub, cache.indexByHklKey);
+        built.ubSig = ubSig;
+        cache.recip3dLod = built;
+        if (baseRef && built.order.length === baseRef.length) {{
+          _sharedBaseRecip3DLod = {{ baseRef, ubSig, lod: built }};
+        }}
+      }}
     }}
     return cache.recip3dLod;
   }}
@@ -27230,7 +27286,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       zCapMin = Math.max(-1.0, (2.6 * u2 + Math.sqrt(Math.max(0.0, 1.0 - 5.76 * u2))) / (1.0 + u2) - 0.04);
     }}
 
-    const isAllPeaksLod = state.wulffScope === "all_peaks";
+    const isAllPeaksLod = state.wulffScope === "all_peaks" || (typeof isVirtualGonioPlanningActive === "function" && isVirtualGonioPlanningActive());
     const baseCellPx = isAllPeaksLod
       ? 4.2 * Math.sqrt(Math.max(64.0, R))
       : (isExp ? 18.0 : 21.0);
@@ -27569,8 +27625,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
             state.heterodyneMode = String(nd.heterodyne_mode);
           }}
           _peakDataAvailabilitySig = "";
+          _planningPoolCacheSig = "";
+          _planningMergedSig = "";
           _allPeaksPoolCacheSig = "";
           _allPeaksMergedSig = "";
+          _sharedBaseRecip3DLod = null;
           // When Ref F₀ is freshly loaded on an intensity-only or signed .mtz, auto-activate ΔI (F−F₀)
           if (
             DATA.ref_mtz_overlay_name &&
@@ -29490,8 +29549,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }});
     stereoCanvas.addEventListener("dblclick", () => {{
       if (state.stereoViewMode === "recip3d" && nodalCtrl) {{
-        state.nodalRoiRadiusMult = 2.5;
-        nodalCtrl.resetView3D();
+        state.nodalRoiMode = "origin";
+        nodalCtrl.resetPanToOrigin();
         syncNodalUI();
         _lastWulffRenderSig = "";
         renderStereoInset(true);
@@ -30729,12 +30788,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   const btnNodalReset = document.getElementById("btn-nodal-reset");
   if (btnNodalReset) {{
     btnNodalReset.addEventListener("click", () => {{
-      state.recip3dZoom = 1.0;
-      state.nodalRoiRadiusMult = 2.5;
       state.nodalRoiMode = "origin";
-      syncWulffYawFromDetector();
-      state.wulffPitchDeg = -18.0;
-      if (nodalCtrl) nodalCtrl.resetView3D();
+      if (nodalCtrl) nodalCtrl.resetPanToOrigin();
       syncNodalUI();
       _lastWulffRenderSig = "";
       renderStereoInset(true);
@@ -31251,8 +31306,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _virtGonioKinSig = "";
     _ewaldHornsCacheSig = "";
     _planningPoolCacheSig = "";
+    _planningMergedSig = "";
     _allPeaksPoolCacheSig = "";
     _allPeaksMergedSig = "";
+    _sharedBaseRecip3DLod = null;
     _dynZolzCacheSig = "";
     syncVirtualGonioFromFrame(true);
     if (Array.isArray(newPayload.sample_offset_lab)) DATA.sample_offset_lab = newPayload.sample_offset_lab;
