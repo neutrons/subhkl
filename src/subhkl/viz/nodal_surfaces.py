@@ -1403,7 +1403,7 @@ def _compute_full_sphere_detector_morse(
         max_extrema=20000,
         bragg_mahal_cap=None,
     )
-    records = [r for r in all_sphere_morse if float(r["min_mahal"]) <= 2.75][:12000]
+    records = [r for r in all_sphere_morse if float(r["min_mahal"]) <= 3.5][:12000]
     n_det, det_b64 = _pack_detector_morse_b64(records)
 
     re_v = z_full.real
@@ -1444,8 +1444,8 @@ def _compute_full_sphere_detector_morse(
         round(float(x), 5) for x in np.quantile(q_pool, np.linspace(0.99, 1.0, 101))
     ]
     det_apex_quantiles[-1] = round(max(det_apex_quantiles[-1], top_3d_abs), 5)
-    # Log-spaced tail quantiles q = 10^-k for k in [1.0, 5.0] (p = 90% .. 99.999%, 50 pts/decade)
-    log_k = np.linspace(1.0, 5.0, 201)
+    # Log-spaced tail quantiles q = 10^-k for k in [1.0, 6.0] (p = 90% .. 99.9999%, 50 pts/decade)
+    log_k = np.linspace(1.0, 6.0, 251)
     det_log_tail_quantiles = [
         round(float(x), 5) for x in np.quantile(q_pool, 1.0 - np.power(10.0, -log_k))
     ]
@@ -2266,6 +2266,7 @@ def get_nodal_surfaces_js() -> str:
     let screenPeakHits3D = [];
     let screenMorseHits3D = [];
     let screenMorseHitsDet = [];
+    let screenMorseEllipsesDet = [];
     let screenRoiRing3D = {
       cx: 0.0,
       cy: 0.0,
@@ -2277,8 +2278,17 @@ def get_nodal_surfaces_js() -> str:
       visible: false,
     };
     let roiRingHovered = false;
+    let roiResizeHoverArmed = false;
     let roiResizeSelected = false;
     let roiResizeDragging = false;
+    let morseRingHovered = false;
+    let morseResizeHoverArmed = false;
+    let morseResizeSelected = false;
+    let morseResizeDragging = false;
+    let morseDragAnchor = null;
+    const twoTriCursorCache = new Map();
+    let activeMorseMapCacheSig = "";
+    let activeMorseMapCache = new Map();
     let detectorMorseMap = new Map();
     let detectorMorseRecords = [];
     let detectorMorseHkls = [];
@@ -2947,7 +2957,7 @@ def get_nodal_surfaces_js() -> str:
           appliedSigma: 1.0,
         };
       }
-      const sig = Math.max(0.10, Math.min(3.0, Number(sigmaVal) || 1.0));
+      const sig = Math.max(0.15, Math.min(3.5, Number(sigmaVal) || 1.0));
       const nAz = 16;
       const nLat = 8; // 9 latitude rings (-pi/2 .. +pi/2)
       const nRings = nLat + 1;
@@ -2979,7 +2989,7 @@ def get_nodal_surfaces_js() -> str:
       let fCursor = 0;
       for (let ci = 0; ci < caps.length; ci++) {
         const c = caps[ci];
-        const pos = c.pos_g || [0, 0, 0];
+        const pos = c.pos_g || c.g_vec || [0, 0, 0];
         const tri = resolveMorseTriaxialG(c);
         const v0 = tri.v0, v1 = tri.v1, v2 = tri.v2;
         const s0 = tri.s0, s1 = tri.s1, s2 = tri.s2;
@@ -3186,7 +3196,7 @@ def get_nodal_surfaces_js() -> str:
         }
       }
 
-      const maxCap = 2.65;
+      const maxCap = 3.60;
       const maxCap2 = maxCap * maxCap;
       for (let idx = 0; idx < allRecords.length; idx++) {
         const rec = allRecords[idx];
@@ -3206,9 +3216,9 @@ def get_nodal_surfaces_js() -> str:
         const det = phh * c00 - phk * (phk * pll - pkl * phl) + phl * (phk * pkl - pkk * phl);
         let rh = 2, rk = 2, rl = 2;
         if (det > 1e-12 && c00 > 0.0 && c11 > 0.0 && c22 > 0.0) {
-          rh = Math.max(1, Math.min(4, Math.ceil(maxCap * Math.sqrt(c00 / det))));
-          rk = Math.max(1, Math.min(4, Math.ceil(maxCap * Math.sqrt(c11 / det))));
-          rl = Math.max(1, Math.min(4, Math.ceil(maxCap * Math.sqrt(c22 / det))));
+          rh = Math.max(1, Math.min(5, Math.ceil(maxCap * Math.sqrt(c00 / det))));
+          rk = Math.max(1, Math.min(5, Math.ceil(maxCap * Math.sqrt(c11 / det))));
+          rl = Math.max(1, Math.min(5, Math.ceil(maxCap * Math.sqrt(c22 / det))));
         }
         const hRound = Math.round(hc0);
         const kRound = Math.round(hc1);
@@ -3234,7 +3244,12 @@ def get_nodal_surfaces_js() -> str:
                   hklMap.set(hklKey, arr);
                   allHkls.push([ih, ik, il]);
                 }
-                arr.push({ morse: rec, dMahal });
+                arr.push({
+                  morse: rec,
+                  dMahal,
+                  hkl: [ih, ik, il],
+                  friedelKey: `${-ih},${-ik},${-il}`,
+                });
               }
             }
           }
@@ -3318,7 +3333,7 @@ def get_nodal_surfaces_js() -> str:
     }
 
     function ensureMorseEllipsoidSigma(sigmaVal) {
-      const sig = Math.max(0.10, Math.min(3.0, Number(sigmaVal) || 1.0));
+      const sig = Math.max(0.15, Math.min(3.5, Number(sigmaVal) || 1.0));
       const key = `${decodedCacheSig}|${sig.toFixed(4)}`;
       if (key === morseMeshCacheSig) return;
       morseMeshCacheSig = key;
@@ -3421,13 +3436,15 @@ def get_nodal_surfaces_js() -> str:
         if (tailQ <= 1e-7 && globalMax > 0.0) {
           tau = globalMax * 0.9995;
         } else if (pct >= 0.90 && qLogTail && qLogTail.length > 1) {
-          if (tailQ >= 1e-5) {
-            const kDecade = -Math.log10(tailQ); // [1.0, 5.0]
-            tau = interpTable(qLogTail, (kDecade - 1.0) / 4.0, false);
+          const kMax = qLogTail.length >= 250 ? 6.0 : 5.0;
+          const qMinTbl = Math.pow(10.0, -kMax);
+          if (tailQ >= qMinTbl) {
+            const kDecade = -Math.log10(tailQ); // [1.0, kMax]
+            tau = interpTable(qLogTail, (kDecade - 1.0) / (kMax - 1.0), false);
           } else {
-            const v1e5 = Math.min(globalMax * 0.9995, Math.max(0.0, Number(qLogTail[qLogTail.length - 1]) || 0.0));
-            const alpha = tailQ / 1e-5;
-            tau = v1e5 * alpha + (globalMax * 0.9995) * (1.0 - alpha);
+            const vMin = Math.min(globalMax * 0.9995, Math.max(0.0, Number(qLogTail[qLogTail.length - 1]) || 0.0));
+            const alpha = tailQ / qMinTbl;
+            tau = vMin * alpha + (globalMax * 0.9995) * (1.0 - alpha);
           }
         } else if (pct >= 0.99995 && globalMax > 0.0) {
           tau = globalMax * 0.9995;
@@ -3447,11 +3464,32 @@ def get_nodal_surfaces_js() -> str:
     function resolveDetectorMorseThreshold() {
       ensureDecodedMeshes();
       const rawPct = Number(deps.state && deps.state.antinodePercentile);
-      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.999));
+      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.9995));
       const rawSig = Number(deps.state && deps.state.morseMahalSigma);
-      const maxMahal = Math.max(0.10, Math.min(3.0, Number.isFinite(rawSig) ? rawSig : 1.0));
+      const maxMahal = Math.max(0.15, Math.min(3.5, Number.isFinite(rawSig) ? rawSig : 1.0));
       const gTh = resolveGlobalAntinodeTau(pct);
       return { pct, tau: gTh.tau, maxMahal };
+    }
+
+    function getActiveMorseMatchMap(preThresh) {
+      if (!nodalData || !nodalData.has_phases) return new Map();
+      ensureDecodedMeshes();
+      const th = preThresh || resolveDetectorMorseThreshold();
+      const sig = `${dataSeq}|${th.tau.toFixed(6)}|${th.maxMahal.toFixed(4)}`;
+      if (sig === activeMorseMapCacheSig) return activeMorseMapCache;
+      const mp = new Map();
+      detectorMorseMap.forEach((arr, hk) => {
+        for (let i = 0; i < arr.length; i++) {
+          const cand = arr[i];
+          if (cand.dMahal <= th.maxMahal + 1e-7 && Math.abs(cand.morse.re_val) >= th.tau - 1e-7) {
+            mp.set(hk, cand);
+            break;
+          }
+        }
+      });
+      activeMorseMapCacheSig = sig;
+      activeMorseMapCache = mp;
+      return mp;
     }
 
     function getPeakMorseMatch(hkl, preThresh) {
@@ -3513,7 +3551,7 @@ def get_nodal_surfaces_js() -> str:
       let activeMorseCount = 0;
       const mList = decodedMeshes.morseList || [];
       for (let i = 0; i < mList.length; i++) {
-        const mp = mList[i].pos_g;
+        const mp = mList[i].pos_g || mList[i].g_vec;
         if (!mp || !pointInsideLiveRoi(mp, liveRoi)) continue;
         if (Math.abs(Number(mList[i].re_val) || 0.0) >= tau - 1e-7) activeMorseCount++;
       }
@@ -3938,7 +3976,7 @@ def get_nodal_surfaces_js() -> str:
       const aStats = antinodeStats || resolveAntinodeThreshold(liveRoi);
       const antinodeOn = Boolean(st.showAntinodes);
       const morseOn = Boolean(st.showMorseCapsules);
-      const curSigma = Math.max(0.10, Math.min(3.0, Number(st.morseMahalSigma ?? 1.0) || 1.0));
+      const curSigma = Math.max(0.15, Math.min(3.5, Number(st.morseMahalSigma ?? 1.0) || 1.0));
       const glCtx = initWebGLOverlay();
       if (antinodeOn && decodedMeshes.reBrick) {
         ensureAntinode3DMeshes(aStats);
@@ -4196,7 +4234,7 @@ def get_nodal_surfaces_js() -> str:
           const mc = mList[mi];
           const reVal = Number(mc.re_val) || 0.0;
           if (Math.abs(reVal) < tau) continue;
-          const pos = mc.pos_g;
+          const pos = mc.pos_g || mc.g_vec;
           if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
           const pM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom);
           if (!pM[4]) continue;
@@ -4256,12 +4294,6 @@ def get_nodal_surfaces_js() -> str:
           ctx.closePath();
           ctx.fillStyle = it.isPos ? "rgba(245, 158, 11, 0.28)" : "rgba(192, 132, 252, 0.28)";
           ctx.fill();
-          ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.lineWidth = 3.0;
-          ctx.stroke();
-          ctx.strokeStyle = it.isPos ? "#f59e0b" : "#c084fc";
-          ctx.lineWidth = 1.65;
-          ctx.stroke();
         }
       }
       ctx.restore();
@@ -4334,9 +4366,8 @@ def get_nodal_surfaces_js() -> str:
       const selRef = st.selectedPeakObj ? `${st.selectedPeakObj.id}:${(st.selectedPeakObj.hkl || []).join(",")}` : String(st.selectedPeakId);
       const zonesKey = st.showZoneArcs ? `${st.selectedZoneId || ""}:${Array.from(st.activeZones || []).join(",")}` : "off";
       const mtzOverlaySig = typeof deps.getMtzOverlaySig === "function" ? deps.getMtzOverlaySig() : "";
-      const hovMorseKey = hoveredMorseObj && Array.isArray(hoveredMorseObj.pos_g)
-        ? hoveredMorseObj.pos_g.join(",")
-        : "";
+      const hovMorsePos = hoveredMorseObj ? (hoveredMorseObj.pos_g || hoveredMorseObj.g_vec) : null;
+      const hovMorseKey = Array.isArray(hovMorsePos) ? hovMorsePos.join(",") : "";
       const sig = [
         targetW, targetH,
         (st.wulffYawDeg || 0).toFixed(3),
@@ -4359,8 +4390,13 @@ def get_nodal_surfaces_js() -> str:
         Number(st.morseMahalSigma ?? 1.0).toFixed(3),
         hovMorseKey,
         roiRingHovered ? 1 : 0,
+        roiResizeHoverArmed ? 1 : 0,
         roiResizeSelected ? 1 : 0,
         roiResizeDragging ? 1 : 0,
+        morseRingHovered ? 1 : 0,
+        morseResizeHoverArmed ? 1 : 0,
+        morseResizeSelected ? 1 : 0,
+        morseResizeDragging ? 1 : 0,
         (st.nodalSurfaceAlpha || 0.56).toFixed(2),
         liveRoi.mode,
         liveRoi.radiusG.toFixed(5),
@@ -4447,17 +4483,19 @@ def get_nodal_surfaces_js() -> str:
       const pRoiCenter = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
       const roiPxPerG = invScale * Rpx * zoom * pRoiCenter[3];
       const roiScreenR = liveRoi.radiusG * roiPxPerG;
+      const roiDrawR = Math.max(5.5, roiScreenR);
       screenRoiRing3D = {
         cx: pRoiCenter[0],
         cy: pRoiCenter[1],
-        rPx: roiScreenR,
+        rPx: roiDrawR,
+        rawRPx: roiScreenR,
         pxPerG: roiPxPerG,
         meanGStar: liveRoi.meanGStar,
         mult: liveRoi.mult,
         radiusG: liveRoi.radiusG,
-        visible: Boolean(pRoiCenter[4] && roiScreenR >= 6.0),
+        visible: Boolean(pRoiCenter[4] && roiScreenR >= 0.75),
       };
-      const roiActiveVisual = roiResizeSelected || roiResizeDragging;
+      const roiResizingNow = Boolean(roiResizeSelected || roiResizeHoverArmed || roiResizeDragging);
       if (nodalData && nodalData.has_phases) {
         if (bounds.invDmin > liveRoi.radiusG * 1.15) {
           drawCircle3D([0, 0, 0], bounds.invDmin, camRight, camUp, "rgba(148, 163, 184, 0.16)", 1.0, [2, 4]);
@@ -4465,46 +4503,59 @@ def get_nodal_surfaces_js() -> str:
       } else if (sceneR > liveRoi.radiusG * 1.12) {
         drawCircle3D([0, 0, 0], sceneR, camRight, camUp, "rgba(56, 189, 248, 0.18)", 1.0, [4, 4]);
       }
-      drawCircle3D(
-        liveRoi.centerG,
-        liveRoi.radiusG,
-        camRight,
-        camUp,
-        roiActiveVisual
-          ? "rgba(56, 189, 248, 0.95)"
-          : (roiRingHovered ? "rgba(56, 189, 248, 0.78)" : "rgba(56, 189, 248, 0.36)"),
-        roiActiveVisual ? 2.0 : (roiRingHovered ? 1.65 : 1.15),
-        roiActiveVisual ? null : (roiRingHovered ? [5, 3] : [4, 4])
-      );
-      if (screenRoiRing3D.visible && (roiActiveVisual || roiRingHovered)) {
+      // Constant screen-coordinate ROI boundary (dashed == not resizing, solid == resizing)
+      if (screenRoiRing3D.visible) {
         ctx.save();
-        const hAngles = [0.0, Math.PI * 0.5, Math.PI, Math.PI * 1.5];
-        for (let hi = 0; hi < hAngles.length; hi++) {
-          const hx = screenRoiRing3D.cx + screenRoiRing3D.rPx * Math.cos(hAngles[hi]);
-          const hy = screenRoiRing3D.cy + screenRoiRing3D.rPx * Math.sin(hAngles[hi]);
-          ctx.beginPath();
-          ctx.arc(hx, hy, roiActiveVisual ? 3.5 : 2.6, 0, Math.PI * 2);
-          ctx.fillStyle = roiActiveVisual ? "#fde047" : "#38bdf8";
-          ctx.fill();
-          ctx.lineWidth = 1.1;
-          ctx.strokeStyle = "rgba(7, 9, 19, 0.92)";
-          ctx.stroke();
-        }
-        const badgeTxt = `ROI ${liveRoi.mult.toFixed(2).replace(/0$/, "")}×a⋆ (${liveRoi.radiusG.toFixed(2)} Å⁻¹)`;
-        ctx.font = isExp ? "bold 9.5px monospace" : "bold 8px monospace";
-        const bw = ctx.measureText(badgeTxt).width + 10;
-        const bx = Math.min(w - bw - 6, Math.max(6, screenRoiRing3D.cx + screenRoiRing3D.rPx * 0.707 + 6));
-        const by = Math.max(16, Math.min(h - 8, screenRoiRing3D.cy - screenRoiRing3D.rPx * 0.707 - 4));
-        ctx.fillStyle = "rgba(7, 9, 19, 0.90)";
-        ctx.strokeStyle = roiActiveVisual ? "#fde047" : "rgba(56, 189, 248, 0.80)";
-        ctx.lineWidth = 1.0;
         ctx.beginPath();
-        if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 10, bw, 14, 3);
-        else ctx.rect(bx, by - 10, bw, 14);
-        ctx.fill();
+        ctx.arc(screenRoiRing3D.cx, screenRoiRing3D.cy, roiDrawR, 0, Math.PI * 2);
+        ctx.setLineDash([]);
+        ctx.strokeStyle = roiResizingNow ? "rgba(7, 9, 19, 0.94)" : "rgba(7, 9, 19, 0.80)";
+        ctx.lineWidth = roiResizingNow ? 4.4 : 3.5;
         ctx.stroke();
-        ctx.fillStyle = roiActiveVisual ? "#fde047" : "#bae6fd";
-        ctx.fillText(badgeTxt, bx + 5, by);
+
+        ctx.beginPath();
+        ctx.arc(screenRoiRing3D.cx, screenRoiRing3D.cy, roiDrawR, 0, Math.PI * 2);
+        if (roiResizingNow) {
+          ctx.setLineDash([]);
+          ctx.strokeStyle = "#fde047";
+          ctx.lineWidth = 2.6;
+        } else {
+          ctx.setLineDash([6, 4]);
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.88)";
+          ctx.lineWidth = 1.95;
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (roiResizingNow) {
+          const hAngles = [0.0, Math.PI * 0.5, Math.PI, Math.PI * 1.5];
+          for (let hi = 0; hi < hAngles.length; hi++) {
+            const hx = screenRoiRing3D.cx + roiDrawR * Math.cos(hAngles[hi]);
+            const hy = screenRoiRing3D.cy + roiDrawR * Math.sin(hAngles[hi]);
+            ctx.beginPath();
+            ctx.arc(hx, hy, 3.3, 0, Math.PI * 2);
+            ctx.fillStyle = "#fde047";
+            ctx.fill();
+            ctx.lineWidth = 1.1;
+            ctx.strokeStyle = "rgba(7, 9, 19, 0.92)";
+            ctx.stroke();
+          }
+          const badgeTxt = `ROI ${liveRoi.mult.toFixed(2).replace(/0$/, "")}×a⋆ (${liveRoi.radiusG.toFixed(2)} Å⁻¹)`;
+          ctx.font = isExp ? "bold 9.5px monospace" : "bold 8px monospace";
+          const bw = ctx.measureText(badgeTxt).width + 10;
+          const bx = Math.min(w - bw - 6, Math.max(6, screenRoiRing3D.cx + roiDrawR * 0.707 + 6));
+          const by = Math.max(16, Math.min(h - 8, screenRoiRing3D.cy - roiDrawR * 0.707 - 4));
+          ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
+          ctx.strokeStyle = "#fde047";
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 10, bw, 14, 3);
+          else ctx.rect(bx, by - 10, bw, 14);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = "#fde047";
+          ctx.fillText(badgeTxt, bx + 5, by);
+        }
         ctx.restore();
       }
       if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
@@ -4738,58 +4789,135 @@ def get_nodal_surfaces_js() -> str:
       const morseThresh3D = (nodalData && nodalData.has_phases && st.showMorseCapsules)
         ? resolveDetectorMorseThreshold()
         : null;
+      const activeMorseMap3D = morseThresh3D ? getActiveMorseMatchMap(morseThresh3D) : null;
+      const hasActiveMorse3D = Boolean(activeMorseMap3D && activeMorseMap3D.size > 0);
 
       screenPeakHits3D = [];
       const backSpotList = [];
       const frontSpotList = [];
       if (ub) {
-        const peaks = (typeof deps.getRecip3DPeakPool === "function")
-          ? (deps.getRecip3DPeakPool() || [])
-          : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
         const showOrdinaryPeaks = st.showBraggPeaks !== false;
-        const bgStride = (showOrdinaryPeaks && peaks.length > 12000)
-          ? Math.max(1, Math.ceil(peaks.length / 8000))
-          : 1;
         const drawList = [];
-        for (let i = 0; i < peaks.length; i++) {
-          const p = peaks[i];
-          if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
-          const mHit = morseThresh3D ? getPeakMorseMatch(p.hkl, morseThresh3D) : null;
-          if (!showOrdinaryPeaks && !mHit) {
-            if (st.showWulffFriedel && morseThresh3D) {
-              const mHitFOnly = getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], morseThresh3D);
-              if (mHitFOnly) {
-                const gxF = -(ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
-                const gyF = -(ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
-                const gzF = -(ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
-                const prFOnly = projectPoint3D([gxF, gyF, gzF], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-                if (prFOnly[4] && prFOnly[0] >= -20 && prFOnly[0] <= w + 20 && prFOnly[1] >= -20 && prFOnly[1] <= h + 20) {
-                  const inRoiFOnly = pointInsideLiveRoi([gxF, gyF, gzF], liveRoi);
-                  drawList.push({ p, x: prFOnly[0], y: prFOnly[1], z: prFOnly[2], sc: prFOnly[3], isFocus: false, isFriedel: true, inRoi: inRoiFOnly, mHit: mHitFOnly });
+        if (!showOrdinaryPeaks) {
+          // O(|activeMorse|) fast path when Peaks switch is OFF — never scans 60k reflections!
+          if (hasActiveMorse3D) {
+            const lookupFn = typeof deps.getPeakByHklKey === "function" ? deps.getPeakByHklKey : null;
+            let fallbackByHkl = null;
+            if (!lookupFn) {
+              fallbackByHkl = new Map();
+              const rawP = (typeof deps.getRecip3DPeakPool === "function") ? (deps.getRecip3DPeakPool() || []) : [];
+              for (let i = 0; i < rawP.length; i++) {
+                const p = rawP[i];
+                if (p && Array.isArray(p.hkl) && p.hkl.length === 3) {
+                  fallbackByHkl.set(p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`, p);
                 }
               }
             }
-            continue;
+            const getPeakForKey = (hk) => (lookupFn ? lookupFn(hk) : fallbackByHkl.get(hk));
+            activeMorseMap3D.forEach((mHit, hk) => {
+              let p = getPeakForKey(hk);
+              let isFriedel = false;
+              if (!p && st.showWulffFriedel && mHit.friedelKey) {
+                p = getPeakForKey(mHit.friedelKey);
+                isFriedel = Boolean(p);
+              }
+              if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
+              const sgn = isFriedel ? -1.0 : 1.0;
+              const gx = sgn * (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
+              const gy = sgn * (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
+              const gz = sgn * (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
+              const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+              if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
+                const isFocus = !isFriedel && (deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj));
+                const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
+                drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel, inRoi, mHit });
+              }
+            });
           }
-          const gx = ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2];
-          const gy = ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2];
-          const gz = ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2];
-          const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
-          const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
-          if (bgStride > 1 && !mHit && !isFocus && !inRoi && p._inEwaldHorn !== true && (i % bgStride) !== 0) {
-            continue;
-          }
-          const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-          if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
-            drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel: false, inRoi, mHit });
-          }
-          if (st.showWulffFriedel) {
-            const mHitF = morseThresh3D ? getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], morseThresh3D) : null;
-            if (showOrdinaryPeaks || mHitF) {
-              const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-              if (prF[4] && prF[0] >= -20 && prF[0] <= w + 20 && prF[1] >= -20 && prF[1] <= h + 20) {
-                const inRoiF = pointInsideLiveRoi([-gx, -gy, -gz], liveRoi);
-                drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true, inRoi: inRoiF, mHit: mHitF });
+        } else {
+          const peaks = (typeof deps.getRecip3DPeakPool === "function")
+            ? (deps.getRecip3DPeakPool() || [])
+            : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
+          const denseAllPeaks = peaks.length > 3000;
+          // Zoom-progressive LOD for large All-Peaks clouds (peaks sorted largest-d / lowest-index first):
+          // zoomed-out views aggressively prune background clutter + overlapping screen cells, while zooming in reveals full local detail.
+          const maxBgSpots = denseAllPeaks
+            ? Math.round(Math.max(240, Math.min(4800, (isExp ? 920 : 580) * Math.pow(Math.max(0.22, zoom), 1.35))))
+            : 999999;
+          const maxRoiSpots = denseAllPeaks
+            ? Math.round(Math.max(320, Math.min(3600, (isExp ? 760 : 520) * Math.pow(Math.max(0.35, zoom), 0.95))))
+            : 999999;
+          const cellPx3D = (denseAllPeaks && zoom < 2.8)
+            ? Math.max(0.0, (isExp ? 13.5 : 16.0) * Math.pow(Math.max(0.28, zoom), -0.68) * Math.max(0.0, (2.8 - zoom) / 1.8))
+            : 0.0;
+          const gridCols = cellPx3D >= 3.0 ? Math.max(8, Math.ceil((w + 40) / cellPx3D)) : 0;
+          const gridRows = cellPx3D >= 3.0 ? Math.max(8, Math.ceil((h + 40) / cellPx3D)) : 0;
+          const bgOccGrid = gridCols > 0 ? new Uint8Array(gridCols * gridRows) : null;
+          let bgKept = 0;
+          let roiKept = 0;
+
+          for (let i = 0; i < peaks.length; i++) {
+            const p = peaks[i];
+            if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+            const hk = p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`;
+            const mHit = hasActiveMorse3D ? (activeMorseMap3D.get(hk) || null) : null;
+            const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
+            const inHornPriority = p._inEwaldHorn === true && st.goniometerLocked === false;
+            const mustKeep = Boolean(mHit || isFocus || inHornPriority);
+
+            const gx = ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2];
+            const gy = ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2];
+            const gz = ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2];
+            const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
+
+            if (!mustKeep) {
+              if (inRoi) {
+                if (roiKept >= maxRoiSpots) continue;
+              } else if (bgKept >= maxBgSpots) {
+                if (!st.showWulffFriedel || !hasActiveMorse3D) continue;
+              }
+            }
+
+            const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+            if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
+              let allowDirect = true;
+              if (!mustKeep && !inRoi) {
+                if (bgKept >= maxBgSpots) {
+                  allowDirect = false;
+                } else if (bgOccGrid) {
+                  const gc = Math.max(0, Math.min(gridCols - 1, ((pr[0] + 20) / cellPx3D) | 0));
+                  const gr = Math.max(0, Math.min(gridRows - 1, ((pr[1] + 20) / cellPx3D) | 0));
+                  const gIdx = gr * gridCols + gc;
+                  if (bgOccGrid[gIdx]) allowDirect = false;
+                  else bgOccGrid[gIdx] = 1;
+                }
+              }
+              if (allowDirect) {
+                if (inRoi) roiKept++; else bgKept++;
+                drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel: false, inRoi, mHit });
+              }
+            }
+
+            if (st.showWulffFriedel) {
+              const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
+              const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
+              const inRoiF = pointInsideLiveRoi([-gx, -gy, -gz], liveRoi);
+              if (mHitF || (inRoiF ? roiKept < maxRoiSpots : bgKept < maxBgSpots)) {
+                const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+                if (prF[4] && prF[0] >= -20 && prF[0] <= w + 20 && prF[1] >= -20 && prF[1] <= h + 20) {
+                  let allowF = true;
+                  if (!mHitF && !inRoiF && bgOccGrid) {
+                    const gc = Math.max(0, Math.min(gridCols - 1, ((prF[0] + 20) / cellPx3D) | 0));
+                    const gr = Math.max(0, Math.min(gridRows - 1, ((prF[1] + 20) / cellPx3D) | 0));
+                    const gIdx = gr * gridCols + gc;
+                    if (bgOccGrid[gIdx]) allowF = false;
+                    else bgOccGrid[gIdx] = 1;
+                  }
+                  if (allowF) {
+                    if (inRoiF) roiKept++; else bgKept++;
+                    drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true, inRoi: inRoiF, mHit: mHitF });
+                  }
+                }
               }
             }
           }
@@ -4860,11 +4988,13 @@ def get_nodal_surfaces_js() -> str:
           ctx.fillStyle = col;
           ctx.globalAlpha = it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha);
           ctx.fill();
-          ctx.lineWidth = it.isFocus ? 1.8 : (outOfHorn ? 0.55 : 0.75);
-          ctx.strokeStyle = it.isFocus
-            ? "#ffffff"
-            : (!outOfHorn && st.goniometerLocked === false ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.82)");
-          ctx.stroke();
+          if (it.isFocus || mHit || (!outOfHorn && st.goniometerLocked === false) || spotBatch.length <= 900 || rad >= 1.85) {
+            ctx.lineWidth = it.isFocus ? 1.8 : (outOfHorn ? 0.55 : 0.75);
+            ctx.strokeStyle = it.isFocus
+              ? "#ffffff"
+              : (!outOfHorn && st.goniometerLocked === false ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.82)");
+            ctx.stroke();
+          }
           if (it.isFocus && Array.isArray(it.p.hkl)) {
             ctx.globalAlpha = 1.0;
             const lbl = `(${it.p.hkl.join(",")})`;
@@ -4885,26 +5015,109 @@ def get_nodal_surfaces_js() -> str:
       // 3b. Depth-buffered Two-color 2D Nodal Surfaces (Re=0 Cyan & Im=0 Coral / Antinodes) + 1D Vortices + 3D Morse Ellipsoids
       renderSurfacesAndVortices3D(ctx, w, h, dpr, Rtot, center, invScale, Rpx, zoom, liveRoi, isExp, antinodeStats);
 
-      // Record screen-space 3D Morse ellipsoid hit targets & draw hover callout when active
+      // Record screen-space 3D Morse ellipsoid silhouettes, draw constant-thickness dashed/solid boundary, & hover callout
       screenMorseHits3D = [];
+      const morseResizingNow3D = Boolean(morseResizeSelected || morseResizeHoverArmed || morseResizeDragging);
       if (nodalData && nodalData.has_phases && st.showMorseCapsules && decodedMeshes.morseList) {
         const mList = decodedMeshes.morseList;
-        const hitSig = Math.max(0.10, Math.min(3.0, Number(st.morseMahalSigma ?? 1.0) || 1.0));
+        const hitSig = Math.max(0.15, Math.min(3.5, Number(st.morseMahalSigma ?? 1.0) || 1.0));
         for (let mi = 0; mi < mList.length; mi++) {
           const mc = mList[mi];
-          if (Math.abs(Number(mc.re_val) || 0.0) < antinodeStats.tau - 1e-7) continue;
-          const pos = mc.pos_g;
+          const reVal = Number(mc.re_val) || 0.0;
+          if (Math.abs(reVal) < antinodeStats.tau - 1e-7) continue;
+          const pos = mc.pos_g || mc.g_vec;
           if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
           const prM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
           if (!prM[4]) continue;
-          const sMaj = (Array.isArray(mc.semi_1sigma_g) && mc.semi_1sigma_g.length === 3)
-            ? Number(mc.semi_1sigma_g[0])
-            : Math.max(1e-5, Number(mc.radius_g) || 0.004);
-          const rG = hitSig * Math.max(1e-5, sMaj || 0.004);
-          const rPx = Math.max(8.5, Math.min(32.0, rG * invScale * Rpx * zoom * prM[3] + 4.0));
-          screenMorseHits3D.push({ morse: mc, x: prM[0], y: prM[1], r: rPx, z: prM[2] });
+          const tri = resolveMorseTriaxialG(mc);
+          let sxx = 0.0, sxy = 0.0, syy = 0.0;
+          const axes3 = [
+            [hitSig * tri.s0 * tri.v0[0], hitSig * tri.s0 * tri.v0[1], hitSig * tri.s0 * tri.v0[2]],
+            [hitSig * tri.s1 * tri.v1[0], hitSig * tri.s1 * tri.v1[1], hitSig * tri.s1 * tri.v1[2]],
+            [hitSig * tri.s2 * tri.v2[0], hitSig * tri.s2 * tri.v2[1], hitSig * tri.s2 * tri.v2[2]],
+          ];
+          for (let k = 0; k < 3; k++) {
+            const ak = axes3[k];
+            const pK = projectPoint3D([pos[0] + ak[0], pos[1] + ak[1], pos[2] + ak[2]], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+            const jx = pK[0] - prM[0];
+            const jy = pK[1] - prM[1];
+            sxx += jx * jx;
+            sxy += jx * jy;
+            syy += jy * jy;
+          }
+          const halfTr = 0.5 * (sxx + syy);
+          const disc = Math.hypot(0.5 * (sxx - syy), sxy);
+          const rawMaj = Math.sqrt(Math.max(0.0, halfTr + disc));
+          const rawMin = Math.sqrt(Math.max(0.0, halfTr - disc));
+          const rMaj1 = Math.max(4.5, rawMaj / hitSig);
+          const rMin1 = Math.max(3.6, Math.min(rMaj1, rawMin / hitSig));
+          const rMaj = Math.max(2.2, Math.min(96.0, rMaj1 * hitSig));
+          const rMin = Math.max(1.8, Math.min(rMaj, rMin1 * hitSig));
+          const theta = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
+          screenMorseHits3D.push({
+            morse: mc,
+            x: prM[0],
+            y: prM[1],
+            cx: prM[0],
+            cy: prM[1],
+            rMaj,
+            rMin,
+            theta,
+            cTh: Math.cos(theta),
+            sTh: Math.sin(theta),
+            r: Math.max(10.0, rMaj + 6.5),
+            z: prM[2],
+            isPos: reVal >= 0.0,
+          });
         }
         screenMorseHits3D.sort((a, b) => a.z - b.z);
+        if (screenMorseHits3D.length > 0) {
+          ctx.save();
+          for (let mi = 0; mi < screenMorseHits3D.length; mi++) {
+            const mh = screenMorseHits3D[mi];
+            ctx.beginPath();
+            traceEllipsePath(ctx, mh.cx, mh.cy, mh.rMaj, mh.rMin, mh.theta);
+            ctx.closePath();
+            ctx.setLineDash([]);
+            ctx.strokeStyle = morseResizingNow3D ? "rgba(7, 9, 19, 0.94)" : "rgba(7, 9, 19, 0.80)";
+            ctx.lineWidth = morseResizingNow3D ? 4.2 : 3.0;
+            ctx.stroke();
+
+            ctx.beginPath();
+            traceEllipsePath(ctx, mh.cx, mh.cy, mh.rMaj, mh.rMin, mh.theta);
+            ctx.closePath();
+            if (morseResizingNow3D) {
+              ctx.setLineDash([]);
+              ctx.strokeStyle = mh.isPos ? "#fde047" : "#f0abfc";
+              ctx.lineWidth = 2.5;
+            } else {
+              ctx.setLineDash([5, 3.5]);
+              ctx.strokeStyle = mh.isPos ? "rgba(245, 158, 11, 0.92)" : "rgba(192, 132, 252, 0.92)";
+              ctx.lineWidth = 1.75;
+            }
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+          if (morseResizingNow3D) {
+            const topM = screenMorseHits3D[screenMorseHits3D.length - 1];
+            const sigLbl = `Morse dM ≤ ${hitSig.toFixed(2).replace(/0$/, "")}σ`;
+            ctx.font = isExp ? "bold 9.5px monospace" : "bold 8px monospace";
+            const bw = ctx.measureText(sigLbl).width + 10;
+            const bx = Math.min(w - bw - 6, Math.max(6, topM.cx + topM.rMaj + 6));
+            const by = Math.max(16, Math.min(h - 8, topM.cy - 4));
+            ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
+            ctx.strokeStyle = "#fde047";
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 10, bw, 14, 3);
+            else ctx.rect(bx, by - 10, bw, 14);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = "#fde047";
+            ctx.fillText(sigLbl, bx + 5, by);
+          }
+          ctx.restore();
+        }
       }
 
       // 4. Reciprocal lattice basis axes {a*, b*, c*} through origin
@@ -4978,8 +5191,9 @@ def get_nodal_surfaces_js() -> str:
         pills.push({ txt: "3D Reciprocal Lattice (load phased .mtz for Re/Im surfaces & vortices)", col: "#94a3b8" });
       }
 
-      if (hoveredMorseObj && st.showMorseCapsules && Array.isArray(hoveredMorseObj.pos_g)) {
-        const prH = projectPoint3D(hoveredMorseObj.pos_g, Rtot, center, invScale, cx, cy, Rpx, zoom);
+      const hovPos3D = hoveredMorseObj ? (hoveredMorseObj.pos_g || hoveredMorseObj.g_vec) : null;
+      if (hoveredMorseObj && st.showMorseCapsules && Array.isArray(hovPos3D)) {
+        const prH = projectPoint3D(hovPos3D, Rtot, center, invScale, cx, cy, Rpx, zoom);
         if (prH[4]) {
           const reV = Number(hoveredMorseObj.re_val) || 0.0;
           const nh = hoveredMorseObj.nearest_hkl || [0, 0, 0];
@@ -5051,9 +5265,19 @@ def get_nodal_surfaces_js() -> str:
       let bestScore = 16.0;
       for (let i = screenMorseHits3D.length - 1; i >= 0; i--) {
         const h = screenMorseHits3D[i];
-        const d = Math.hypot(mx - h.x, my - h.y);
-        if (d <= h.r && d < bestScore) {
-          bestScore = d;
+        const dx = mx - h.cx;
+        const dy = my - h.cy;
+        const u = dx * h.cTh + dy * h.sTh;
+        const v = -dx * h.sTh + dy * h.cTh;
+        const normEll = Math.hypot(u / Math.max(1e-4, h.rMaj), v / Math.max(1e-4, h.rMin));
+        const dCenter = Math.hypot(dx, dy);
+        // Only treat the interior/center inside the boundary band as a click-to-select Morse hit;
+        // the boundary rim itself initiates σ-cutoff resizing.
+        const effBoundaryR = normEll > 1e-5 ? (dCenter / normEll) : h.rMin;
+        const ringErrPx = Math.abs(dCenter - effBoundaryR);
+        const onBoundary = dCenter > 2.5 && ringErrPx <= 5.5;
+        if (!onBoundary && (normEll <= 0.86 || dCenter <= 4.0) && dCenter < bestScore) {
+          bestScore = dCenter;
           best = h.morse;
         }
       }
@@ -5070,12 +5294,33 @@ def get_nodal_surfaces_js() -> str:
       return false;
     }
 
-    function radialResizeCursorForDelta(dx, dy) {
-      const ang = ((Math.atan2(dy, dx) * 180.0 / Math.PI) + 180.0) % 180.0;
-      if (ang < 22.5 || ang >= 157.5) return "ew-resize";
-      if (ang < 67.5) return "nwse-resize";
-      if (ang < 112.5) return "ns-resize";
+    function fallbackCssResizeCursor(angDeg) {
+      if (angDeg < 22.5 || angDeg >= 157.5) return "ew-resize";
+      if (angDeg < 67.5) return "nwse-resize";
+      if (angDeg < 112.5) return "ns-resize";
       return "nesw-resize";
+    }
+
+    // Custom two-triangle SVG resize cursor oriented along radial boundary normal (dx, dy)
+    function twoTriangleResizeCursor(dx, dy) {
+      const hasDir = (dx * dx + dy * dy) > 1e-4;
+      const rawDeg = hasDir ? (((Math.atan2(dy, dx) * 180.0 / Math.PI) + 180.0) % 180.0) : 0.0;
+      const quantDeg = (Math.round(rawDeg / 15.0) * 15) % 180;
+      let cur = twoTriCursorCache.get(quantDeg);
+      if (!cur) {
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g transform="rotate(${quantDeg} 12 12)"><polygon points="2,12 9.5,7 9.5,17" fill="#fde047" stroke="#070913" stroke-width="1.7" stroke-linejoin="round"/><polygon points="22,12 14.5,7 14.5,17" fill="#fde047" stroke="#070913" stroke-width="1.7" stroke-linejoin="round"/></g></svg>`;
+        cur = `url("data:image/svg+xml,${encodeURIComponent(svg)}") 12 12, ${fallbackCssResizeCursor(quantDeg)}`;
+        twoTriCursorCache.set(quantDeg, cur);
+      }
+      return cur;
+    }
+
+    function isRoiResizing() {
+      return Boolean(roiResizeSelected || roiResizeHoverArmed || roiResizeDragging);
+    }
+
+    function isMorseResizing() {
+      return Boolean(morseResizeSelected || morseResizeHoverArmed || morseResizeDragging);
     }
 
     function hitTestRoiSphere3D(mx, my) {
@@ -5093,57 +5338,109 @@ def get_nodal_surfaces_js() -> str:
         Math.hypot(mx - cx, my - (cy + rPx)),
         Math.hypot(mx - cx, my - (cy - rPx))
       );
+      const activeNow = isRoiResizing();
       const hitHandle = handleDist <= 8.5;
-      const tol = roiResizeSelected ? 11.0 : 8.0;
+      const tol = activeNow ? 9.5 : 7.5;
+      const hitRing = hitHandle || ringErr <= tol;
+      const insideSphere = dist <= rPx + tol;
       return {
-        hitRing: hitHandle || ringErr <= tol,
+        hitRing,
         hitHandle,
+        insideSphere,
         dist,
         ringErr,
-        cursor: radialResizeCursorForDelta(dx, dy),
+        cursor: twoTriangleResizeCursor(dx, dy),
         cx,
         cy,
         rPx,
         selected: roiResizeSelected,
+        resizing: activeNow,
       };
+    }
+
+    function updateRoiHover3D(mx, my, blockedByTarget) {
+      const cand = hitTestRoiSphere3D(mx, my);
+      let changed = false;
+      if (!cand) {
+        if (roiRingHovered) { roiRingHovered = false; changed = true; }
+        if (!roiResizeDragging && roiResizeHoverArmed) { roiResizeHoverArmed = false; changed = true; }
+        return { changed, hit: null, resizing: isRoiResizing() };
+      }
+      const nextRingHov = !blockedByTarget && cand.hitRing;
+      if (roiRingHovered !== nextRingHov) {
+        roiRingHovered = nextRingHov;
+        changed = true;
+      }
+      if (nextRingHov) {
+        if (!roiResizeHoverArmed) {
+          roiResizeHoverArmed = true;
+          changed = true;
+        }
+        if (morseResizeHoverArmed || morseResizeSelected) {
+          morseResizeHoverArmed = false;
+          morseResizeSelected = false;
+          changed = true;
+        }
+      } else if (!cand.insideSphere && !roiResizeDragging && roiResizeHoverArmed) {
+        roiResizeHoverArmed = false;
+        changed = true;
+      }
+      if (changed) last3DRenderSig = "";
+      return { changed, hit: cand, resizing: isRoiResizing() };
     }
 
     function setRoiRingHovered(on) {
       const next = Boolean(on);
+      let changed = false;
       if (roiRingHovered !== next) {
         roiRingHovered = next;
-        last3DRenderSig = "";
-        return true;
+        changed = true;
       }
-      return false;
+      if (!next && !roiResizeDragging && roiResizeHoverArmed) {
+        roiResizeHoverArmed = false;
+        changed = true;
+      }
+      if (changed) last3DRenderSig = "";
+      return changed;
     }
 
     function setRoiResizeSelected(on) {
       const next = Boolean(on);
+      let changed = false;
       if (roiResizeSelected !== next) {
         roiResizeSelected = next;
-        last3DRenderSig = "";
-        return true;
+        changed = true;
       }
-      return false;
+      if (!next && roiResizeHoverArmed && !roiResizeDragging) {
+        roiResizeHoverArmed = false;
+        changed = true;
+      }
+      if (next && (morseResizeSelected || morseResizeHoverArmed)) {
+        morseResizeSelected = false;
+        morseResizeHoverArmed = false;
+        changed = true;
+      }
+      if (changed) last3DRenderSig = "";
+      return changed;
     }
 
     function setRoiResizeDragging(on) {
       const next = Boolean(on);
       let changed = false;
-      if (next && !roiResizeSelected) {
-        roiResizeSelected = true;
-        changed = true;
+      if (next) {
+        if (!roiResizeHoverArmed) { roiResizeHoverArmed = true; changed = true; }
+        if (morseResizeSelected || morseResizeHoverArmed) {
+          morseResizeSelected = false;
+          morseResizeHoverArmed = false;
+          changed = true;
+        }
       }
       if (roiResizeDragging !== next) {
         roiResizeDragging = next;
         changed = true;
       }
-      if (changed) {
-        last3DRenderSig = "";
-        return true;
-      }
-      return false;
+      if (changed) last3DRenderSig = "";
+      return changed;
     }
 
     function updateRoiRadiusFromScreenPoint(mx, my) {
@@ -5169,6 +5466,208 @@ def get_nodal_surfaces_js() -> str:
         onLiveRoiChanged();
       }
       return next;
+    }
+
+    function _hitTestEllipseList(list, mx, my) {
+      if (!Array.isArray(list) || list.length === 0) return null;
+      const activeNow = isMorseResizing();
+      const tol = activeNow ? 8.5 : 6.5;
+      let bestRing = null;
+      let bestRingErr = 1e9;
+      let anyInside = null;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const h = list[i];
+        const dx = mx - h.cx;
+        const dy = my - h.cy;
+        const dCenter = Math.hypot(dx, dy);
+        const rMaj = Math.max(3.5, h.rMaj);
+        const rMin = Math.max(3.0, h.rMin);
+        const u = dx * h.cTh + dy * h.sTh;
+        const v = -dx * h.sTh + dy * h.cTh;
+        const normEll = Math.hypot(u / rMaj, v / rMin);
+        const effBoundaryR = normEll > 1e-5 ? (dCenter / normEll) : rMin;
+        const ringErr = Math.abs(dCenter - effBoundaryR);
+        const insideShape = dCenter <= effBoundaryR + tol;
+        if (insideShape && !anyInside) {
+          anyInside = {
+            hitRing: false,
+            insideShape: true,
+            ringErr,
+            cx: h.cx,
+            cy: h.cy,
+            rMaj,
+            rMin,
+            cTh: h.cTh,
+            sTh: h.sTh,
+            morse: h.morse,
+            cursor: twoTriangleResizeCursor(dx, dy),
+          };
+        }
+        if (dCenter > 2.5 && ringErr <= tol && ringErr < bestRingErr) {
+          bestRingErr = ringErr;
+          bestRing = {
+            hitRing: true,
+            insideShape: true,
+            ringErr,
+            cx: h.cx,
+            cy: h.cy,
+            rMaj,
+            rMin,
+            cTh: h.cTh,
+            sTh: h.sTh,
+            morse: h.morse,
+            cursor: twoTriangleResizeCursor(dx, dy),
+          };
+        }
+      }
+      return bestRing || anyInside;
+    }
+
+    function hitTestMorse3D(mx, my) {
+      if (!deps.state || !deps.state.showMorseCapsules) return null;
+      return _hitTestEllipseList(screenMorseHits3D, mx, my);
+    }
+
+    function hitTestDetectorMorse(mx, my) {
+      if (!deps.state || !deps.state.showMorseCapsules) return null;
+      return _hitTestEllipseList(screenMorseEllipsesDet, mx, my);
+    }
+
+    function updateMorseHover(cand, blockedByTarget) {
+      let changed = false;
+      if (!cand) {
+        if (morseRingHovered) { morseRingHovered = false; changed = true; }
+        if (!morseResizeDragging && morseResizeHoverArmed) { morseResizeHoverArmed = false; changed = true; }
+        if (changed) last3DRenderSig = "";
+        return { changed, hit: null, resizing: isMorseResizing() };
+      }
+      const nextRingHov = !blockedByTarget && Boolean(cand.hitRing);
+      if (morseRingHovered !== nextRingHov) {
+        morseRingHovered = nextRingHov;
+        changed = true;
+      }
+      if (nextRingHov) {
+        if (!morseResizeHoverArmed) {
+          morseResizeHoverArmed = true;
+          changed = true;
+        }
+        if (roiResizeHoverArmed || roiResizeSelected) {
+          roiResizeHoverArmed = false;
+          roiResizeSelected = false;
+          changed = true;
+        }
+      } else if (!cand.insideShape && !morseResizeDragging && morseResizeHoverArmed) {
+        morseResizeHoverArmed = false;
+        changed = true;
+      }
+      if (changed) last3DRenderSig = "";
+      return { changed, hit: cand, resizing: isMorseResizing() };
+    }
+
+    function setMorseResizeSelected(on) {
+      const next = Boolean(on);
+      let changed = false;
+      if (morseResizeSelected !== next) {
+        morseResizeSelected = next;
+        changed = true;
+      }
+      if (!next && morseResizeHoverArmed && !morseResizeDragging) {
+        morseResizeHoverArmed = false;
+        changed = true;
+      }
+      if (next && (roiResizeSelected || roiResizeHoverArmed)) {
+        roiResizeSelected = false;
+        roiResizeHoverArmed = false;
+        changed = true;
+      }
+      if (changed) last3DRenderSig = "";
+      return changed;
+    }
+
+    function startMorseResizeDrag(cand, mx, my) {
+      if (!cand) return false;
+      const rMaj = Math.max(3.5, Number(cand.rMaj) || 8.0);
+      const rMin = Math.max(3.0, Number(cand.rMin) || 6.0);
+      const aspect = rMaj / rMin;
+      const dx = mx - cand.cx;
+      const dy = my - cand.cy;
+      const u = dx * cand.cTh + dy * cand.sTh;
+      const v = -dx * cand.sTh + dy * cand.cTh;
+      const startEqMin = Math.max(2.5, Math.hypot(u / aspect, v));
+      morseDragAnchor = {
+        cx: cand.cx,
+        cy: cand.cy,
+        cTh: cand.cTh,
+        sTh: cand.sTh,
+        aspect,
+        startEqMin,
+        startSigma: Math.max(0.15, Math.min(3.5, Number(deps.state.morseMahalSigma ?? 1.0) || 1.0)),
+      };
+      morseResizeHoverArmed = true;
+      morseResizeDragging = true;
+      roiResizeSelected = false;
+      roiResizeHoverArmed = false;
+      last3DRenderSig = "";
+      return true;
+    }
+
+    function setMorseResizeDragging(on) {
+      const next = Boolean(on);
+      let changed = false;
+      if (!next) {
+        morseDragAnchor = null;
+      }
+      if (morseResizeDragging !== next) {
+        morseResizeDragging = next;
+        changed = true;
+      }
+      if (changed) last3DRenderSig = "";
+      return changed;
+    }
+
+    function updateMorseSigmaFromScreenPoint(mx, my) {
+      const cur = Math.max(0.15, Math.min(3.5, Number(deps.state.morseMahalSigma ?? 1.0) || 1.0));
+      if (!morseDragAnchor) return cur;
+      const dx = mx - morseDragAnchor.cx;
+      const dy = my - morseDragAnchor.cy;
+      const u = dx * morseDragAnchor.cTh + dy * morseDragAnchor.sTh;
+      const v = -dx * morseDragAnchor.sTh + dy * morseDragAnchor.cTh;
+      const curEqMin = Math.max(1.0, Math.hypot(u / morseDragAnchor.aspect, v));
+      const rawSig = morseDragAnchor.startSigma * (curEqMin / morseDragAnchor.startEqMin);
+      const next = Math.max(0.15, Math.min(3.5, Math.round(rawSig * 50.0) / 50.0));
+      if (Math.abs(next - cur) > 1e-4) {
+        deps.state.morseMahalSigma = next;
+        last3DRenderSig = "";
+      }
+      return next;
+    }
+
+    function stepMorseSigmaByFactor(factor) {
+      const cur = Math.max(0.15, Math.min(3.5, Number(deps.state.morseMahalSigma ?? 1.0) || 1.0));
+      const next = Math.max(0.15, Math.min(3.5, Math.round(cur * factor * 50.0) / 50.0));
+      if (Math.abs(next - cur) > 1e-4) {
+        deps.state.morseMahalSigma = next;
+        last3DRenderSig = "";
+      }
+      return next;
+    }
+
+    function clearAllResizeModes() {
+      const hadAny = Boolean(
+        roiRingHovered || roiResizeHoverArmed || roiResizeSelected || roiResizeDragging ||
+        morseRingHovered || morseResizeHoverArmed || morseResizeSelected || morseResizeDragging
+      );
+      roiRingHovered = false;
+      roiResizeHoverArmed = false;
+      roiResizeSelected = false;
+      roiResizeDragging = false;
+      morseRingHovered = false;
+      morseResizeHoverArmed = false;
+      morseResizeSelected = false;
+      morseResizeDragging = false;
+      morseDragAnchor = null;
+      if (hadAny) last3DRenderSig = "";
+      return hadAny;
     }
 
     // Project 1D phase vortices onto the Convex 3D Wulff Sphere (radial unit-vector projection G / |G|),
@@ -5395,6 +5894,7 @@ def get_nodal_surfaces_js() -> str:
     // Bragg peak centroid(s) via a cyan/blue handle.
     function renderDetectorMorseExtrema(ctx, w, h, detOpts) {
       screenMorseHitsDet = [];
+      screenMorseEllipsesDet = [];
       lastDetectorMorseSummary = null;
       const st = deps.state;
       if (!nodalData || !nodalData.has_phases || !st.showMorseCapsules) return 0;
@@ -5534,8 +6034,8 @@ def get_nodal_surfaces_js() -> str:
         }
 
         // 2. Project exact 3D triaxial covariance Σ_G = UB * P_h^-1 * UB^T onto 2D screen pixels via Laue Jacobian J
-        let rMaj = Math.max(6.0, baseR + (anyHov ? 5.2 : 4.0)) * 1.45;
-        let rMin = Math.max(4.2, baseR + (anyHov ? 3.4 : 2.4));
+        let rMaj = Math.max(2.4, Math.max(5.5, baseR + (anyHov ? 5.0 : 3.8)) * 1.42 * sigmaCut);
+        let rMin = Math.max(2.0, Math.max(4.0, baseR + (anyHov ? 3.2 : 2.2)) * sigmaCut);
         let thetaEll = 0.0;
         const sigmaG = (ub && Array.isArray(m.prec_h)) ? computeSigmaGFromPrecH(m.prec_h, ub) : null;
 
@@ -5613,9 +6113,10 @@ def get_nodal_surfaces_js() -> str:
               if (rawMaj > 1e-4 && rawMin > 1e-4) {
                 thetaEll = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
                 const trueAspect = Math.min(4.2, Math.max(1.0, rawMaj / rawMin));
-                const minFloor = anyHov ? 4.8 : 3.6;
+                const min1Floor = anyHov ? 4.4 : 3.4;
                 const maxCap = Math.max(96.0, 0.45 * Math.min(w, h));
-                rMin = Math.max(minFloor, Math.min(maxCap / trueAspect, rawMin));
+                const base1Min = Math.max(min1Floor, rawMin / sigmaCut);
+                rMin = Math.max(1.8, Math.min(maxCap / trueAspect, base1Min * sigmaCut));
                 rMaj = Math.min(maxCap, rMin * trueAspect);
               }
             }
@@ -5653,25 +6154,33 @@ def get_nodal_surfaces_js() -> str:
           if (!anyInViewport) continue;
 
           // 3a. True-centered Gold (+Re W) / Violet (−Re W) 2D triaxial-projected ellipse at G*
+          //     (dashed == not resizing, solid == resizing)
+          const detMorseResizing = isMorseResizing();
           ctx.beginPath();
           traceEllipsePath(ctx, xEll, yEll, rMaj, rMin, thetaEll);
           ctx.closePath();
-          ctx.globalAlpha = anyHov ? 0.24 : 0.14;
+          ctx.globalAlpha = (anyHov || detMorseResizing) ? 0.24 : 0.14;
           ctx.fillStyle = isPos ? "#f59e0b" : "#c084fc";
           ctx.fill();
 
-          ctx.globalAlpha = rimAlpha;
+          ctx.globalAlpha = detMorseResizing ? 1.0 : rimAlpha;
+          ctx.setLineDash([]);
           ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.lineWidth = anyHov ? 4.2 : 3.4;
+          ctx.lineWidth = (anyHov || detMorseResizing) ? 4.4 : 3.4;
           ctx.stroke();
 
-          ctx.strokeStyle = isPos ? "#f59e0b" : "#c084fc";
-          ctx.lineWidth = anyHov ? 2.4 : 1.95;
-          ctx.stroke();
-
-          ctx.strokeStyle = isPos ? "#fef08a" : "#f5d0fe";
-          ctx.lineWidth = anyHov ? 1.1 : 0.8;
-          ctx.stroke();
+          if (detMorseResizing) {
+            ctx.setLineDash([]);
+            ctx.strokeStyle = isPos ? "#fde047" : "#f0abfc";
+            ctx.lineWidth = 2.6;
+            ctx.stroke();
+          } else {
+            ctx.setLineDash([5, 3.5]);
+            ctx.strokeStyle = isPos ? "#f59e0b" : "#c084fc";
+            ctx.lineWidth = anyHov ? 2.3 : 1.95;
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
 
           // Subtle apex center pip at G*
           ctx.beginPath();
@@ -5736,7 +6245,19 @@ def get_nodal_surfaces_js() -> str:
             });
           }
 
-          // Register rotated 2D ellipse hit target (selects closest-d_M tethered peak)
+          // Register rotated 2D ellipse hit target (interior selects closest-d_M tethered peak; boundary resizes σ)
+          screenMorseEllipsesDet.push({
+            peak: p0,
+            morse: m,
+            dMahal: primaryTether.dMahal,
+            cx: xEll,
+            cy: yEll,
+            rMaj,
+            rMin,
+            theta: thetaEll,
+            cTh,
+            sTh,
+          });
           screenMorseHitsDet.push({
             peak: p0,
             morse: m,
@@ -5756,6 +6277,27 @@ def get_nodal_surfaces_js() -> str:
         }
       }
 
+      if (isMorseResizing() && screenMorseEllipsesDet.length > 0) {
+        const refEll = screenMorseEllipsesDet[0];
+        const sigLbl = `Morse dM ≤ ${sigmaCut.toFixed(2).replace(/0$/, "")}σ`;
+        ctx.globalAlpha = 1.0;
+        ctx.font = "bold 10px monospace";
+        const bw = ctx.measureText(sigLbl).width + 12;
+        const bx = Math.min(w - bw - 8, Math.max(8, refEll.cx + refEll.rMaj + 6));
+        const by = Math.max(18, Math.min(h - 10, refEll.cy - 4));
+        ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
+        ctx.strokeStyle = "#fde047";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 11, bw, 15, 3);
+        else ctx.rect(bx, by - 11, bw, 15);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#fde047";
+        ctx.fillText(sigLbl, bx + 6, by);
+      }
+
       lastDetectorMorseSummary = {
         totalMatched,
         onScreenMatched: drawnCount,
@@ -5773,6 +6315,8 @@ def get_nodal_surfaces_js() -> str:
       if (!deps.state || !deps.state.showMorseCapsules || screenMorseHitsDet.length === 0) {
         return null;
       }
+      const boundaryHit = hitTestDetectorMorse(mx, my);
+      const onBoundary = Boolean(boundaryHit && boundaryHit.hitRing);
       let best = null;
       let bestScore = 1e9;
       for (let i = 0; i < screenMorseHitsDet.length; i++) {
@@ -5780,6 +6324,7 @@ def get_nodal_surfaces_js() -> str:
         const dx = mx - h.x;
         const dy = my - h.y;
         if (h.rMaj && h.rMin) {
+          if (onBoundary) continue;
           const u = dx * h.cTh + dy * h.sTh;
           const v = -dx * h.sTh + dy * h.cTh;
           const normEll = Math.hypot(u / h.rMaj, v / h.rMin);
@@ -6010,9 +6555,7 @@ def get_nodal_surfaces_js() -> str:
       panCenterG = [0.0, 0.0, 0.0];
       animCenterG = [0.0, 0.0, 0.0];
       hasCustomPanOffset = false;
-      roiRingHovered = false;
-      roiResizeSelected = false;
-      roiResizeDragging = false;
+      clearAllResizeModes();
       deps.state.recip3dZoom = 1.0;
       deps.state.nodalRoiMode = "origin";
       last3DRenderSig = "";
@@ -6149,6 +6692,7 @@ def get_nodal_surfaces_js() -> str:
       }
       dataSeq += 1;
       decodedCacheSig = "";
+      activeMorseMapCacheSig = "";
       last3DRenderSig = "";
       ensureDecodedMeshes();
     }
@@ -6175,19 +6719,34 @@ def get_nodal_surfaces_js() -> str:
       findNearestMorse3D,
       setHoveredMorse,
       getHoveredMorse: () => hoveredMorseObj,
+      twoTriangleResizeCursor,
       hitTestRoiSphere3D,
+      updateRoiHover3D,
       setRoiRingHovered,
+      isRoiResizing,
       isRoiResizeSelected: () => roiResizeSelected,
       setRoiResizeSelected,
       setRoiResizeDragging,
       updateRoiRadiusFromScreenPoint,
       stepRoiRadiusByFactor,
+      hitTestMorse3D,
+      hitTestDetectorMorse,
+      updateMorseHover,
+      isMorseResizing,
+      isMorseResizeSelected: () => morseResizeSelected,
+      setMorseResizeSelected,
+      startMorseResizeDrag,
+      setMorseResizeDragging,
+      updateMorseSigmaFromScreenPoint,
+      stepMorseSigmaByFactor,
+      clearAllResizeModes,
       hasAnyMorseCandidate: (hkKey) => {
         ensureDecodedMeshes();
         return detectorMorseMap.has(hkKey);
       },
       resolveAntinodeThreshold,
       resolveDetectorMorseThreshold,
+      getActiveMorseMatchMap,
       getPeakMorseMatch,
       getAllDetectorMorseHkls: () => {
         ensureDecodedMeshes();

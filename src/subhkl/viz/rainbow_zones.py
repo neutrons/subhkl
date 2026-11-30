@@ -12470,13 +12470,6 @@ def render_rainbow_html(
     border-bottom: 1px dashed rgba(251, 191, 36, 0.78);
   }}
 
-  #slider-morse-mahal {{
-    width: 44px;
-    height: 10px;
-    accent-color: #e879f9;
-    cursor: pointer;
-  }}
-
   .nodal-mahal-readout {{
     font-size: 0.53rem;
     color: var(--text-dim);
@@ -13786,13 +13779,11 @@ def render_rainbow_html(
             <button id="btn-nodal-im" type="button" class="active-btn nodal-im-pill" title="Toggle simulated Im=0 nodal surface in 3D Reciprocal Space">Im=0</button>
             <button id="btn-nodal-vortices" type="button" class="active-btn nodal-vortex-pill" title="Toggle 1D phase vortices (Re=0 ∩ Im=0) across 3D Reciprocal Space, Wulff Net, and Detector Panels">Vortices</button>
             <button id="btn-nodal-antinodes" type="button" class="nodal-antinode-pill" title="Highlight 3D antinodal pockets |Re(W)| ≥ τ_global in reciprocal space (+Re gold, −Re purple)">Antinodes</button>
-            <button id="btn-nodal-morse" type="button" class="nodal-morse-pill" title="Toggle 3D triaxial Morse ellipsoids (∇Re W = 0, d_M = σ) and true-centered 2D Detector ellipses tethered to Bragg peak centroids">Morse</button>
+            <button id="btn-nodal-morse" type="button" class="nodal-morse-pill" title="Toggle 3D triaxial Morse ellipsoids (∇Re W = 0, d_M ≤ σ) and true-centered 2D Detector ellipses (hover/click an ellipsoid boundary to resize σ)">Morse</button>
             <span class="antinode-slider-shell" id="antinode-slider-shell">
-              <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="604" title="Global 3D Antinode |Re(W)| ≥ τ log-tail quantile (95% → 99.99% → 100%; drag past left stop for 0–95%)" />
+              <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="138" title="Global 3D Antinode |Re(W)| ≥ τ top-percentile cutoff (99.9% → 99.999% → 100%; drag past left stop for 0–99.9%)" />
             </span>
-            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.9, 99.98%) or tail q (e.g. 1e-3, 2e-4), or drag past left stop" />
-            <input type="range" id="slider-morse-mahal" min="0.20" max="2.50" step="0.05" value="1.00" title="3D Mahalanobis ellipsoid radius &amp; peak-matching cutoff d_M ≤ σ around ∇Re W = 0 (1.00σ)" />
-            <span id="lbl-morse-mahal" class="nodal-mahal-readout" title="Active Mahalanobis ellipsoid radius &amp; detector matching cutoff d_M ≤ σ">1.0σ</span>
+            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.95%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.95, 99.99%) or tail q (e.g. 5e-4, 1e-4), or drag past left stop" />
             <button id="btn-load-ref-mtz" type="button" title="Load heterodyne reference F₀ .mtz (with phase, e.g. heavy-atom / reference structure factor) for interference nodal surfaces &amp; vortices">Ref F₀</button>
             <button id="btn-clear-ref-mtz" type="button" class="hidden" title="Clear heterodyne reference F₀ .mtz">×</button>
             <select id="sel-heterodyne-mode" class="hidden" title="Heterodyne interference or difference term with Reference F₀">
@@ -16184,6 +16175,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   let _planningPoolCacheArr = [];
   let _allPeaksPoolCacheSig = "";
   let _allPeaksPoolCacheArr = [];
+  let _allPeaksMergedSig = "";
+  let _allPeaksMergedArr = [];
   let _dynZolzCacheSig = "";
   let _dynZolzCacheMap = new Map();
 
@@ -17107,6 +17100,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const pObj = {{
           id: -(idx + 1),
           hkl: [h, kk, l],
+          _hklKey: hkStr,
+          _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
           asu_hkl: [ah, ak, al],
           asu_orbit_id: orbitId,
           asu_friedel: Boolean(asuFrArr[idx]),
@@ -17284,6 +17279,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const pObj = {{
           id: -(idx + 1),
           hkl: [h, kk, l],
+          _hklKey: hkStr,
+          _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
           asu_hkl: [ah, ak, al],
           asu_orbit_id: orbitId,
           asu_friedel: Boolean(asuFrArr[idx]),
@@ -17338,14 +17335,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
       _allPeaksPoolCacheSig = baseSig;
       _allPeaksPoolCacheArr = arr;
+      _allPeaksMergedSig = "";
+    }}
+
+    const firstPkId = PEAKS.length > 0 && PEAKS[0] ? PEAKS[0].id : "";
+    const lastPkId = PEAKS.length > 0 && PEAKS[PEAKS.length - 1] ? PEAKS[PEAKS.length - 1].id : "";
+    const mergeSig = `${{baseSig}}|${{planningActive ? 1 : 0}}|${{typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0}}|${{PEAKS.length}}|${{firstPkId}}|${{lastPkId}}|${{state.peakSource}}|${{state.showUncertainPeaks ? 1 : 0}}`;
+    if (_allPeaksMergedSig === mergeSig && _allPeaksMergedArr.length > 0) {{
+      return _allPeaksMergedArr;
     }}
 
     const inHornByHkl = new Map();
     for (let i = 0; i < PEAKS.length; i++) {{
       const p = PEAKS[i];
       if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      const hk = p._hklKey || `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+      p._hklKey = hk;
+      p._friedelKey = p._friedelKey || `${{-p.hkl[0]}},${{-p.hkl[1]}},${{-p.hkl[2]}}`;
       p._inEwaldHorn = planningActive ? true : undefined;
-      inHornByHkl.set(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`, p);
+      inHornByHkl.set(hk, p);
     }}
     const merged = [];
     const includedHkls = new Set();
@@ -17355,12 +17363,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }});
     for (let i = 0; i < _allPeaksPoolCacheArr.length; i++) {{
       const gp = _allPeaksPoolCacheArr[i];
-      const hk = `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
+      const hk = gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
       if (!includedHkls.has(hk)) {{
         gp._inEwaldHorn = planningActive ? false : undefined;
         merged.push(gp);
       }}
     }}
+    _allPeaksMergedSig = mergeSig;
+    _allPeaksMergedArr = merged;
     return merged;
   }}
 
@@ -17850,8 +17860,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     showPhaseVortices: true,       // 1D phase vortices (Re=0 ∩ Im=0) on 3D, Wulff & Detector
     showAntinodes: false,          // Highlight |Re(W)| >= τ(p) 3D antinode pockets
     showMorseCapsules: false,      // 3D capsules at Morse maxima (∇Re W = 0) & 2D Detector Mahalanobis mapping
-    antinodePercentile: 0.999,     // 0.00 .. 1.00 global 3D sample percentile cutoff τ(p) (default 99.9%, q = 1e-3)
-    morseMahalSigma: 1.0,          // 0.20 .. 2.50σ Mahalanobis distance cutoff d_M for mapping Morse extrema onto Bragg peaks
+    antinodePercentile: 0.9995,    // 0.00 .. 1.00 global 3D sample percentile cutoff τ(p) (default 99.95% inside 0.999–1.0)
+    morseMahalSigma: 1.0,          // 0.15 .. 3.50σ Mahalanobis distance cutoff d_M for mapping Morse extrema onto Bragg peaks
     _morseToggledManually: false,
     nodalSurfaceAlpha: 0.56,
     nodalRoiMode: "origin",        // "origin" | "peak" | "zone"
@@ -25372,8 +25382,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showPhaseVortices ? 1 : 0,
       state.showAntinodes ? 1 : 0,
       state.showMorseCapsules ? 1 : 0,
-      Number(state.antinodePercentile ?? 0.999).toFixed(6),
+      Number(state.antinodePercentile ?? 0.9995).toFixed(6),
       Number(state.morseMahalSigma ?? 1.0).toFixed(3),
+      (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.isMorseResizing === "function" && nodalCtrl.isMorseResizing()) ? 1 : 0,
       (typeof nodalCtrl !== "undefined" && nodalCtrl) ? nodalCtrl.getDataSeq() : 0,
       holzKey,
       _panelTexEpoch,
@@ -26488,9 +26499,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
 
     const sortedD = [];
+    const byHklKey = new Map();
+    const indexByHklKey = new Map();
     for (let i = 0; i < uniquePeaks.length; i++) {{
-      const dv = uniquePeaks[i].d_spacing;
+      const up = uniquePeaks[i];
+      const dv = up.d_spacing;
       if (typeof dv === "number" && Number.isFinite(dv) && dv > 0) sortedD.push(dv);
+      if (Array.isArray(up.hkl) && up.hkl.length === 3) {{
+        const hk = up._hklKey || `${{up.hkl[0]}},${{up.hkl[1]}},${{up.hkl[2]}}`;
+        up._hklKey = hk;
+        byHklKey.set(hk, up);
+        indexByHklKey.set(hk, i);
+      }}
     }}
     sortedD.sort((a, b) => b - a);
 
@@ -26499,6 +26519,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _wulffPoolCache.lastRef = lastRef;
     _wulffPoolCache.rawPeaks = rawPeaks;
     _wulffPoolCache.uniquePeaks = uniquePeaks;
+    _wulffPoolCache.byHklKey = byHklKey;
+    _wulffPoolCache.indexByHklKey = indexByHklKey;
     _wulffPoolCache.observedHklSet = observedHklSet;
     _wulffPoolCache.sortedD = sortedD;
     return _wulffPoolCache;
@@ -26808,13 +26830,31 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       zCapMin = Math.max(-1.0, (2.6 * u2 + Math.sqrt(Math.max(0.0, 1.0 - 5.76 * u2))) / (1.0 + u2) - 0.04);
     }}
 
-    const baseCellPx = isExp ? 18.0 : 21.0;
-    const cellPx = wZoom >= 14.0
-      ? 0.0
-      : (wZoom <= 5.0 ? baseCellPx : baseCellPx * ((14.0 - wZoom) / 9.0));
+    const isAllPeaksLod = state.wulffScope === "all_peaks";
+    const baseCellPx = isAllPeaksLod
+      ? (isExp ? 34.0 : 40.0)
+      : (isExp ? 18.0 : 21.0);
+    let cellPx = 0.0;
+    if (wZoom < 14.0) {{
+      if (isAllPeaksLod) {{
+        // Scale angular pruning aggressively when zoomed out in All-Peaks so 4π + Friedel hemispheres
+        // show crisp low-index framework reflections instead of a solid uniform carpet!
+        if (wZoom < 2.4) {{
+          cellPx = baseCellPx * Math.pow(2.4 / Math.max(0.50, wZoom), 0.72);
+        }} else {{
+          cellPx = baseCellPx * ((14.0 - wZoom) / 11.6);
+        }}
+      }} else if (wZoom < 1.0) {{
+        cellPx = baseCellPx * Math.pow(1.0 / Math.max(0.55, wZoom), 0.55);
+      }} else if (wZoom <= 5.0) {{
+        cellPx = baseCellPx;
+      }} else {{
+        cellPx = baseCellPx * ((14.0 - wZoom) / 9.0);
+      }}
+    }}
 
     const {{
-      n, qxArr, qyArr, qzArr, dArr,
+      n, qxArr, qyArr, qzArr, dArr, priArr,
       leftChild, rightChild, cxArr, cyArr, czArr, rChord, canRadius, maxD, repIdx, subCount,
     }} = bvh;
     let stack = bvh.stack;
@@ -26881,25 +26921,75 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         stack[spIdx++] = rightChild[u];
         stack[spIdx++] = L;
       }}
+
+      // Screen-space 2D stereographic occupancy pruning in All-Peaks when zoomed out:
+      // front & back hemispheres + Friedel ghosts all project onto the same 2D disc, so cap 1 reflection
+      // per screen cell (highest priority / front-hemisphere / largest-d wins!) until zoomed in.
+      if (isAllPeaksLod && wZoom < 4.5 && outIndices.length > 90) {{
+        const occCellPx = (isExp ? 22.0 : 26.0) / Math.pow(Math.max(0.55, wZoom), 0.82) * Math.max(0.25, (4.5 - wZoom) / 3.5);
+        if (occCellPx >= 4.5) {{
+          const spanPx = 2.8 * R * Math.min(wZoom, 1.5) + 48.0;
+          const gCols = Math.max(8, Math.ceil(spanPx / occCellPx));
+          const occGrid = new Uint8Array(gCols * gCols);
+          // Rank candidates so front-hemisphere & highest-LOD-priority (low-index / large-d) claim cells first
+          outIndices.sort((ia, ib) => {{
+            const za = qxArr[ia] * fwdCx + qyArr[ia] * fwdCy + qzArr[ia] * fwdCz;
+            const zb = qxArr[ib] * fwdCx + qyArr[ib] * fwdCy + qzArr[ib] * fwdCz;
+            const fa = za >= 0 ? 1 : 0;
+            const fb = zb >= 0 ? 1 : 0;
+            if (fa !== fb) return fb - fa;
+            return priArr[ib] - priArr[ia];
+          }});
+          const prunedOut = [];
+          keptMask.fill(0);
+          minKeptD = Infinity;
+          for (let k = 0; k < outIndices.length; k++) {{
+            const pIdx = outIndices[k];
+            const pk = uniquePeaks[pIdx];
+            const [sx, sy] = projectToWulff([qxArr[pIdx], qyArr[pIdx], qzArr[pIdx]], 0.5 * spanPx, 0.5 * spanPx, R);
+            const gc = Math.max(0, Math.min(gCols - 1, (sx / occCellPx) | 0));
+            const gr = Math.max(0, Math.min(gCols - 1, (sy / occCellPx) | 0));
+            const gKey = gr * gCols + gc;
+            if (occGrid[gKey] && !(pk && pk._inEwaldHorn === true && state.goniometerLocked === false)) {{
+              stoppedAny = true;
+              continue;
+            }}
+            occGrid[gKey] = 1;
+            if (withFriedel) {{
+              const [fx, fy] = projectToWulff([-qxArr[pIdx], -qyArr[pIdx], -qzArr[pIdx]], 0.5 * spanPx, 0.5 * spanPx, R);
+              const fgc = Math.max(0, Math.min(gCols - 1, (fx / occCellPx) | 0));
+              const fgr = Math.max(0, Math.min(gCols - 1, (fy / occCellPx) | 0));
+              occGrid[fgr * gCols + fgc] = 1;
+            }}
+            keptMask[pIdx] = 1;
+            prunedOut.push(pIdx);
+            if (dArr[pIdx] < minKeptD) minKeptD = dArr[pIdx];
+          }}
+          outIndices.length = 0;
+          for (let k = 0; k < prunedOut.length; k++) outIndices.push(prunedOut[k]);
+        }}
+      }}
     }}
 
-    // Always force-include Morse-highlighted reflections so global Morse extrema are never hidden by BVH LOD
-    // and remain visible when Peaks is toggled off ("only the Morse highlighted peaks are shown")!
-    if (morseLodActive) {{
+    // Always force-include Morse-highlighted reflections in O(|activeMorse|) so global Morse extrema
+    // are never hidden by LOD and remain visible when Peaks is toggled off!
+    if (morseLodActive && typeof nodalCtrl.getActiveMorseMatchMap === "function") {{
       const mThLod = nodalCtrl.resolveDetectorMorseThreshold();
-      for (let i = 0; i < n; i++) {{
-        if (keptMask[i]) continue;
-        const p = uniquePeaks[i];
-        if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
-        const directM = nodalCtrl.getPeakMorseMatch(p.hkl, mThLod);
-        const friedelM = (!directM && withFriedel)
-          ? nodalCtrl.getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], mThLod)
-          : null;
-        if (directM || friedelM) {{
-          keptMask[i] = 1;
-          outIndices.push(i);
-          if (dArr[i] < minKeptD) minKeptD = dArr[i];
-        }}
+      const mMap = nodalCtrl.getActiveMorseMatchMap(mThLod);
+      const idxMap = pool.indexByHklKey;
+      if (mMap && mMap.size > 0 && idxMap) {{
+        mMap.forEach((mHit, hk) => {{
+          let pIdx = idxMap.get(hk);
+          if (pIdx === undefined && withFriedel && Array.isArray(mHit.morse.nearest_hkl)) {{
+            const nh = mHit.morse.nearest_hkl;
+            pIdx = idxMap.get(`${{-nh[0]}},${{-nh[1]}},${{-nh[2]}}`);
+          }}
+          if (pIdx !== undefined && !keptMask[pIdx]) {{
+            keptMask[pIdx] = 1;
+            outIndices.push(pIdx);
+            if (dArr[pIdx] < minKeptD) minKeptD = dArr[pIdx];
+          }}
+        }});
       }}
     }}
 
@@ -26971,6 +27061,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         getActiveZoneObjects: () => getActiveZoneObjectsCached(),
         getLabEwaldHorns,
         getRecip3DPeakPool: () => getWulffPoolCache().uniquePeaks,
+        getPeakByHklKey: (hk) => {{
+          const mp = getWulffPoolCache().byHklKey;
+          return mp ? (mp.get(hk) || null) : null;
+        }},
         getWulffVisiblePool: () => getWulffLodState(Boolean(state.wulffExpanded)),
         getWulffPeakColor: (p) => peakStrokeColor(p, 0.92),
         isSameReflection,
@@ -27003,6 +27097,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           }}
           _peakDataAvailabilitySig = "";
           _allPeaksPoolCacheSig = "";
+          _allPeaksMergedSig = "";
           // When Ref F₀ is freshly loaded on an intensity-only or signed .mtz, auto-activate ΔI (F−F₀)
           if (
             DATA.ref_mtz_overlay_name &&
@@ -27067,11 +27162,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
-  const ANTI_DEFAULT_PCT01 = 0.999; // q = 1e-3 (99.9%)
-  const ANTI_FOCUS_MIN = 95.0;      // q_max = 5e-2 (95%)
-  const ANTI_LOG_Q_MAX = 0.05;      // 5e-2 -> 95%
-  const ANTI_LOG_Q_MIN = 1e-4;      // 1e-4 -> 99.99%
-  const ANTI_LOG_SPAN_U = 0.96;     // [0, 0.96] log-tail 5e-2 -> 1e-4; (0.96, 1.0] final tick -> 100%
+  const ANTI_DEFAULT_PCT01 = 0.9995; // q = 5e-4 (99.95%, inside the 0.999–1.0 main range)
+  const ANTI_FOCUS_MIN = 99.9;       // q_max = 1e-3 (99.9%, 0.999 at left stop)
+  const ANTI_LOG_Q_MAX = 1e-3;       // 1e-3 -> 99.9% (0.999)
+  const ANTI_LOG_Q_MIN = 1e-5;       // 1e-5 -> 99.999% (0.99999)
+  const ANTI_LOG_SPAN_U = 0.92;      // [0, 0.92] log-tail 1e-3 -> 1e-5; (0.92, 1.0] final tick -> 100%
   const ANTI_OVERDRAG_PX = 140.0;
 
   function sliderUToAntinodePct01(uRaw) {{
@@ -27086,7 +27181,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       return Math.max(ANTI_FOCUS_MIN / 100.0, Math.min(1.0 - ANTI_LOG_Q_MIN, 1.0 - q));
     }}
     const tTail = (u - ANTI_LOG_SPAN_U) / (1.0 - ANTI_LOG_SPAN_U);
-    const qTail = Math.round(ANTI_LOG_Q_MIN * (1.0 - tTail) * 1e5) / 1e5;
+    const qTail = Math.round(ANTI_LOG_Q_MIN * (1.0 - tTail) * 1e6) / 1e6;
     return Math.max(1.0 - ANTI_LOG_Q_MIN, Math.min(1.0, 1.0 - qTail));
   }}
 
@@ -27110,7 +27205,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   function formatAntinodePctNumber(pct01Raw) {{
     const p100 = Math.max(0.0, Math.min(100.0, (Number(pct01Raw) || 0.0) * 100.0));
     if (p100 >= 99.99995) return "100";
-    if (p100 >= 99.989) return p100.toFixed(3).replace(/0+$/, "").replace(/\\.$/, "");
+    if (p100 >= 99.9989) return p100.toFixed(4).replace(/0+$/, "").replace(/\\.$/, "");
+    if (p100 >= 99.89) return p100.toFixed(3).replace(/0+$/, "").replace(/\\.$/, "");
     if (p100 >= 98.999) return p100.toFixed(2).replace(/0+$/, "").replace(/\\.$/, "");
     return p100.toFixed(1).replace(/0+$/, "").replace(/\\.$/, "");
   }}
@@ -27172,8 +27268,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const shAntiPct = document.getElementById("antinode-slider-shell");
     const slAntiPct = document.getElementById("slider-antinode-pct");
     const lblAntiPct = document.getElementById("lbl-antinode-pct");
-    const slMorseMahal = document.getElementById("slider-morse-mahal");
-    const lblMorseMahal = document.getElementById("lbl-morse-mahal");
     const btnRef = document.getElementById("btn-load-ref-mtz");
     const btnClearRef = document.getElementById("btn-clear-ref-mtz");
     const selHet = document.getElementById("sel-heterodyne-mode");
@@ -27226,8 +27320,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (slAntiPct.disabled !== !hasPhasedMtz) slAntiPct.disabled = !hasPhasedMtz;
       slAntiPct.value = String(clampedKnob);
       slAntiPct.title = isOutOfRangeLeft
-        ? `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — below 95% log window; drag right or type percentile/q)`
-        : `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — log-tail 5e-2 → 1e-4 → 100%; drag past left stop for 0–95%)`;
+        ? `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — below 99.9% log window; drag right or type percentile/q)`
+        : `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — top 99.9% → 99.999% → 100%; drag past left stop for 0–99.9%)`;
     }}
     if (lblAntiPct) {{
       lblAntiPct.disabled = !hasPhasedMtz;
@@ -27237,18 +27331,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       lblAntiPct.classList.toggle("active-pct", anyAntiActive);
       lblAntiPct.classList.toggle("out-of-range", isOutOfRangeLeft);
     }}
-    const mahalSigma = Math.max(0.20, Math.min(2.50, Number(state.morseMahalSigma ?? 1.0)));
-    const mahalFmt = Number.isInteger(Math.round(mahalSigma * 10) / 10 * 10) && Math.abs(mahalSigma * 10 - Math.round(mahalSigma * 10)) < 1e-6
+    const mahalSigma = Math.max(0.15, Math.min(3.50, Number(state.morseMahalSigma ?? 1.0)));
+    const mahalFmt = Math.abs(mahalSigma * 10 - Math.round(mahalSigma * 10)) < 1e-6
       ? mahalSigma.toFixed(1)
       : mahalSigma.toFixed(2);
-    if (slMorseMahal) {{
-      slMorseMahal.disabled = !hasPhasedMtz;
-      slMorseMahal.value = mahalSigma.toFixed(2);
-      slMorseMahal.title = `3D Mahalanobis ellipsoid radius & detector matching cutoff d_M ≤ ${{mahalSigma.toFixed(2)}}σ`;
-    }}
-    if (lblMorseMahal) {{
-      lblMorseMahal.textContent = `${{mahalFmt}}σ`;
-      lblMorseMahal.classList.toggle("active-mahal", hasPhasedMtz && Boolean(state.showMorseCapsules));
+    if (btnMorse) {{
+      btnMorse.title = `Toggle 3D triaxial Morse ellipsoids & 2D Detector ellipses (current cutoff d_M ≤ ${{mahalFmt}}σ — hover/click an ellipsoid boundary to resize σ)`;
     }}
     const refName = (nd && nd.ref_name) || (DATA && DATA.ref_mtz_overlay_name) || "";
     const hasRef = Boolean(!_refMtzLoadingState.active && ((nd && nd.ref_has_phases) || refName));
@@ -28136,8 +28224,39 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return Boolean(ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey);
   }}
 
+  let isResizingMorseDet = false;
+  let detDragMoved = false;
+  let detDownStart = [0, 0];
+
   detCanvas.addEventListener("mousedown", (ev) => {{
     ensureDetectorLayoutSynced();
+    const rect = detCanvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const my = ev.clientY - rect.top;
+    detDragMoved = false;
+    detDownStart = [ev.clientX, ev.clientY];
+    isResizingMorseDet = false;
+    if (
+      ev.button === 0 &&
+      !ev.shiftKey &&
+      !ev.altKey &&
+      state.showMorseCapsules &&
+      nodalCtrl &&
+      typeof nodalCtrl.hitTestDetectorMorse === "function"
+    ) {{
+      const mCand = nodalCtrl.hitTestDetectorMorse(mx, my);
+      const pkDirect = findNearestPeakDetector(mx, my);
+      const onExactPeak = pkDirect && typeof pkDirect.det_x === "number" && nodalCtrl.findNearestDetectorMorsePeak(mx, my) === pkDirect;
+      if (mCand && mCand.hitRing && !onExactPeak) {{
+        isResizingMorseDet = true;
+        nodalCtrl.startMorseResizeDrag(mCand, mx, my);
+        detCanvas.style.cursor = mCand.cursor || "nwse-resize";
+        ev.preventDefault();
+        state.targetParallaxX = 0.0;
+        state.targetParallaxY = 0.0;
+        return;
+      }}
+    }}
     isPanningDet = true;
     panStart = [ev.clientX - state.detPanX, ev.clientY - state.detPanY];
     state.targetParallaxX = 0.0;
@@ -28154,7 +28273,28 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       isResizingRoi3D = false;
       if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") {{
         nodalCtrl.setRoiResizeDragging(false);
+        if (wulffDragMoved && typeof nodalCtrl.setRoiResizeSelected === "function") {{
+          nodalCtrl.setRoiResizeSelected(true);
+        }}
+        _lastWulffRenderSig = "";
         renderStereoInset(true);
+      }}
+    }}
+    if (isResizingMorse3D || isResizingMorseDet) {{
+      const wasDet = isResizingMorseDet;
+      const didDragMorse = wasDet ? detDragMoved : wulffDragMoved;
+      isResizingMorse3D = false;
+      isResizingMorseDet = false;
+      if (nodalCtrl && typeof nodalCtrl.setMorseResizeDragging === "function") {{
+        nodalCtrl.setMorseResizeDragging(false);
+        if (didDragMorse && typeof nodalCtrl.setMorseResizeSelected === "function") {{
+          nodalCtrl.setMorseResizeSelected(true);
+        }}
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+        if (wasDet || state.showMorseCapsules) announceDetectorMorseSummary();
       }}
     }}
     if (finishVirtDrag && isVirtualGonioPlanningActive()) {{
@@ -28170,9 +28310,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }});
   window.addEventListener("keydown", (ev) => {{
-    if (ev.key === "Escape" && nodalCtrl && typeof nodalCtrl.setRoiResizeSelected === "function") {{
-      if (nodalCtrl.setRoiResizeSelected(false)) {{
+    if (ev.key === "Escape" && nodalCtrl && typeof nodalCtrl.clearAllResizeModes === "function") {{
+      if (nodalCtrl.clearAllResizeModes()) {{
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
         renderStereoInset(true);
+        renderDetector();
       }}
     }}
     if (lastPointerNorm && isParallaxTriggerActive(ev)) {{
@@ -28189,11 +28332,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   window.addEventListener("blur", () => {{
     isPanningDet = false;
     isDraggingWulff = false;
-    if (isResizingRoi3D) {{
-      isResizingRoi3D = false;
-      if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") {{
-        nodalCtrl.setRoiResizeDragging(false);
-      }}
+    isResizingRoi3D = false;
+    isResizingMorse3D = false;
+    isResizingMorseDet = false;
+    if (nodalCtrl) {{
+      if (typeof nodalCtrl.setRoiResizeDragging === "function") nodalCtrl.setRoiResizeDragging(false);
+      if (typeof nodalCtrl.setMorseResizeDragging === "function") nodalCtrl.setMorseResizeDragging(false);
     }}
     lastPointerNorm = null;
     state.targetParallaxX = 0.0;
@@ -28215,7 +28359,35 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.targetParallaxY = 0.0;
     }}
 
+    if (typeof ev.buttons === "number" && (ev.buttons & 1) === 0 && (isPanningDet || isResizingMorseDet)) {{
+      isPanningDet = false;
+      if (isResizingMorseDet) {{
+        isResizingMorseDet = false;
+        if (nodalCtrl && typeof nodalCtrl.setMorseResizeDragging === "function") {{
+          nodalCtrl.setMorseResizeDragging(false);
+        }}
+      }}
+    }}
+
+    if (isResizingMorseDet && nodalCtrl) {{
+      const ddx = ev.clientX - detDownStart[0];
+      const ddy = ev.clientY - detDownStart[1];
+      if (ddx * ddx + ddy * ddy > 4) detDragMoved = true;
+      if (detDragMoved) {{
+        nodalCtrl.updateMorseSigmaFromScreenPoint(mx, my);
+        syncNodalUI();
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+      }}
+      return;
+    }}
+
     if (isPanningDet) {{
+      const ddx = ev.clientX - detDownStart[0];
+      const ddy = ev.clientY - detDownStart[1];
+      if (ddx * ddx + ddy * ddy > 9) detDragMoved = true;
       let nextPanX = ev.clientX - panStart[0];
       const plotW = getDetectorPlotBox(rect.width, rect.height).plotW;
       const span360 = plotW * state.detZoom;
@@ -28233,6 +28405,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     // When hovering the outer ring of a big nodal circle (away from its center dot), prioritize the nodal badge cleanly
     if (nodalHit && hit && nodalHit.dist > 6.5) {{
       hit = null;
+    }}
+    if (state.showMorseCapsules && nodalCtrl && typeof nodalCtrl.hitTestDetectorMorse === "function") {{
+      const mDetCand = nodalCtrl.hitTestDetectorMorse(mx, my);
+      const mHovRes = nodalCtrl.updateMorseHover(mDetCand, false);
+      if (mHovRes.changed) {{
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+      }}
+      if (mDetCand && mDetCand.hitRing) {{
+        detCanvas.style.cursor = mDetCand.cursor || "nwse-resize";
+      }} else if (mHovRes.resizing && mDetCand && mDetCand.insideShape && !hit) {{
+        detCanvas.style.cursor = mDetCand.cursor || "nwse-resize";
+      }} else {{
+        detCanvas.style.cursor = "";
+      }}
+    }} else if (detCanvas.style.cursor) {{
+      detCanvas.style.cursor = "";
     }}
     const nextNodalKey = nodalHit ? nodalHit.nodal.key : null;
     const nodalChanged = nextNodalKey !== state.hoveredNodalKey;
@@ -28285,11 +28476,39 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     state.hoveredZoneId = null;
     state.hoveredZoneHolzN = 0;
     state.hoveredZonePos = null;
+    detCanvas.style.cursor = "";
+    if (nodalCtrl && typeof nodalCtrl.updateMorseHover === "function") {{
+      const mr = nodalCtrl.updateMorseHover(null, false);
+      if (mr.changed) {{
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+      }}
+    }}
     if (state.selectedPeakId === null) state.activeOrbitId = null;
   }});
 
   detCanvas.addEventListener("wheel", (ev) => {{
     ev.preventDefault();
+    const rawDy = ev.deltaMode === 1 ? ev.deltaY * 16 : (ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY);
+    if (
+      state.showMorseCapsules &&
+      nodalCtrl &&
+      typeof nodalCtrl.isMorseResizing === "function" &&
+      nodalCtrl.isMorseResizing()
+    ) {{
+      const clampedSigDy = Math.max(-60, Math.min(60, rawDy));
+      const sigFactor = Math.exp(-clampedSigDy * (ev.ctrlKey ? 0.0050 : 0.0018));
+      nodalCtrl.stepMorseSigmaByFactor(sigFactor);
+      syncNodalUI();
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
+      announceDetectorMorseSummary();
+      return;
+    }}
     const rect = detCanvas.getBoundingClientRect();
     ensureDetectorLayoutSynced(rect.width, rect.height);
     const w = rect.width || 800;
@@ -28300,7 +28519,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const viewCenterX = box.originX + 0.5 * box.plotW;
     const viewCenterY = box.originY + 0.5 * box.plotH;
 
-    const rawDy = ev.deltaMode === 1 ? ev.deltaY * 16 : (ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY);
     const clampedDy = Math.max(-50, Math.min(50, rawDy));
     const sensitivity = ev.ctrlKey ? 0.0035 : 0.0016;
     const factor = Math.exp(-clampedDy * sensitivity);
@@ -28346,9 +28564,40 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}, {{ passive: false }});
 
   detCanvas.addEventListener("click", (ev) => {{
+    if (detDragMoved) {{
+      detDragMoved = false;
+      return;
+    }}
     const rect = detCanvas.getBoundingClientRect();
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
+    if (
+      state.showMorseCapsules &&
+      nodalCtrl &&
+      typeof nodalCtrl.hitTestDetectorMorse === "function"
+    ) {{
+      const mDetCand = nodalCtrl.hitTestDetectorMorse(mx, my);
+      if (mDetCand && mDetCand.hitRing) {{
+        const nextSel = !nodalCtrl.isMorseResizeSelected();
+        nodalCtrl.setMorseResizeSelected(nextSel);
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+        if (nextSel) {{
+          const sigCur = Number(state.morseMahalSigma ?? 1.0).toFixed(2).replace(/0$/, "");
+          setStatusLine(
+            "[MORSE σ RESIZE]",
+            `Morse cutoff resize active (<strong>d_M ≤ ${{sigCur}}σ</strong>) — drag any Morse ellipse boundary or use two-finger zoom to resize all ellipsoids, click away to lock.`
+          );
+        }}
+        return;
+      }}
+    }}
+    if (nodalCtrl && typeof nodalCtrl.setMorseResizeSelected === "function" && nodalCtrl.setMorseResizeSelected(false)) {{
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
+    }}
     const nodalHit = findNearestNodalDetector(mx, my);
     let hit = findNearestPeakDetector(mx, my);
     if (nodalHit && hit && nodalHit.dist > 6.5) {{
@@ -28388,6 +28637,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   let isDraggingWulff = false;
   let isPanning3DRecip = false;
   let isResizingRoi3D = false;
+  let isResizingMorse3D = false;
   let wulffDragMoved = false;
   let wulffDragStart = [0, 0, 0, 0];
   let wulffLastClient = [0, 0];
@@ -28400,25 +28650,38 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
       isResizingRoi3D = false;
+      isResizingMorse3D = false;
       if (
         ev.button === 0 &&
         !ev.shiftKey &&
         !ev.altKey &&
         state.stereoViewMode === "recip3d" &&
-        nodalCtrl &&
-        typeof nodalCtrl.hitTestRoiSphere3D === "function"
+        nodalCtrl
       ) {{
-        const roiCand = nodalCtrl.hitTestRoiSphere3D(mx, my);
-        if (roiCand && roiCand.hitRing) {{
-          const peakCutoff = roiCand.hitHandle ? 0.0 : Math.max(4.5, roiCand.ringErr);
-          const peakUnder = peakCutoff > 0.0 ? nodalCtrl.findNearestPeak3D(mx, my, peakCutoff) : null;
-          const morseUnder = (!roiCand.hitHandle && !peakUnder && state.showMorseCapsules && typeof nodalCtrl.findNearestMorse3D === "function")
-            ? nodalCtrl.findNearestMorse3D(mx, my)
-            : null;
-          if (!peakUnder && !morseUnder) {{
-            isResizingRoi3D = true;
-            nodalCtrl.setRoiResizeDragging(true);
-            stereoCanvas.style.cursor = roiCand.cursor || "nwse-resize";
+        const morseCand = (state.showMorseCapsules && typeof nodalCtrl.hitTestMorse3D === "function")
+          ? nodalCtrl.hitTestMorse3D(mx, my)
+          : null;
+        if (morseCand && morseCand.hitRing) {{
+          const peakNear = nodalCtrl.findNearestPeak3D(mx, my, Math.max(4.0, morseCand.ringErr));
+          if (!peakNear) {{
+            isResizingMorse3D = true;
+            nodalCtrl.startMorseResizeDrag(morseCand, mx, my);
+            stereoCanvas.style.cursor = morseCand.cursor || "nwse-resize";
+          }}
+        }}
+        if (!isResizingMorse3D && typeof nodalCtrl.hitTestRoiSphere3D === "function") {{
+          const roiCand = nodalCtrl.hitTestRoiSphere3D(mx, my);
+          if (roiCand && roiCand.hitRing) {{
+            const peakCutoff = roiCand.hitHandle ? 0.0 : Math.max(4.5, roiCand.ringErr);
+            const peakUnder = peakCutoff > 0.0 ? nodalCtrl.findNearestPeak3D(mx, my, peakCutoff) : null;
+            const morseUnder = (!roiCand.hitHandle && !peakUnder && state.showMorseCapsules && typeof nodalCtrl.findNearestMorse3D === "function")
+              ? nodalCtrl.findNearestMorse3D(mx, my)
+              : null;
+            if (!peakUnder && !morseUnder) {{
+              isResizingRoi3D = true;
+              nodalCtrl.setRoiResizeDragging(true);
+              stereoCanvas.style.cursor = roiCand.cursor || "nwse-resize";
+            }}
           }}
         }}
       }}
@@ -28426,11 +28689,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       wulffDragMoved = false;
       isPanning3DRecip = Boolean(
         !isResizingRoi3D &&
+        !isResizingMorse3D &&
         state.stereoViewMode === "recip3d" &&
         nodalCtrl &&
         (ev.shiftKey || ev.button === 1 || ev.button === 2)
       );
-      if (isPanning3DRecip || isResizingRoi3D) ev.preventDefault();
+      if (isPanning3DRecip || isResizingRoi3D || isResizingMorse3D) ev.preventDefault();
       wulffDragStart = [ev.clientX, ev.clientY, state.wulffYawDeg, state.wulffPitchDeg];
       wulffLastClient = [ev.clientX, ev.clientY];
       state.targetParallaxX = 0.0;
@@ -28450,13 +28714,36 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         state.targetParallaxX = 0.0;
         state.targetParallaxY = 0.0;
       }}
+      // Guard strictly against unpressed cursor motion: if no mouse button is held, end any drag immediately!
+      if (typeof ev.buttons === "number" && ev.buttons === 0 && isDraggingWulff) {{
+        isDraggingWulff = false;
+        isPanning3DRecip = false;
+        if (isResizingRoi3D) {{
+          isResizingRoi3D = false;
+          if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") nodalCtrl.setRoiResizeDragging(false);
+        }}
+        if (isResizingMorse3D) {{
+          isResizingMorse3D = false;
+          if (nodalCtrl && typeof nodalCtrl.setMorseResizeDragging === "function") nodalCtrl.setMorseResizeDragging(false);
+        }}
+      }}
       if (isDraggingWulff) {{
         const dx = ev.clientX - wulffDragStart[0];
         const dy = ev.clientY - wulffDragStart[1];
         if (dx * dx + dy * dy > 9) wulffDragMoved = true;
+        if (isResizingMorse3D && state.stereoViewMode === "recip3d" && nodalCtrl) {{
+          if ((typeof ev.buttons !== "number" || (ev.buttons & 1) !== 0) && wulffDragMoved) {{
+            nodalCtrl.updateMorseSigmaFromScreenPoint(mx, my);
+            syncNodalUI();
+            _lastDetRenderSig = "";
+            _lastWulffRenderSig = "";
+            renderStereoInset(true);
+            renderDetector();
+          }}
+          return;
+        }}
         if (isResizingRoi3D && state.stereoViewMode === "recip3d" && nodalCtrl) {{
-          if (wulffDragMoved) {{
-            nodalCtrl.setRoiResizeSelected(true);
+          if ((typeof ev.buttons !== "number" || (ev.buttons & 1) !== 0) && wulffDragMoved) {{
             nodalCtrl.updateRoiRadiusFromScreenPoint(mx, my);
             syncNodalUI();
             _lastWulffRenderSig = "";
@@ -28504,21 +28791,52 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? nodalCtrl.findNearestPeak3D(mx, my)
         : findNearestPeakWulff(mx, my);
       let morseHit = null;
-      if (state.stereoViewMode === "recip3d" && nodalCtrl && typeof nodalCtrl.findNearestMorse3D === "function") {{
-        morseHit = (!hit && state.showMorseCapsules) ? nodalCtrl.findNearestMorse3D(mx, my) : null;
-        if (nodalCtrl.setHoveredMorse(morseHit)) {{
+      let needRedraw3D = false;
+      let needRedrawDet = false;
+      let mCand3D = null;
+      if (state.stereoViewMode === "recip3d" && nodalCtrl) {{
+        if (state.showMorseCapsules && typeof nodalCtrl.hitTestMorse3D === "function") {{
+          mCand3D = nodalCtrl.hitTestMorse3D(mx, my);
+        }}
+        const mHovRes = typeof nodalCtrl.updateMorseHover === "function"
+          ? nodalCtrl.updateMorseHover(mCand3D, Boolean(hit))
+          : {{ changed: false, hit: null, resizing: false }};
+        if (mHovRes.changed) {{
+          needRedraw3D = true;
+          needRedrawDet = true;
+        }}
+        if (typeof nodalCtrl.findNearestMorse3D === "function") {{
+          morseHit = (!hit && !(mCand3D && mCand3D.hitRing) && state.showMorseCapsules)
+            ? nodalCtrl.findNearestMorse3D(mx, my)
+            : null;
+          if (nodalCtrl.setHoveredMorse(morseHit)) {{
+            needRedraw3D = true;
+          }}
+        }}
+        const blockedForRoi = Boolean(hit || morseHit || (mCand3D && mCand3D.hitRing));
+        const roiHovRes = typeof nodalCtrl.updateRoiHover3D === "function"
+          ? nodalCtrl.updateRoiHover3D(mx, my, blockedForRoi)
+          : {{ changed: false, hit: null, resizing: false }};
+        if (roiHovRes.changed) {{
+          needRedraw3D = true;
+        }}
+        if (needRedraw3D) {{
+          _lastWulffRenderSig = "";
           renderStereoInset(true);
         }}
-      }}
-      if (state.stereoViewMode === "recip3d" && nodalCtrl && typeof nodalCtrl.hitTestRoiSphere3D === "function") {{
-        const roiHit = (!hit && !morseHit) ? nodalCtrl.hitTestRoiSphere3D(mx, my) : null;
-        const onRing = Boolean(roiHit && roiHit.hitRing);
-        if (nodalCtrl.setRoiRingHovered(onRing)) {{
-          renderStereoInset(true);
+        if (needRedrawDet) {{
+          _lastDetRenderSig = "";
+          renderDetector();
         }}
-        stereoCanvas.style.cursor = (hit || morseHit)
-          ? "pointer"
-          : (onRing ? (roiHit.cursor || "nwse-resize") : "grab");
+        if (hit || morseHit) {{
+          stereoCanvas.style.cursor = "pointer";
+        }} else if (mCand3D && (mCand3D.hitRing || (mHovRes.resizing && mCand3D.insideShape))) {{
+          stereoCanvas.style.cursor = mCand3D.cursor || "nwse-resize";
+        }} else if (roiHovRes.hit && (roiHovRes.hit.hitRing || (roiHovRes.resizing && roiHovRes.hit.insideSphere))) {{
+          stereoCanvas.style.cursor = roiHovRes.hit.cursor || "nwse-resize";
+        }} else {{
+          stereoCanvas.style.cursor = "grab";
+        }}
       }} else {{
         stereoCanvas.style.cursor = hit ? "pointer" : "grab";
       }}
@@ -28539,13 +28857,19 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.hoveredPeakId = null;
       state.hoveredPeakObj = null;
       let dirty3D = false;
+      let dirtyDet = false;
       if (nodalCtrl && typeof nodalCtrl.setHoveredMorse === "function" && nodalCtrl.setHoveredMorse(null)) {{
         dirty3D = true;
       }}
       if (nodalCtrl && typeof nodalCtrl.setRoiRingHovered === "function" && nodalCtrl.setRoiRingHovered(false)) {{
         dirty3D = true;
       }}
+      if (nodalCtrl && typeof nodalCtrl.updateMorseHover === "function") {{
+        const mr = nodalCtrl.updateMorseHover(null, false);
+        if (mr.changed) {{ dirty3D = true; dirtyDet = true; }}
+      }}
       if (dirty3D) renderStereoInset(true);
+      if (dirtyDet) {{ _lastDetRenderSig = ""; renderDetector(); }}
       stereoCanvas.style.cursor = "grab";
       if (state.selectedPeakId === null) state.activeOrbitId = null;
     }});
@@ -28568,7 +28892,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const clampedDy = Math.max(-maxStep, Math.min(maxStep, rawDy));
         factor = Math.exp(-clampedDy * (is3d ? 0.0016 : 0.0014));
       }}
-      if (is3d && nodalCtrl && typeof nodalCtrl.isRoiResizeSelected === "function" && nodalCtrl.isRoiResizeSelected()) {{
+      if (is3d && nodalCtrl && typeof nodalCtrl.isMorseResizing === "function" && nodalCtrl.isMorseResizing()) {{
+        nodalCtrl.stepMorseSigmaByFactor(factor);
+        syncNodalUI();
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+        announceDetectorMorseSummary();
+        return;
+      }}
+      if (is3d && nodalCtrl && typeof nodalCtrl.isRoiResizing === "function" && nodalCtrl.isRoiResizing()) {{
         nodalCtrl.stepRoiRadiusByFactor(factor);
         syncNodalUI();
         _lastWulffRenderSig = "";
@@ -28598,8 +28932,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? nodalCtrl.findNearestPeak3D(mx, my)
         : findNearestPeakWulff(mx, my);
       if (hit) {{
-        if (nodalCtrl && typeof nodalCtrl.setRoiResizeSelected === "function") {{
-          nodalCtrl.setRoiResizeSelected(false);
+        if (nodalCtrl && typeof nodalCtrl.clearAllResizeModes === "function") {{
+          nodalCtrl.clearAllResizeModes();
         }}
         const detMatch = focusDetectorOnPeakIfVisible(hit);
         const selPeak = detMatch || hit;
@@ -28612,14 +28946,34 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         state.stereoViewMode === "recip3d" &&
         state.showMorseCapsules &&
         nodalCtrl &&
+        typeof nodalCtrl.hitTestMorse3D === "function" &&
+        (nodalCtrl.hitTestMorse3D(mx, my) || {{}}).hitRing
+      ) {{
+        const nextSel = !nodalCtrl.isMorseResizeSelected();
+        nodalCtrl.setMorseResizeSelected(nextSel);
+        _lastDetRenderSig = "";
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+        if (nextSel) {{
+          const sigCur = Number(state.morseMahalSigma ?? 1.0).toFixed(2).replace(/0$/, "");
+          setStatusLine(
+            "[MORSE σ RESIZE]",
+            `Morse cutoff resize active (<strong>d_M ≤ ${{sigCur}}σ</strong>) — drag any Morse ellipsoid boundary or use two-finger zoom to resize all ellipsoids, click away to lock.`
+          );
+        }}
+      }} else if (
+        state.stereoViewMode === "recip3d" &&
+        state.showMorseCapsules &&
+        nodalCtrl &&
         typeof nodalCtrl.findNearestMorse3D === "function" &&
         nodalCtrl.findNearestMorse3D(mx, my)
       ) {{
         const mHit = nodalCtrl.findNearestMorse3D(mx, my);
-        nodalCtrl.setRoiResizeSelected(false);
+        if (typeof nodalCtrl.clearAllResizeModes === "function") nodalCtrl.clearAllResizeModes();
         const nh = mHit.nearest_hkl || [0, 0, 0];
-        const pool = getWulffPoolCache().uniquePeaks;
-        const nearPeak = pool.find(p => Array.isArray(p.hkl) && p.hkl[0] === nh[0] && p.hkl[1] === nh[1] && p.hkl[2] === nh[2]);
+        const poolCache = getWulffPoolCache();
+        const nearPeak = (poolCache.byHklKey && poolCache.byHklKey.get(`${{nh[0]}},${{nh[1]}},${{nh[2]}}`)) || null;
         const reV = Number(mHit.re_val) || 0.0;
         const imV = Number(mHit.im_val) || 0.0;
         if (nearPeak) {{
@@ -28644,16 +28998,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         if (roiHit && roiHit.hitRing) {{
           const nextSel = !nodalCtrl.isRoiResizeSelected();
           nodalCtrl.setRoiResizeSelected(nextSel);
+          _lastWulffRenderSig = "";
           renderStereoInset(true);
           if (nextSel) {{
             const mult = Number(state.nodalRoiRadiusMult) || 2.5;
             setStatusLine(
               "[3D ROI SPHERE]",
-              `ROI resize active (<strong>${{mult.toFixed(2).replace(/0$/, "")}}× a⋆</strong>) — drag the sphere rim or scroll wheel to resize, click away to lock.`
+              `ROI resize active (<strong>${{mult.toFixed(2).replace(/0$/, "")}}× a⋆</strong>) — drag the solid sphere boundary or use two-finger zoom to resize, click away to lock.`
             );
           }}
-        }} else if (nodalCtrl.setRoiResizeSelected(false)) {{
+        }} else if (typeof nodalCtrl.clearAllResizeModes === "function" && nodalCtrl.clearAllResizeModes()) {{
+          _lastDetRenderSig = "";
+          _lastWulffRenderSig = "";
           renderStereoInset(true);
+          renderDetector();
         }}
       }}
     }});
@@ -29580,31 +29938,31 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       ? nodalCtrl.getLastDetectorMorseSummary()
       : null;
     let poolNote = "";
-    if ((state.wulffScope === "all_peaks" || state.wulffScope === "all_runs") && typeof nodalCtrl.computeMorseMatchThreshold === "function") {{
-      const mThresh = nodalCtrl.computeMorseMatchThreshold(state.antinodePercentile, state.morseMahalSigma);
-      if (mThresh) {{
-        const poolPks = getWulffPoolCache().uniquePeaks || [];
+    if ((state.wulffScope === "all_peaks" || state.wulffScope === "all_runs") && typeof nodalCtrl.getActiveMorseMatchMap === "function") {{
+      const mThresh = nodalCtrl.resolveDetectorMorseThreshold();
+      const mMap = nodalCtrl.getActiveMorseMatchMap(mThresh);
+      const poolCache = getWulffPoolCache();
+      const byHkl = poolCache.byHklKey;
+      if (byHkl && mMap) {{
         let nGlobal = 0;
         let bestGlobal = null;
         let bestGlobalPk = null;
-        for (let i = 0; i < poolPks.length; i++) {{
-          const pk = poolPks[i];
-          if (!pk || !Array.isArray(pk.hkl) || pk.hkl.length !== 3) continue;
-          let mh = nodalCtrl.getPeakMorseMatch(pk.hkl, mThresh);
-          let dispHkl = pk.hkl;
-          if (!mh && state.showWulffFriedel) {{
-            const fHkl = [-pk.hkl[0], -pk.hkl[1], -pk.hkl[2]];
-            mh = nodalCtrl.getPeakMorseMatch(fHkl, mThresh);
-            if (mh) dispHkl = fHkl;
+        mMap.forEach((mh, hk) => {{
+          let pk = byHkl.get(hk);
+          const nh = mh.morse.nearest_hkl;
+          let dispHkl = nh;
+          if (!pk && state.showWulffFriedel && Array.isArray(nh)) {{
+            pk = byHkl.get(`${{-nh[0]}},${{-nh[1]}},${{-nh[2]}}`);
+            if (pk) dispHkl = nh;
           }}
-          if (mh && mh.morse) {{
+          if (pk && mh.morse) {{
             nGlobal++;
             if (!bestGlobal || mh.dMahal < bestGlobal.dMahal) {{
               bestGlobal = mh;
               bestGlobalPk = dispHkl;
             }}
           }}
-        }}
+        }});
         const scopeLbl = state.wulffScope === "all_peaks" ? "All-Peaks" : "All-Runs";
         if (nGlobal > 0 && bestGlobal && bestGlobalPk) {{
           const gCol = (Number(bestGlobal.morse.re_val) || 0.0) >= 0.0 ? "#f59e0b" : "#c084fc";
@@ -29654,6 +30012,31 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (announce) announceDetectorMorseSummary();
   }}
 
+  function overdragPxToAntinodePct01(overPx) {{
+    // Smooth log-to-linear sweep below 99.9% (q = 1e-3 -> 1.0) across ANTI_OVERDRAG_PX:
+    // first half smoothly spans 99.9% -> 90% (q = 1e-3 -> 1e-1), second half spans 90% -> 0%!
+    const t = Math.max(0.0, Math.min(1.0, overPx / ANTI_OVERDRAG_PX));
+    if (t <= 0.5) {{
+      const uLog = t / 0.5;
+      const q = Math.pow(10.0, -3.0 + 2.0 * uLog); // 1e-3 .. 0.10
+      return Math.max(0.0, Math.min(ANTI_FOCUS_MIN / 100.0, Number((1.0 - q).toFixed(5))));
+    }}
+    const uLin = (t - 0.5) / 0.5;
+    const pct100 = Math.max(0.0, Math.round((90.0 * (1.0 - uLin)) * 2.0) / 2.0);
+    return pct100 / 100.0;
+  }}
+
+  function antinodePct01ToOverdragPx(pct01Raw) {{
+    const p100 = Math.max(0.0, Math.min(ANTI_FOCUS_MIN, Number(pct01Raw) * 100.0));
+    if (p100 >= 90.0) {{
+      const q = Math.max(1e-3, Math.min(0.10, 1.0 - p100 / 100.0));
+      const uLog = (Math.log10(q) + 3.0) / 2.0;
+      return Math.max(0.0, Math.min(0.5 * ANTI_OVERDRAG_PX, uLog * 0.5 * ANTI_OVERDRAG_PX));
+    }}
+    const uLin = (90.0 - p100) / 90.0;
+    return (0.5 + 0.5 * uLin) * ANTI_OVERDRAG_PX;
+  }}
+
   function stepAntinodeCutoff(dir, bigStep) {{
     const curPct01 = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
     const cur100 = curPct01 * 100.0;
@@ -29662,12 +30045,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const du = bigStep ? 0.08 : 0.025;
       const uNext = uCur + dir * du;
       if (uNext < 0.0) {{
-        applyAntinodePercentile(Math.max(0.0, ANTI_FOCUS_MIN - (bigStep ? 2.0 : 0.5)) / 100.0, true);
+        applyAntinodePercentile(Math.max(0.0, ANTI_FOCUS_MIN - (bigStep ? 0.5 : 0.1)) / 100.0, true);
       }} else {{
         applyAntinodePercentile(sliderUToAntinodePct01(Math.min(1.0, uNext)), true);
       }}
     }} else {{
-      const stepPct = bigStep ? 2.0 : 0.5;
+      const stepPct = cur100 >= 98.0 ? (bigStep ? 0.5 : 0.1) : (bigStep ? 2.0 : 0.5);
       const next100 = Math.max(0.0, cur100 + dir * stepPct);
       if (next100 > ANTI_FOCUS_MIN) {{
         applyAntinodePercentile(sliderUToAntinodePct01(0.025), true);
@@ -29689,8 +30072,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (antiZeroRefX !== antiTrackLeft) {{
         const overPx = antiZeroRefX - clientX;
         if (overPx > 0.0) {{
-          const pct100 = Math.max(0.0, Math.round((ANTI_FOCUS_MIN - (overPx / ANTI_OVERDRAG_PX) * ANTI_FOCUS_MIN) * 2.0) / 2.0);
-          applyAntinodePercentile(pct100 / 100.0, true);
+          applyAntinodePercentile(overdragPxToAntinodePct01(overPx), true);
           return;
         }}
         antiZeroRefX = antiTrackLeft;
@@ -29700,8 +30082,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         applyAntinodePercentile(sliderUToAntinodePct01(u), true);
       }} else {{
         const overPx = antiTrackLeft - clientX;
-        const pct100 = Math.max(0.0, Math.round((ANTI_FOCUS_MIN - (overPx / ANTI_OVERDRAG_PX) * ANTI_FOCUS_MIN) * 2.0) / 2.0);
-        applyAntinodePercentile(pct100 / 100.0, true);
+        applyAntinodePercentile(overdragPxToAntinodePct01(overPx), true);
       }}
     }}
 
@@ -29713,9 +30094,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const pad = 5.0;
       antiTrackLeft = rect.left + pad;
       antiUsableW = Math.max(16.0, rect.width - 2.0 * pad);
-      const curPct100 = Math.max(0.0, Math.min(100.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01) * 100.0));
-      if (curPct100 < ANTI_FOCUS_MIN - 1e-5 && e.clientX <= antiTrackLeft + 7.0) {{
-        antiZeroRefX = e.clientX + ((ANTI_FOCUS_MIN - curPct100) / ANTI_FOCUS_MIN) * ANTI_OVERDRAG_PX;
+      const curPct01 = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
+      if (curPct01 * 100.0 < ANTI_FOCUS_MIN - 1e-5 && e.clientX <= antiTrackLeft + 7.0) {{
+        antiZeroRefX = e.clientX + antinodePct01ToOverdragPx(curPct01);
       }} else {{
         antiZeroRefX = antiTrackLeft;
       }}
@@ -29817,35 +30198,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         stepAntinodeCutoff(e.key === "ArrowUp" ? 1.0 : -1.0, Boolean(e.shiftKey));
         lblAntinodePct.value = formatAntinodePctNumber(state.antinodePercentile ?? ANTI_DEFAULT_PCT01);
       }}
-    }});
-  }}
-  const slMorseMahal = document.getElementById("slider-morse-mahal");
-  if (slMorseMahal) {{
-    slMorseMahal.addEventListener("input", () => {{
-      const v = parseFloat(slMorseMahal.value);
-      if (Number.isFinite(v)) {{
-        state.morseMahalSigma = Math.max(0.20, Math.min(2.50, v));
-      }}
-      if (!state.showMorseCapsules) {{
-        state._morseToggledManually = true;
-        state.showMorseCapsules = true;
-      }}
-      syncNodalUI();
-      _lastDetRenderSig = "";
-      _lastWulffRenderSig = "";
-      renderStereoInset(true);
-      renderDetector();
-      announceDetectorMorseSummary();
-    }});
-    slMorseMahal.addEventListener("dblclick", () => {{
-      if (slMorseMahal.disabled) return;
-      state.morseMahalSigma = 1.0;
-      syncNodalUI();
-      _lastDetRenderSig = "";
-      _lastWulffRenderSig = "";
-      renderStereoInset(true);
-      renderDetector();
-      announceDetectorMorseSummary();
     }});
   }}
 
@@ -30427,6 +30779,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _ewaldHornsCacheSig = "";
     _planningPoolCacheSig = "";
     _allPeaksPoolCacheSig = "";
+    _allPeaksMergedSig = "";
     _dynZolzCacheSig = "";
     syncVirtualGonioFromFrame(true);
     if (Array.isArray(newPayload.sample_offset_lab)) DATA.sample_offset_lab = newPayload.sample_offset_lab;

@@ -1232,10 +1232,10 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert len(nd["antinode_quantiles"]) == 101
     assert len(nd["antinode_tail_quantiles"]) == 101
     assert len(nd["antinode_apex_quantiles"]) == 101
-    assert len(nd["antinode_log_tail_quantiles"]) == 201
+    assert len(nd["antinode_log_tail_quantiles"]) == 251
     assert len(nd["detector_antinode_tail_quantiles"]) == 101
     assert len(nd["detector_antinode_apex_quantiles"]) == 101
-    assert len(nd["detector_antinode_log_tail_quantiles"]) == 201
+    assert len(nd["detector_antinode_log_tail_quantiles"]) == 251
     assert nd["antinode_quantiles"] == nd["detector_antinode_quantiles"]
     assert nd["antinode_tail_quantiles"] == nd["detector_antinode_tail_quantiles"]
     assert nd["antinode_apex_quantiles"] == nd["detector_antinode_apex_quantiles"]
@@ -1254,7 +1254,7 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert 'id="antinode-slider-shell"' in html
     assert 'id="slider-antinode-pct" min="0" max="1000"' in html
     assert (
-        '<input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%"'
+        '<input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.95%"'
         in html
     )
     assert ".antinode-slider-shell.out-of-range::before" in html
@@ -1441,12 +1441,12 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
 
 
 def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
-    """Verify non-linear log-tail [5e-2 -> 1e-4 -> 100%] slider, default 99.9% (1e-3), hatched overdrag to 0%, and percentile/q manual entry."""
+    """Verify non-linear log-tail [1e-3 -> 1e-5 -> 100%] (0.999–1.0) slider, default 99.95% (5e-4), hatched overdrag to 0%, and percentile/q manual entry."""
     if shutil.which("node") is None:
         return
 
     html = render_rainbow_html(build_rainbow_zone_payload())
-    helpers_start = html.index("const ANTI_DEFAULT_PCT01 = 0.999;")
+    helpers_start = html.index("const ANTI_DEFAULT_PCT01 = 0.9995;")
     helpers_end = html.index("function syncNodalUI()", helpers_start)
     helpers_js = html[helpers_start:helpers_end]
 
@@ -1457,7 +1457,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     sync_js_block = html[sync_start:sync_end]
 
     start_idx = html.index("function applyAntinodePercentile(pct01, announce)")
-    end_idx = html.index("const slMorseMahal =", start_idx)
+    end_idx = html.index("const btnLoadRefMtz =", start_idx)
     slider_js_block = html[start_idx:end_idx]
 
     js_test = f"""
@@ -1493,8 +1493,8 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     }}
 
     const shAntiPct = makeEl();
-    const slAntiPct = makeEl("604");
-    const lblAntiPct = makeEl("99.9%");
+    const slAntiPct = makeEl("138");
+    const lblAntiPct = makeEl("99.95%");
     const dom = {{
       "antinode-slider-shell": shAntiPct,
       "slider-antinode-pct": slAntiPct,
@@ -1510,7 +1510,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       showAntinodes: true,
       showMorseCapsules: true,
       stereoViewMode: "recip3d",
-      antinodePercentile: 0.999,
+      antinodePercentile: 0.9995,
     }};
     let _lastDetRenderSig = "x";
     let _lastWulffRenderSig = "x";
@@ -1531,18 +1531,21 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       hatched: shAntiPct.classList.contains("out-of-range"),
     }};
 
-    // 1. Log-tail landmarks along usableW=58 (trackLeft = 205):
-    // u=0 (x=205) -> 95% (q=5e-2); u=0.96 (x=205+55.68=260.68) -> 99.99% (q=1e-4); u=1.0 (x=263) -> 100%
+    // 1. Log-tail landmarks along usableW=58 (trackLeft = 205), default [0.999, 1.0] range:
+    // u=0 (x=205) -> 99.9% (q=1e-3); u=0.46 -> 99.99% (q=1e-4); u=0.92 -> 99.999% (q=1e-5); u=1.0 (x=263) -> 100%
     slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 1, clientX: 205 }});
     const leftStopSnap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
 
-    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 205 + 0.96 * 58 }});
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 205 + 0.46 * 58 }});
     const q1e4Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 205 + 0.92 * 58 }});
+    const q1e5Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
 
     slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 263 }});
     const top100Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
 
-    // 2. Overdrag 70px past left stop (x = 205 - 70 = 135 => 47.5%): knob stays pinned at 0, bar hatched!
+    // 2. Overdrag 70px past left stop (x = 205 - 70 = 135 => 90%): knob stays pinned at 0, bar hatched!
     slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 135 }});
     slAntiPct.dispatch("pointerup", {{ pointerId: 1 }});
     const overSnap1 = {{
@@ -1564,7 +1567,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       hatched: shAntiPct.classList.contains("out-of-range"),
     }};
 
-    // 4. Manual entry: percentile ("82.5%"), log-tail ("2e-4" => 99.98%, "10^-3" => 99.9%, "q=0.01" => 99%)
+    // 4. Manual entry: percentile ("82.5%"), log-tail ("2e-4" => 99.98%, "10^-3" => 99.9%, "q=0.01" => 99% hatched)
     const enterText = (txt) => {{
       lblAntiPct.focus();
       lblAntiPct.value = txt;
@@ -1590,7 +1593,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     const pctAfterCancelledMove = state.antinodePercentile;
 
     console.log(JSON.stringify({{
-      initSnap, leftStopSnap, q1e4Snap, top100Snap,
+      initSnap, leftStopSnap, q1e4Snap, q1e5Snap, top100Snap,
       overSnap1, regrabNoJump, zeroSnap,
       manualLow, manual2e4, manualPow, manualQ,
       pctBeforeUnpressedHover, pctAfterUnpressedHover, pctAfterCancelledMove,
@@ -1602,31 +1605,35 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
         ["node", str(f_js)], capture_output=True, text=True, check=True
     )
     res = json.loads(proc.stdout.strip())
-    # Default is 99.9% (q = 1e-3), ~60.4% along track (knob = 604), un-hatched
-    assert abs(res["initSnap"]["pct"] - 0.999) < 1e-7
-    assert res["initSnap"]["knob"] == "604"
-    assert res["initSnap"]["lbl"] == "99.9%"
+    # Default is 99.95% (q = 5e-4), inside [0.999, 1.0] track (knob = 138), un-hatched
+    assert abs(res["initSnap"]["pct"] - 0.9995) < 1e-7
+    assert res["initSnap"]["knob"] == "138"
+    assert res["initSnap"]["lbl"] == "99.95%"
     assert res["initSnap"]["hatched"] is False
 
-    # Log-tail track landmarks: 95% -> 99.99% -> 100%
-    assert abs(res["leftStopSnap"]["pct"] - 0.95) < 1e-7
+    # Log-tail track landmarks: 99.9% (u=0) -> 99.99% (u=0.46) -> 99.999% (u=0.92) -> 100% (u=1.0)
+    assert abs(res["leftStopSnap"]["pct"] - 0.999) < 1e-7
     assert res["leftStopSnap"]["knob"] == "0"
+    assert res["leftStopSnap"]["lbl"] == "99.9%"
     assert res["leftStopSnap"]["hatched"] is False
     assert abs(res["q1e4Snap"]["pct"] - 0.9999) < 1e-7
-    assert res["q1e4Snap"]["knob"] == "960"
+    assert res["q1e4Snap"]["knob"] == "460"
     assert res["q1e4Snap"]["lbl"] == "99.99%"
+    assert abs(res["q1e5Snap"]["pct"] - 0.99999) < 1e-8
+    assert res["q1e5Snap"]["knob"] == "920"
+    assert res["q1e5Snap"]["lbl"] == "99.999%"
     assert res["top100Snap"]["pct"] == 1.0
     assert res["top100Snap"]["knob"] == "1000"
     assert res["top100Snap"]["lbl"] == "100%"
 
     # Left overdrag keeps knob pinned at 0 while updating percentile & hatching the slider bar
-    assert abs(res["overSnap1"]["pct"] - 0.475) < 1e-6
+    assert abs(res["overSnap1"]["pct"] - 0.90) < 1e-6
     assert res["overSnap1"]["knob"] == "0"
-    assert res["overSnap1"]["lbl"] == "47.5%"
+    assert res["overSnap1"]["lbl"] == "90%"
     assert res["overSnap1"]["hatched"] is True
 
-    # Re-grabbing the pinned left knob preserves current <95% value without jumping, and reaches 0%
-    assert abs(res["regrabNoJump"] - 0.475) < 1e-6
+    # Re-grabbing the pinned left knob preserves current <99.9% value without jumping, and reaches 0%
+    assert abs(res["regrabNoJump"] - 0.90) < 1e-6
     assert res["zeroSnap"]["pct"] == 0.0
     assert res["zeroSnap"]["knob"] == "0"
     assert res["zeroSnap"]["lbl"] == "0%"
@@ -1641,13 +1648,15 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     assert res["manual2e4"]["hatched"] is False
     assert abs(res["manualPow"]["pct"] - 0.999) < 1e-7
     assert res["manualPow"]["lbl"] == "99.9%"
+    assert res["manualPow"]["hatched"] is False
     assert abs(res["manualQ"]["pct"] - 0.99) < 1e-7
     assert res["manualQ"]["lbl"] == "99%"
+    assert res["manualQ"]["hatched"] is True
 
-    # Unpressed cursor movement (buttons: 0) cancels dangling drag without changing tau!
-    assert abs(res["pctBeforeUnpressedHover"] - 0.95) < 1e-7
-    assert abs(res["pctAfterUnpressedHover"] - 0.95) < 1e-7
-    assert abs(res["pctAfterCancelledMove"] - 0.95) < 1e-7
+    # Unpressed cursor movement (buttons: 0) cancels dangling drag without changing tau (anti-jump re-grab keeps 0.99)!
+    assert abs(res["pctBeforeUnpressedHover"] - 0.99) < 1e-7
+    assert abs(res["pctAfterUnpressedHover"] - 0.99) < 1e-7
+    assert abs(res["pctAfterCancelledMove"] - 0.99) < 1e-7
 
 
 def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
@@ -1750,8 +1759,8 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
     pl = build_rainbow_zone_payload()
     pl["nodal_data"] = nd
     html = render_rainbow_html(pl)
-    assert 'id="slider-morse-mahal"' in html
-    assert 'id="lbl-morse-mahal"' in html
+    assert 'id="slider-morse-mahal"' not in html
+    assert 'id="lbl-morse-mahal"' not in html
 
     if shutil.which("node") is None:
         return
@@ -3698,7 +3707,7 @@ stereoCanvas.dispatchEvent({
   clientY: sRect.top + 300.0,
   preventDefault() {},
 });
-const selectedOnDown = nodalCtrl.isRoiResizeSelected();
+const selectedOnDown = nodalCtrl.isRoiResizing();
 stereoCanvas.dispatchEvent({
   type: "mousemove",
   buttons: 1,
@@ -3707,6 +3716,7 @@ stereoCanvas.dispatchEvent({
   preventDefault() {},
 });
 globalThis.dispatchWindowEvent({ type: "mouseup", clientX: sRect.left + ringHitX + 45.0, clientY: sRect.top + 300.0 });
+const selectedAfterDrag = nodalCtrl.isRoiResizeSelected();
 const roiAfterDrag = nodalCtrl.resolveLiveRoi();
 const sceneBoundsAfterDrag = nodalCtrl.get3DSceneBounds();
 const yawAfterRoiDrag = state.wulffYawDeg;
@@ -3751,6 +3761,7 @@ console.log(JSON.stringify({
   detHitOff2Id: detHitOff2 ? detHitOff2.id : null,
   ringHitX,
   selectedOnDown,
+  selectedAfterDrag,
   roiBeforeRadiusG: roiBefore.radiusG,
   roiAfterDragRadiusG: roiAfterDrag.radiusG,
   roiAfterWheelRadiusG: roiAfterWheel.radiusG,
@@ -3797,6 +3808,7 @@ console.log(JSON.stringify({
     # C. Interactive 3D spherical ROI click, drag, wheel resize, and Escape deselect
     assert out["ringHitX"] is not None
     assert out["selectedOnDown"] is True
+    assert out["selectedAfterDrag"] is True
     assert out["roiAfterDragRadiusG"] > out["roiBeforeRadiusG"] * 1.15
     assert out["roiAfterWheelRadiusG"] > out["roiAfterDragRadiusG"] * 1.03
     # Scene scale stays anchored to lattice so dragging ROI sphere never rescales the crystal underneath!
@@ -3805,6 +3817,550 @@ console.log(JSON.stringify({
     assert out["zoomUnchangedDuringRoiWheel"] is True
     assert out["selectedAfterEsc"] is False
 
-    # D. Tau percentile slider ignores unpressed cursor movement
+    # D. Tau percentile slider ignores unpressed cursor movement (anti-jump re-grab keeps 0.50)
     assert np.isclose(out["tauPctOnDown"], 0.50, atol=1e-6)
     assert np.isclose(out["tauPctAfterHover"], 0.50, atol=1e-6)
+
+
+def test_all_peaks_lod_and_solid_dashed_roi_morse_boundary_resize(tmp_path: Path):
+    """Verify All-Peaks Wulff/3D LOD pruning, constant-thickness solid/dashed ROI & Morse boundaries, two-triangle cursor, unpressed-cursor immunity, and global Morse sigma resizing."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    # Large cell (a = 22 Å, UB = diag(0.04545, ...)) with d_min = 1.6 Å -> > 8,000 reflections in All-Peaks!
+    a_star = 1.0 / 22.0
+    morse_rows = np.array(
+        [
+            # Morse #1 inside ROI near (2, 0, -2) [also visible on detector!]
+            [
+                2.04,
+                0.0,
+                -1.96,
+                95.0,
+                0.0,
+                5.0,
+                9.0,
+                9.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                1.35,
+            ],
+            # Morse #2 inside ROI near (-1, 2, 0) [distinct 3D ellipsoid that must scale simultaneously!]
+            [
+                -1.03,
+                1.97,
+                0.02,
+                88.0,
+                0.0,
+                8.0,
+                4.5,
+                9.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1.40,
+            ],
+        ],
+        dtype="<f4",
+    )
+    morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
+    nodal_data = {
+        "has_phases": True,
+        "d_min": 1.6,
+        "roi": {
+            "mode": "origin",
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 4.5 * a_star,
+            "mean_g_star": a_star,
+        },
+        "brick": {
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 4.5 * a_star,
+            "mean_g_star": a_star,
+        },
+        "antinode_quantiles": [float(i) for i in range(101)],
+        "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "detector_antinode_quantiles": [float(i) for i in range(101)],
+        "detector_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "morse_maxima": [
+            {
+                "hkl_cont": [2.04, 0.0, -1.96],
+                "pos_g": [2.04 * a_star, 0.0, -1.96 * a_star],
+                "g_vec": [2.04 * a_star, 0.0, -1.96 * a_star],
+                "re_val": 95.0,
+                "im_val": 0.0,
+                "abs_val": 95.0,
+                "sign": 1,
+                "prec_h": [5.0, 9.0, 9.0, 0.0, 0.0, 0.0],
+                "axes_g": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "semi_1sigma_g": [0.020, 0.015, 0.015],
+                "axis_g": [1.0, 0.0, 0.0],
+                "aspect": 1.33,
+                "radius_g": 0.015,
+                "half_len_g": 0.005,
+            },
+            {
+                "hkl_cont": [-1.03, 1.97, 0.02],
+                "pos_g": [-1.03 * a_star, 1.97 * a_star, 0.02 * a_star],
+                "g_vec": [-1.03 * a_star, 1.97 * a_star, 0.02 * a_star],
+                "re_val": 88.0,
+                "im_val": 0.0,
+                "abs_val": 88.0,
+                "sign": 1,
+                "prec_h": [8.0, 4.5, 9.0, 0.0, 0.0, 0.0],
+                "axes_g": [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                "semi_1sigma_g": [0.021, 0.016, 0.015],
+                "axis_g": [0.0, 1.0, 0.0],
+                "aspect": 1.35,
+                "radius_g": 0.016,
+                "half_len_g": 0.005,
+            },
+        ],
+        "detector_morse_count": 2,
+        "detector_morse_b64": morse_b64,
+    }
+    payload = {
+        "instrument": "MANDI",
+        "space_group": "P 1",
+        "unit_cell": [22.0, 22.0, 22.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[a_star, 0.0, 0.0], [0.0, a_star, 0.0], [0.0, 0.0, a_star]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [0.8, 5.0],
+        "d_min": 1.6,
+        "mtz_has_phases": True,
+        "nodal_data": nodal_data,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [2, 0, -2],
+                "asu_hkl": [2, 0, 2],
+                "det_x": 90.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 7.778,
+                "wavelength": 3.5,
+                "intensity": 320.0,
+                "sigma": 8.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+                "q_hat_lab": [0.707107, 0.0, -0.707107],
+            }
+        ],
+        "sample_peaks": [],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    assert 'id="slider-morse-mahal"' not in html_doc
+    assert 'id="lbl-morse-mahal"' not in html_doc
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzLodResize = { state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const winListeners = {};
+const stereoStrokes = [];
+const detStrokes = [];
+const stereoArcs = [];
+function makeCtx(kind) {
+  let curDash = [];
+  let curOps = [];
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() { curOps = []; },
+    closePath() {},
+    moveTo(x, y) { curOps.push(["M", x, y]); },
+    lineTo(x, y) { curOps.push(["L", x, y]); },
+    arc(x, y, r) {
+      curOps.push(["A", x, y, r]);
+      if (kind === "stereo") stereoArcs.push({ x, y, r });
+    },
+    ellipse(cx, cy, rx, ry, rot) { curOps.push(["E", cx, cy, rx, ry, rot]); },
+    quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {},
+    setLineDash(d) { curDash = Array.isArray(d) ? d.slice() : []; },
+    stroke() {
+      const rec = { strokeStyle: String(this.strokeStyle), lineWidth: Number(this.lineWidth), dash: curDash.slice(), ops: curOps.slice() };
+      if (kind === "stereo") stereoStrokes.push(rec);
+      if (kind === "det") detStrokes.push(rec);
+    },
+    fill() {}, clip() {}, save() {}, restore() {},
+    fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0", max: "1000", step: "1",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    setPointerCapture() {}, releasePointerCapture() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo" ? "stereo" : (id === "canvas-detector" ? "det" : "other"));
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchWindowEvent = (evObj) => { (winListeners[evObj.type] || []).forEach(fn => fn(evObj)); };
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  activeElement: null,
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const {
+  state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState,
+  syncWulffUI, syncNodalUI, renderStereoInset, renderDetector,
+} = globalThis.__rzLodResize;
+
+state.showStereo = true;
+state.wulffExpanded = true;
+state.wulffScope = "all_peaks";
+state.showMorseCapsules = true;
+state.antinodePercentile = 0.20;
+state.morseMahalSigma = 1.00;
+state.nodalRoiRadiusMult = 4.5;
+syncWulffUI();
+syncNodalUI();
+
+// 1. O(1) pool caching + aggressive 2D Wulff All-Peaks LOD pruning when zoomed out
+const poolRef1 = getAllReciprocalPeaksPool();
+state.wulffZoom = 0.75;
+const poolRef2 = getAllReciprocalPeaksPool();
+const poolCachedRefEqual = (poolRef1 === poolRef2);
+const totalAllPeaks = getWulffPoolCache().uniquePeaks.length;
+
+state.stereoViewMode = "wulff2d";
+state.wulffZoom = 0.75;
+const wulffZoomedOutVis = getWulffLodState().visiblePeaks.slice();
+const morseSurvivedZoomOut = wulffZoomedOutVis.some(p => p.hkl[0] === 2 && p.hkl[1] === 0 && p.hkl[2] === -2);
+
+state.wulffZoom = 5.0;
+const wulffZoomedInVis = getWulffLodState().visiblePeaks.slice();
+
+// 2. 3D All-Peaks zoomed-out LOD + O(|Morse|) fast path when Peaks is OFF
+state.stereoViewMode = "recip3d";
+state.recip3dZoom = 0.35;
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const arcs3dZoomedOutPeaksOn = stereoArcs.length;
+
+state.showBraggPeaks = false;
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const arcs3dZoomedOutPeaksOff = stereoArcs.length;
+state.showBraggPeaks = true;
+
+// 3. Constant screen-coordinate ROI boundary thickness & dashed (not resizing) vs solid (resizing) + two-triangle cursor
+const stereoCanvas = getEl("canvas-stereo");
+const sRect = stereoCanvas.getBoundingClientRect();
+nodalCtrl.clearAllResizeModes();
+
+state.recip3dZoom = 0.25;
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const roiHitZoom025 = nodalCtrl.hitTestRoiSphere3D(300, 300);
+const roiStrokeZoom025 = stereoStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.length === 1 && s.ops[0][0] === "A" && Math.abs(s.ops[0][3] - roiHitZoom025.rPx) < 0.5);
+
+state.recip3dZoom = 1.50;
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const roiHitZoom150 = nodalCtrl.hitTestRoiSphere3D(300, 300);
+const roiStrokeZoom150 = stereoStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.length === 1 && s.ops[0][0] === "A" && Math.abs(s.ops[0][3] - roiHitZoom150.rPx) < 0.5);
+
+// Unpressed cursor sweep across canvas & across ROI boundary NEVER mutates nodalRoiRadiusMult!
+const multBeforeUnpressed = state.nodalRoiRadiusMult;
+const roiEdgeX = roiHitZoom150.cx + roiHitZoom150.rPx;
+const roiEdgeY = roiHitZoom150.cy;
+stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + 40, clientY: sRect.top + 40, preventDefault() {} });
+const resizingFarAway = nodalCtrl.isRoiResizing();
+stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + roiEdgeX, clientY: sRect.top + roiEdgeY, preventDefault() {} });
+const resizingOnBoundaryHover = nodalCtrl.isRoiResizing();
+const cursorOnBoundaryHover = stereoCanvas.style.cursor;
+
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const roiStrokeWhileHoverResizing = stereoStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.length >= 1 && s.ops[0][0] === "A" && Math.abs(s.ops[0][3] - roiHitZoom150.rPx) < 0.5);
+
+// Move unpressed cursor inside sphere: stays armed (solid!) without changing radius!
+stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + roiHitZoom150.cx + 15, clientY: sRect.top + roiHitZoom150.cy, preventDefault() {} });
+const resizingInsideAfterHover = nodalCtrl.isRoiResizing();
+const multAfterUnpressedMoves = state.nodalRoiRadiusMult;
+
+// Move cursor outside sphere (without clicking): disarms back to dashed!
+const outsideX = roiHitZoom150.cx + roiHitZoom150.rPx + 45;
+const outsideY = roiHitZoom150.cy;
+stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + outsideX, clientY: sRect.top + outsideY, preventDefault() {} });
+const resizingAfterLeavingSphere = nodalCtrl.isRoiResizing();
+
+// Click ROI boundary to pin solid resize mode -> wheel zoom works even when cursor is far outside the sphere!
+stereoCanvas.dispatchEvent({ type: "click", clientX: sRect.left + roiEdgeX, clientY: sRect.top + roiEdgeY, preventDefault() {}, stopPropagation() {} });
+const pinnedAfterClick = nodalCtrl.isRoiResizing();
+stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + outsideX, clientY: sRect.top + outsideY, preventDefault() {} });
+const stillResizingAwayWhenPinned = nodalCtrl.isRoiResizing();
+stereoCanvas.dispatchEvent({ type: "wheel", deltaY: -80, clientX: sRect.left + outsideX, clientY: sRect.top + outsideY, preventDefault() {} });
+const multAfterPinnedAwayWheel = state.nodalRoiRadiusMult;
+
+// Escape clears resize mode back to dashed
+globalThis.dispatchWindowEvent({ type: "keydown", key: "Escape" });
+const resizingAfterEscape = nodalCtrl.isRoiResizing();
+
+// 4. Unified Morse sigma boundary resize across 3D ellipsoids and 2D detector ellipses
+state.morseMahalSigma = 1.00;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+renderDetector();
+
+// Locate a 3D Morse ellipsoid silhouette boundary point (avoiding direct Bragg peak hit)
+let morse3dEdge = null;
+for (let py = 60; py <= 540 && !morse3dEdge; py += 2) {
+  for (let px = 60; px <= 540; px += 2) {
+    const mh = nodalCtrl.hitTestMorse3D(px, py);
+    if (mh && mh.hitRing && !nodalCtrl.findNearestPeak3D(px, py, Math.max(4.0, mh.ringErr))) {
+      morse3dEdge = { x: px, y: py, cx: mh.cx, cy: mh.cy, ux: (px - mh.cx) / Math.max(1e-6, Math.hypot(px - mh.cx, py - mh.cy)), uy: (py - mh.cy) / Math.max(1e-6, Math.hypot(px - mh.cx, py - mh.cy)) };
+      break;
+    }
+  }
+}
+
+// Measure second 3D Morse ellipsoid radius & 2D detector ellipse radius BEFORE resizing Morse #1
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const stereoEllipsesBefore = stereoStrokes.filter(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
+const stereoOtherMorseRxBefore = stereoEllipsesBefore.length >= 2 ? stereoEllipsesBefore[0].ops.find(op => op[0] === "E")[3] : null;
+detStrokes.length = 0;
+renderDetector();
+const detEllipseBefore = detStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
+
+// Hover onto 3D Morse boundary (buttons: 0) -> dashed becomes solid & two-triangle cursor appears, sigma unchanged!
+stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + morse3dEdge.x, clientY: sRect.top + morse3dEdge.y, preventDefault() {} });
+const morseResizingOnHover = nodalCtrl.isMorseResizing();
+const morseCursorOnHover = stereoCanvas.style.cursor;
+const sigmaAfterUnpressedHover = state.morseMahalSigma;
+
+// Drag 3D Morse boundary outward -> scales state.morseMahalSigma globally AND scales 2D detector ellipses!
+stereoCanvas.dispatchEvent({ type: "mousedown", button: 0, buttons: 1, clientX: sRect.left + morse3dEdge.x, clientY: sRect.top + morse3dEdge.y, preventDefault() {} });
+stereoCanvas.dispatchEvent({
+  type: "mousemove",
+  buttons: 1,
+  clientX: sRect.left + morse3dEdge.x + morse3dEdge.ux * 22.0,
+  clientY: sRect.top + morse3dEdge.y + morse3dEdge.uy * 22.0,
+  preventDefault() {},
+});
+globalThis.dispatchWindowEvent({ type: "mouseup", clientX: sRect.left + morse3dEdge.x + morse3dEdge.ux * 22.0, clientY: sRect.top + morse3dEdge.y + morse3dEdge.uy * 22.0 });
+const sigmaAfter3dDrag = state.morseMahalSigma;
+
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const stereoEllipsesAfter = stereoStrokes.filter(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
+const stereoOtherMorseRxAfter = stereoEllipsesAfter.length >= 2 ? stereoEllipsesAfter[0].ops.find(op => op[0] === "E")[3] : null;
+
+detStrokes.length = 0;
+renderDetector();
+const detEllipseAfter3dDrag = detStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
+
+// Also resize from 2D Detector Morse ellipse boundary via wheel while highlighted!
+const detCanvas = getEl("canvas-detector");
+detCanvas.dispatchEvent({ type: "wheel", deltaY: 90, clientX: 300, clientY: 300, preventDefault() {} });
+const sigmaAfterDetWheel = state.morseMahalSigma;
+
+console.log(JSON.stringify({
+  poolCachedRefEqual,
+  totalAllPeaks,
+  wulffZoomedOutCount: wulffZoomedOutVis.length,
+  wulffZoomedInCount: wulffZoomedInVis.length,
+  morseSurvivedZoomOut,
+  arcs3dZoomedOutPeaksOn,
+  arcs3dZoomedOutPeaksOff,
+  roiR025: roiHitZoom025 ? roiHitZoom025.rPx : null,
+  roiR150: roiHitZoom150 ? roiHitZoom150.rPx : null,
+  roiWidth025: roiStrokeZoom025 ? roiStrokeZoom025.lineWidth : null,
+  roiWidth150: roiStrokeZoom150 ? roiStrokeZoom150.lineWidth : null,
+  roiDashNotResizing: roiStrokeZoom150 ? roiStrokeZoom150.dash : null,
+  roiDashWhileResizing: roiStrokeWhileHoverResizing ? roiStrokeWhileHoverResizing.dash : null,
+  resizingFarAway,
+  resizingOnBoundaryHover,
+  cursorOnBoundaryHover,
+  resizingInsideAfterHover,
+  multBeforeUnpressed,
+  multAfterUnpressedMoves,
+  resizingAfterLeavingSphere,
+  pinnedAfterClick,
+  stillResizingAwayWhenPinned,
+  multAfterPinnedAwayWheel,
+  resizingAfterEscape,
+  morse3dEdgeFound: Boolean(morse3dEdge),
+  morseResizingOnHover,
+  morseCursorOnHover,
+  sigmaAfterUnpressedHover,
+  sigmaAfter3dDrag,
+  sigmaAfterDetWheel,
+  stereoOtherMorseRxBefore,
+  stereoOtherMorseRxAfter,
+  detEllipseDashWhenNotResizing: detEllipseBefore ? detEllipseBefore.dash : null,
+  detEllipseDashWhenResizing: detEllipseAfter3dDrag ? detEllipseAfter3dDrag.dash : null,
+  detEllipseRxBefore: detEllipseBefore ? detEllipseBefore.ops.find(op => op[0] === "E")[3] : null,
+  detEllipseRxAfter3dDrag: detEllipseAfter3dDrag ? detEllipseAfter3dDrag.ops.find(op => op[0] === "E")[3] : null,
+}));
+"""
+    )
+    js_path = tmp_path / "all_peaks_lod_and_boundary_resize.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1. All-Peaks O(1) pool cache + aggressive zoomed-out 2D Wulff LOD pruning (no uniform carpet!)
+    assert out["poolCachedRefEqual"] is True
+    assert out["totalAllPeaks"] > 4000
+    assert out["wulffZoomedOutCount"] < 260
+    assert out["wulffZoomedInCount"] > out["wulffZoomedOutCount"] * 1.4
+    assert out["morseSurvivedZoomOut"] is True
+
+    # 2. 3D All-Peaks zoomed-out LOD + instant O(|Morse|) rendering when Peaks is OFF
+    assert out["arcs3dZoomedOutPeaksOn"] < out["totalAllPeaks"] * 0.25
+    assert out["arcs3dZoomedOutPeaksOff"] <= 20
+
+    # 3. Constant screen-space ROI thickness + dashed == not resizing / solid == resizing + two-triangle cursor + unpressed immunity
+    assert out["roiR025"] >= 5.5
+    assert out["roiR150"] > out["roiR025"] * 2.5
+    assert np.isclose(out["roiWidth025"], out["roiWidth150"], atol=1e-6)
+    assert len(out["roiDashNotResizing"]) == 2  # dashed when NOT resizing!
+    assert out["roiDashWhileResizing"] == []  # solid when resizing!
+    assert out["resizingFarAway"] is False
+    assert out["resizingOnBoundaryHover"] is True
+    assert out["cursorOnBoundaryHover"].startswith('url("data:image/svg+xml,')
+    assert out["resizingInsideAfterHover"] is True
+    assert np.isclose(
+        out["multBeforeUnpressed"], out["multAfterUnpressedMoves"], atol=1e-9
+    )
+    assert out["resizingAfterLeavingSphere"] is False
+    assert out["pinnedAfterClick"] is True
+    assert out["stillResizingAwayWhenPinned"] is True
+    assert out["multAfterPinnedAwayWheel"] > out["multBeforeUnpressed"] * 1.04
+    assert out["resizingAfterEscape"] is False
+
+    # 4. Unified Morse sigma boundary resize (3D ellipsoid <-> 2D detector ellipse, dashed -> solid, two-triangle cursor)
+    assert out["morse3dEdgeFound"] is True
+    assert out["morseResizingOnHover"] is True
+    assert out["morseCursorOnHover"].startswith('url("data:image/svg+xml,')
+    assert np.isclose(out["sigmaAfterUnpressedHover"], 1.00, atol=1e-9)
+    assert out["sigmaAfter3dDrag"] > 1.15
+    assert len(out["detEllipseDashWhenNotResizing"]) == 2  # dashed before resizing
+    assert out["detEllipseDashWhenResizing"] == []  # solid while resize mode active!
+    assert out["stereoOtherMorseRxAfter"] > out["stereoOtherMorseRxBefore"] * 1.12
+    assert out["detEllipseRxAfter3dDrag"] > out["detEllipseRxBefore"] * 1.12
+    assert out["sigmaAfterDetWheel"] < out["sigmaAfter3dDrag"]
