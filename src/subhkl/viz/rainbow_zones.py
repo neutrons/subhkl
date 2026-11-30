@@ -26832,17 +26832,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
     const isAllPeaksLod = state.wulffScope === "all_peaks";
     const baseCellPx = isAllPeaksLod
-      ? (isExp ? 34.0 : 40.0)
+      ? 4.2 * Math.sqrt(Math.max(64.0, R))
       : (isExp ? 18.0 : 21.0);
     let cellPx = 0.0;
     if (wZoom < 14.0) {{
       if (isAllPeaksLod) {{
-        // Scale angular pruning aggressively when zoomed out in All-Peaks so 4π + Friedel hemispheres
-        // show crisp low-index framework reflections instead of a solid uniform carpet!
-        if (wZoom < 2.4) {{
-          cellPx = baseCellPx * Math.pow(2.4 / Math.max(0.50, wZoom), 0.72);
-        }} else {{
-          cellPx = baseCellPx * ((14.0 - wZoom) / 11.6);
+        // Smooth, monotonic crystal-cone angular LOD in All-Peaks (zero screen-grid popping):
+        // keeps a clean low-index framework when zoomed out and progressively subdivides cones on zoom-in.
+        if (wZoom < 1.0) {{
+          cellPx = baseCellPx * Math.pow(1.0 / Math.max(0.50, wZoom), 1.55);
+        }} else if (wZoom < 10.5) {{
+          cellPx = baseCellPx * Math.pow((10.5 - wZoom) / 9.5, 1.15);
         }}
       }} else if (wZoom < 1.0) {{
         cellPx = baseCellPx * Math.pow(1.0 / Math.max(0.55, wZoom), 0.55);
@@ -26854,7 +26854,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
 
     const {{
-      n, qxArr, qyArr, qzArr, dArr, priArr,
+      n, qxArr, qyArr, qzArr, dArr,
       leftChild, rightChild, cxArr, cyArr, czArr, rChord, canRadius, maxD, repIdx, subCount,
     }} = bvh;
     let stack = bvh.stack;
@@ -26896,18 +26896,27 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           continue;
         }}
 
-        const zNear = Math.min(1.0, zBest);
+        // In All-Peaks mode, keep pxScale and cone subdivision strictly view-orientation invariant
+        // so rotating the sphere never pops spots in/out or explodes cones at the horizon rim!
+        const zNear = isAllPeaksLod ? 0.5 : Math.min(1.0, zBest);
         const pxScale = (2.4 * R * wZoom) / Math.max(0.5, 2.6 - zNear);
         const diamPx = 2.0 * Math.max(rc, canRadius[u]) * pxScale;
-        if (cellPx > 0.0 && whollyInCap && diamPx <= cellPx) {{
-          const pIdx = repIdx[u];
-          inCapCount += subCount[u];
-          if (subCount[u] > 1) stoppedAny = true;
-          if (!keptMask[pIdx]) {{
-            keptMask[pIdx] = 1;
-            outIndices.push(pIdx);
-            const dv = dArr[pIdx];
-            if (dv < minKeptD) minKeptD = dv;
+        const repCandidate = repIdx[u];
+        const repD = dArr[repCandidate];
+        if (cellPx > 0.0 && (isAllPeaksLod || whollyInCap) && diamPx <= cellPx && repD >= activeDmin - 1e-5) {{
+          let repInCap = true;
+          if (useCapCull) {{
+            const zp = qxArr[repCandidate] * fwdCx + qyArr[repCandidate] * fwdCy + qzArr[repCandidate] * fwdCz;
+            repInCap = (withFriedel ? Math.abs(zp) : zp) >= zCapMin;
+          }}
+          if (repInCap) {{
+            inCapCount += subCount[u];
+            if (subCount[u] > 1) stoppedAny = true;
+            if (!keptMask[repCandidate]) {{
+              keptMask[repCandidate] = 1;
+              outIndices.push(repCandidate);
+              if (repD < minKeptD) minKeptD = repD;
+            }}
           }}
           continue;
         }}
@@ -26920,54 +26929,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         }}
         stack[spIdx++] = rightChild[u];
         stack[spIdx++] = L;
-      }}
-
-      // Screen-space 2D stereographic occupancy pruning in All-Peaks when zoomed out:
-      // front & back hemispheres + Friedel ghosts all project onto the same 2D disc, so cap 1 reflection
-      // per screen cell (highest priority / front-hemisphere / largest-d wins!) until zoomed in.
-      if (isAllPeaksLod && wZoom < 4.5 && outIndices.length > 90) {{
-        const occCellPx = (isExp ? 22.0 : 26.0) / Math.pow(Math.max(0.55, wZoom), 0.82) * Math.max(0.25, (4.5 - wZoom) / 3.5);
-        if (occCellPx >= 4.5) {{
-          const spanPx = 2.8 * R * Math.min(wZoom, 1.5) + 48.0;
-          const gCols = Math.max(8, Math.ceil(spanPx / occCellPx));
-          const occGrid = new Uint8Array(gCols * gCols);
-          // Rank candidates so front-hemisphere & highest-LOD-priority (low-index / large-d) claim cells first
-          outIndices.sort((ia, ib) => {{
-            const za = qxArr[ia] * fwdCx + qyArr[ia] * fwdCy + qzArr[ia] * fwdCz;
-            const zb = qxArr[ib] * fwdCx + qyArr[ib] * fwdCy + qzArr[ib] * fwdCz;
-            const fa = za >= 0 ? 1 : 0;
-            const fb = zb >= 0 ? 1 : 0;
-            if (fa !== fb) return fb - fa;
-            return priArr[ib] - priArr[ia];
-          }});
-          const prunedOut = [];
-          keptMask.fill(0);
-          minKeptD = Infinity;
-          for (let k = 0; k < outIndices.length; k++) {{
-            const pIdx = outIndices[k];
-            const pk = uniquePeaks[pIdx];
-            const [sx, sy] = projectToWulff([qxArr[pIdx], qyArr[pIdx], qzArr[pIdx]], 0.5 * spanPx, 0.5 * spanPx, R);
-            const gc = Math.max(0, Math.min(gCols - 1, (sx / occCellPx) | 0));
-            const gr = Math.max(0, Math.min(gCols - 1, (sy / occCellPx) | 0));
-            const gKey = gr * gCols + gc;
-            if (occGrid[gKey] && !(pk && pk._inEwaldHorn === true && state.goniometerLocked === false)) {{
-              stoppedAny = true;
-              continue;
-            }}
-            occGrid[gKey] = 1;
-            if (withFriedel) {{
-              const [fx, fy] = projectToWulff([-qxArr[pIdx], -qyArr[pIdx], -qzArr[pIdx]], 0.5 * spanPx, 0.5 * spanPx, R);
-              const fgc = Math.max(0, Math.min(gCols - 1, (fx / occCellPx) | 0));
-              const fgr = Math.max(0, Math.min(gCols - 1, (fy / occCellPx) | 0));
-              occGrid[fgr * gCols + fgc] = 1;
-            }}
-            keptMask[pIdx] = 1;
-            prunedOut.push(pIdx);
-            if (dArr[pIdx] < minKeptD) minKeptD = dArr[pIdx];
-          }}
-          outIndices.length = 0;
-          for (let k = 0; k < prunedOut.length; k++) outIndices.push(prunedOut[k]);
-        }}
       }}
     }}
 
@@ -27038,6 +26999,422 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return resVal;
   }}
 
+  // --- Cached Detector Coverage & 3-Tier Morse Peak Accessibility Classifier ---
+  // Tier 2 ("in_view"): within d_min & [lam_min, lam_max] AND currently hits an active detector panel at Rg.
+  // Tier 1 ("reachable"): not currently in view, within d_min & [lam_min, lam_max], and bringable onto an active
+  //                       detector panel by sweeping the goniometer degrees of freedom.
+  // Tier 0 ("out_of_limits"): outside resolution/wavelength limits or inside a restricted goniometer blind zone.
+  const _morseDetCovCache = {{ sig: "", hasDetectorGeom: false, bankIntervals: [], samples: [] }};
+  const _morseInViewSetCache = {{ sig: "", set: new Set() }};
+  const _morseReachMapCache = {{ sig: "", map: new Map() }};
+
+  function _rayHitsActiveDetector3D(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels, selBank) {{
+    if (fullPanels.length > 0) {{
+      const hit = raycastSingleDirToFullPanels(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels);
+      if (!hit || !hit.hit) return null;
+      if (selBank !== null && selBank !== undefined && hit.bid !== selBank) return null;
+      return hit.bid;
+    }}
+    if (Array.isArray(PANELS) && PANELS.length > 0) {{
+      const azDeg = Math.atan2(kfx, kfz) * 180.0 / Math.PI;
+      const elDeg = Math.asin(Math.max(-1.0, Math.min(1.0, kfy))) * 180.0 / Math.PI;
+      for (let i = 0; i < PANELS.length; i++) {{
+        const p = PANELS[i];
+        if (selBank !== null && selBank !== undefined && p.bank !== selBank) continue;
+        const azMin = Number.isFinite(p.az_min) ? p.az_min : (Number.isFinite(p.x_min) ? p.x_min : NaN);
+        const azMax = Number.isFinite(p.az_max) ? p.az_max : (Number.isFinite(p.x_max) ? p.x_max : NaN);
+        const elMin = Number.isFinite(p.el_min) ? p.el_min : NaN;
+        const elMax = Number.isFinite(p.el_max) ? p.el_max : NaN;
+        if (
+          Number.isFinite(azMin) && Number.isFinite(azMax) &&
+          Number.isFinite(elMin) && Number.isFinite(elMax)
+        ) {{
+          if (elDeg < elMin - 1e-4 || elDeg > elMax + 1e-4) continue;
+          if (
+            (azDeg >= azMin - 1e-4 && azDeg <= azMax + 1e-4) ||
+            (azDeg + 360.0 >= azMin - 1e-4 && azDeg + 360.0 <= azMax + 1e-4) ||
+            (azDeg - 360.0 >= azMin - 1e-4 && azDeg - 360.0 <= azMax + 1e-4)
+          ) {{
+            return p.bank;
+          }}
+        }}
+      }}
+    }}
+    return null;
+  }}
+
+  function _getMorseDetectorCoverage(ki, sLab, fullPanels, selBank) {{
+    const detCfgSig = computeDetectorConfigsSignature(DATA.detector_configs);
+    const covSig = [
+      detCfgSig,
+      Array.isArray(PANELS) ? PANELS.length : 0,
+      selBank === null || selBank === undefined ? "all" : String(selBank),
+      ki[0].toFixed(5), ki[1].toFixed(5), ki[2].toFixed(5),
+      (Number(sLab[0]) || 0).toFixed(5), (Number(sLab[1]) || 0).toFixed(5), (Number(sLab[2]) || 0).toFixed(5),
+    ].join("|");
+    if (_morseDetCovCache.sig === covSig) return _morseDetCovCache;
+
+    const sx0 = Number(sLab[0]) || 0.0;
+    const sy0 = Number(sLab[1]) || 0.0;
+    const sz0 = Number(sLab[2]) || 0.0;
+    const hasDetectorGeom = fullPanels.length > 0 || (Array.isArray(PANELS) && PANELS.length > 0);
+    const bankMinMax = new Map();
+    const samples = [];
+
+    const recordRay = (kfx, kfy, kfz, bid) => {{
+      const dx = kfx - ki[0], dy = kfy - ki[1], dz = kfz - ki[2];
+      const s = Math.hypot(dx, dy, dz);
+      if (!(s > 1e-4)) return;
+      let mm = bankMinMax.get(bid);
+      if (!mm) {{
+        mm = [s, s];
+        bankMinMax.set(bid, mm);
+      }} else {{
+        if (s < mm[0]) mm[0] = s;
+        if (s > mm[1]) mm[1] = s;
+      }}
+      samples.push([dx / s, dy / s, dz / s, s]);
+    }};
+
+    if (hasDetectorGeom) {{
+      // Uniform spherical sweep through exact raycaster (handles curved cylindrical + flat + spherical panels identically)
+      for (let ei = -22; ei <= 22; ei++) {{
+        const elDeg = ei * 3.9;
+        const elRad = elDeg * Math.PI / 180.0;
+        const cel = Math.cos(elRad), sel = Math.sin(elRad);
+        for (let ai = -45; ai < 45; ai++) {{
+          const azRad = (ai * 4.0) * Math.PI / 180.0;
+          const kfx = cel * Math.sin(azRad), kfy = sel, kfz = cel * Math.cos(azRad);
+          const bid = _rayHitsActiveDetector3D(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels, selBank);
+          if (bid !== null) recordRay(kfx, kfy, kfz, bid);
+        }}
+      }}
+      // Also directly sample each flat panel's interior so narrow/distant banks are never missed between 4° rays
+      for (let pi = 0; pi < fullPanels.length; pi++) {{
+        const fp = fullPanels[pi];
+        if (fp.isCurved) continue;
+        if (selBank !== null && selBank !== undefined && fp.bid !== selBank) continue;
+        for (let ui = 0; ui <= 6; ui++) {{
+          const u = (ui / 6.0) * fp.width;
+          for (let vi = 0; vi <= 6; vi++) {{
+            const v = (vi / 6.0) * fp.height;
+            const rx = (fp.center[0] + u * fp.uhat[0] + v * fp.vhat[0]) - sx0;
+            const ry = (fp.center[1] + u * fp.uhat[1] + v * fp.vhat[1]) - sy0;
+            const rz = (fp.center[2] + u * fp.uhat[2] + v * fp.vhat[2]) - sz0;
+            const rn = Math.hypot(rx, ry, rz);
+            if (rn > 1e-6) recordRay(rx / rn, ry / rn, rz / rn, fp.bid);
+          }}
+        }}
+      }}
+    }}
+
+    _morseDetCovCache.sig = covSig;
+    _morseDetCovCache.hasDetectorGeom = hasDetectorGeom && (fullPanels.length > 0 || bankMinMax.size > 0);
+    _morseDetCovCache.bankIntervals = Array.from(bankMinMax.values());
+    _morseDetCovCache.samples = samples;
+    return _morseDetCovCache;
+  }}
+
+  function _getInViewHklSet() {{
+    const activeFrameIdx = typeof state.selectedFrameIndex === "number"
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const sig = [
+      PEAKS.length,
+      state.peakSource,
+      state.dMin,
+      state.lamMin,
+      state.lamMax,
+      state.selectedBank === null ? "all" : state.selectedBank,
+      activeFrameIdx,
+    ].join("|");
+    if (_morseInViewSetCache.sig === sig) return _morseInViewSetCache.set;
+    const set = new Set();
+    for (let i = 0; i < PEAKS.length; i++) {{
+      const p = PEAKS[i];
+      if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      set.add(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`);
+    }}
+    _morseInViewSetCache.sig = sig;
+    _morseInViewSetCache.set = set;
+    return set;
+  }}
+
+  function _evalStageChainRange(axesSpec, zeroOffsetsDeg, anglesDeg, startIdx, endIdx) {{
+    let R = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (let m = startIdx; m < endIdx; m++) {{
+      const ax = axesSpec[m];
+      const u = vecUnit(ax.axis || [0, 1, 0]);
+      const sense = Number(ax.sense) < 0 ? -1.0 : 1.0;
+      const zOff = Array.isArray(zeroOffsetsDeg) && Number.isFinite(Number(zeroOffsetsDeg[m]))
+        ? Number(zeroOffsetsDeg[m])
+        : 0.0;
+      const angDeg = Number.isFinite(Number(anglesDeg && anglesDeg[m]))
+        ? Number(anglesDeg[m])
+        : (Number.isFinite(Number(ax.default_angle_deg)) ? Number(ax.default_angle_deg) : 0.0);
+      const rad = sense * (angDeg + zOff) * Math.PI / 180.0;
+      R = mat3Mul(R, rodriguesMat3(u, rad));
+    }}
+    return R;
+  }}
+
+  function _canBringGIntoViewViaGonio(gVec, gn, dVal, lamMin, lamMax, ki, sLab, fullPanels, selBank, cov) {{
+    const sReqMin = lamMin / dVal;
+    const sReqMax = Math.min(2.0, lamMax / dVal);
+    if (sReqMin > 2.0 + 1e-5 || sReqMin > sReqMax + 1e-5) return false;
+
+    if (cov.hasDetectorGeom) {{
+      if (cov.bankIntervals.length === 0) return false;
+      let anyBankOverlap = false;
+      for (let i = 0; i < cov.bankIntervals.length; i++) {{
+        const iv = cov.bankIntervals[i];
+        if (Math.max(iv[0], sReqMin) <= Math.min(iv[1], sReqMax) + 1e-4) {{
+          anyBankOverlap = true;
+          break;
+        }}
+      }}
+      if (!anyBankOverlap) return false;
+    }}
+
+    const kin = getGoniometerKinematics();
+    const locks = getGonioAxisLocks();
+    const dofs = Array.isArray(kin.dofs) ? kin.dofs : [];
+    const unlockedDofs = [];
+    for (let d = 0; d < dofs.length; d++) {{
+      if (!locks[d]) unlockedDofs.push(dofs[d]);
+    }}
+    // When all locks are engaged, evaluate reachability over the goniometer's physical DOFs;
+    // when specific axes are unlocked for scan planning, sweep strictly the unlocked DOFs!
+    const sweptDofs = unlockedDofs.length > 0 ? unlockedDofs : dofs;
+    if (sweptDofs.length === 0 || sweptDofs.length >= 3) {{
+      return true;
+    }}
+
+    const curAngles = syncVirtualGonioFromFrame(false);
+    const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
+    const invGn = 1.0 / gn;
+    const twoInvG2 = 2.0 / (gn * gn);
+
+    // Exact closed-form 1-DOF trigonometric Bragg-arc + detector-panel solver
+    if (sweptDofs.length === 1 && sweptDofs[0].stage_indices.length === 1) {{
+      const m0 = sweptDofs[0].stage_indices[0];
+      const Rpre = _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, 0, m0);
+      const Rpost = mat3Mul(
+        _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, m0 + 1, kin.axes.length),
+        _virtGonioResidualR
+      );
+      const u = vecUnit(kin.axes[m0].axis || [0, 1, 0]);
+      const g0 = mat3Vec(Rpost, gVec);
+      const uDotG = vecDot(u, g0);
+      const gPar = [u[0] * uDotG, u[1] * uDotG, u[2] * uDotG];
+      const gPerp = [g0[0] - gPar[0], g0[1] - gPar[1], g0[2] - gPar[2]];
+      const gCross = vecCross(u, g0);
+      const c0 = mat3Vec(Rpre, gPar);
+      const c1 = mat3Vec(Rpre, gPerp);
+      const c2 = mat3Vec(Rpre, gCross);
+
+      const b0 = -twoInvG2 * vecDot(ki, c0);
+      const b1 = -twoInvG2 * vecDot(ki, c1);
+      const b2 = -twoInvG2 * vecDot(ki, c2);
+      const B = Math.hypot(b1, b2);
+      if (B <= 1e-8) {{
+        if (!(b0 >= Math.max(1e-4, lamMin - 1e-4) && b0 <= lamMax + 1e-4)) return false;
+        if (!cov.hasDetectorGeom) return true;
+        const sinTh = 0.5 * b0 * gn;
+        if (!(sinTh > 1e-4 && sinTh < 0.9999)) return false;
+        const c1Norm = Math.hypot(c1[0], c1[1], c1[2]);
+        const nAz = c1Norm > 1e-8 ? 36 : 1;
+        for (let s = 0; s < nAz; s++) {{
+          const phi = (2.0 * Math.PI * s) / nAz;
+          const cp = Math.cos(phi), sp = Math.sin(phi);
+          const glx = c0[0] + cp * c1[0] + sp * c2[0];
+          const gly = c0[1] + cp * c1[1] + sp * c2[1];
+          const glz = c0[2] + cp * c1[2] + sp * c2[2];
+          const kfx = ki[0] + 2.0 * sinTh * glx * invGn;
+          const kfy = ki[1] + 2.0 * sinTh * gly * invGn;
+          const kfz = ki[2] + 2.0 * sinTh * glz * invGn;
+          const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
+          if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
+            return true;
+          }}
+        }}
+        return false;
+      }}
+
+      const effLamMin = Math.max(1e-4, lamMin);
+      if (b0 + B < effLamMin - 1e-4 || b0 - B > lamMax + 1e-4) return false;
+      if (!cov.hasDetectorGeom) return true;
+
+      const cosLo = Math.max(-1.0, Math.min(1.0, (effLamMin - b0) / B));
+      const cosHi = Math.max(-1.0, Math.min(1.0, (lamMax - b0) / B));
+      const thStart = Math.acos(cosHi);
+      const thEnd = Math.acos(cosLo);
+      const phi0 = Math.atan2(b2, b1);
+      const nSteps = 24;
+      for (let s = 0; s <= nSteps; s++) {{
+        const th = thStart + (thEnd - thStart) * (s / nSteps);
+        for (let br = -1; br <= 1; br += 2) {{
+          const phi = phi0 + br * th;
+          const cp = Math.cos(phi), sp = Math.sin(phi);
+          const glx = c0[0] + cp * c1[0] + sp * c2[0];
+          const gly = c0[1] + cp * c1[1] + sp * c2[1];
+          const glz = c0[2] + cp * c1[2] + sp * c2[2];
+          const sinTh = -(ki[0] * glx + ki[1] * gly + ki[2] * glz) * invGn;
+          if (!(sinTh > 1e-4 && sinTh < 0.9999)) continue;
+          const lam = 2.0 * sinTh * dVal;
+          if (lam < lamMin - 1e-4 || lam > lamMax + 1e-4) continue;
+          const kfx = ki[0] + 2.0 * sinTh * glx * invGn;
+          const kfy = ki[1] + 2.0 * sinTh * gly * invGn;
+          const kfz = ki[2] + 2.0 * sinTh * glz * invGn;
+          const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
+          if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
+            return true;
+          }}
+          if (th < 1e-6 || Math.abs(th - Math.PI) < 1e-6) break;
+        }}
+      }}
+      return false;
+    }}
+
+    // Exact 2-DOF spherical latitude-band solver
+    if (
+      sweptDofs.length === 2 &&
+      sweptDofs[0].stage_indices.length === 1 &&
+      sweptDofs[1].stage_indices.length === 1
+    ) {{
+      let m1 = sweptDofs[0].stage_indices[0];
+      let m2 = sweptDofs[1].stage_indices[0];
+      if (m1 > m2) {{ const tmp = m1; m1 = m2; m2 = tmp; }}
+      const Rpre = _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, 0, m1);
+      const Rmid = _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, m1 + 1, m2);
+      const Rpost = mat3Mul(
+        _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, m2 + 1, kin.axes.length),
+        _virtGonioResidualR
+      );
+      const u1 = vecUnit(kin.axes[m1].axis || [0, 1, 0]);
+      const u2 = vecUnit(kin.axes[m2].axis || [0, 1, 0]);
+      const aLab = mat3Vec(Rpre, u1);
+      const wMid = mat3Vec(mat3T(Rmid), u1);
+      const gHat0 = vecScale(mat3Vec(Rpost, gVec), invGn);
+      const u2DotG = vecDot(u2, gHat0);
+      const gPar = [u2[0] * u2DotG, u2[1] * u2DotG, u2[2] * u2DotG];
+      const gPerp = [gHat0[0] - gPar[0], gHat0[1] - gPar[1], gHat0[2] - gPar[2]];
+      const gCross = vecCross(u2, gHat0);
+      const z0 = vecDot(wMid, gPar);
+      const Z = Math.hypot(vecDot(wMid, gPerp), vecDot(wMid, gCross));
+      const zLo = z0 - Z - 0.025;
+      const zHi = z0 + Z + 0.025;
+
+      if (!cov.hasDetectorGeom) {{
+        // Without detector panels, check whether Bragg cone n · (-ki) = s/2 intersects [zLo, zHi]
+        const cAxis = -(aLab[0] * ki[0] + aLab[1] * ki[1] + aLab[2] * ki[2]);
+        const sAxis = Math.sqrt(Math.max(0.0, 1.0 - cAxis * cAxis));
+        for (let k = 0; k <= 16; k++) {{
+          const s = sReqMin + (sReqMax - sReqMin) * (k / 16.0);
+          if (s <= 1e-4 || s > 2.0) continue;
+          const halfS = 0.5 * s;
+          const radSin = Math.sqrt(Math.max(0.0, 1.0 - halfS * halfS));
+          const coneMinZ = halfS * cAxis - radSin * sAxis;
+          const coneMaxZ = halfS * cAxis + radSin * sAxis;
+          if (Math.max(coneMinZ, zLo) <= Math.min(coneMaxZ, zHi)) return true;
+        }}
+        return false;
+      }}
+
+      const samples = cov.samples;
+      for (let i = 0; i < samples.length; i++) {{
+        const smp = samples[i];
+        if (smp[3] < sReqMin - 1e-4 || smp[3] > sReqMax + 1e-4) continue;
+        const zDet = aLab[0] * smp[0] + aLab[1] * smp[1] + aLab[2] * smp[2];
+        if (zDet >= zLo && zDet <= zHi) return true;
+      }}
+      return false;
+    }}
+
+    return true;
+  }}
+
+  function classifyMorseReflection3D(gVec, hkKey, isFriedel) {{
+    if (!Array.isArray(gVec) || gVec.length < 3) return 0;
+    const gn = Math.hypot(gVec[0], gVec[1], gVec[2]);
+    if (!(gn > 1e-7)) return 0;
+    const dVal = 1.0 / gn;
+    const dMin = Math.max(0.05, Number(state.dMin) || 0.0);
+    const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
+    const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
+    if (dVal < dMin - 1e-4 || lamMin >= lamMax - 1e-6 || 2.0 * dVal < lamMin - 1e-5) {{
+      return 0;
+    }}
+
+    const Rg = getActiveGoniometerR();
+    const ki = getActiveIncidentBeam();
+    const sLab = getActiveSampleOffsetLab();
+    const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
+    const selBank = state.selectedBank;
+    const cov = _getMorseDetectorCoverage(ki, sLab, fullPanels, selBank);
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+
+    // 1. Check if CURRENTLY in view on the detector at live Rg ("in_view" -> Tier 2)
+    if (!planningActive && !isFriedel && hkKey && _getInViewHklSet().has(hkKey)) {{
+      return 2;
+    }}
+    const gLab = mat3Vec(Rg, gVec);
+    const sinThNow = -(ki[0] * gLab[0] + ki[1] * gLab[1] + ki[2] * gLab[2]) / gn;
+    if (sinThNow > 1e-4 && sinThNow < 0.9999) {{
+      const lamNow = 2.0 * sinThNow * dVal;
+      if (lamNow >= lamMin - 1e-4 && lamNow <= lamMax + 1e-4) {{
+        if (cov.hasDetectorGeom) {{
+          const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
+          const kfx = ki[0] + 2.0 * sinThNow * gLab[0] / gn;
+          const kfy = ki[1] + 2.0 * sinThNow * gLab[1] / gn;
+          const kfz = ki[2] + 2.0 * sinThNow * gLab[2] / gn;
+          const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
+          if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
+            return 2;
+          }}
+        }} else if (planningActive) {{
+          return 2;
+        }}
+      }}
+    }}
+
+    // 2. Check cached goniometer-rotation reachability ("reachable" -> Tier 1 vs "out_of_limits" -> Tier 0)
+    const kin = getGoniometerKinematics();
+    const locks = getGonioAxisLocks();
+    const curAngles = syncVirtualGonioFromFrame(false);
+    const lockedAnglesParts = [];
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      if (locks[d]) {{
+        const s0 = kin.dofs[d].stage_indices[0];
+        lockedAnglesParts.push(`${{d}}:${{(Number(curAngles[s0]) || 0.0).toFixed(3)}}`);
+      }}
+    }}
+    const ub = getActiveUbMatrix();
+    const ubSig = ub ? `${{ub[0][0].toFixed(5)}},${{ub[1][1].toFixed(5)}},${{ub[2][2].toFixed(5)}},${{ub[0][1].toFixed(5)}}` : "0";
+    const reachSig = [
+      cov.sig,
+      ubSig,
+      dMin.toFixed(4),
+      lamMin.toFixed(4),
+      lamMax.toFixed(4),
+      locks.map(b => (b ? 1 : 0)).join(""),
+      lockedAnglesParts.join(","),
+    ].join("|");
+    if (_morseReachMapCache.sig !== reachSig) {{
+      _morseReachMapCache.sig = reachSig;
+      _morseReachMapCache.map = new Map();
+    }}
+    const cacheKey = hkKey
+      ? `${{isFriedel ? "-" : "+"}}:${{hkKey}}`
+      : `${{gVec[0].toFixed(5)}},${{gVec[1].toFixed(5)}},${{gVec[2].toFixed(5)}}`;
+    let canReach = _morseReachMapCache.map.get(cacheKey);
+    if (canReach === undefined) {{
+      canReach = _canBringGIntoViewViaGonio(gVec, gn, dVal, lamMin, lamMax, ki, sLab, fullPanels, selBank, cov);
+      _morseReachMapCache.map.set(cacheKey, canReach);
+    }}
+    return canReach ? 1 : 0;
+  }}
+
   // --- Complex Structure Factor Nodal Surfaces & 1D Phase Vortices Controller ---
   {nodal_surfaces_js}
 
@@ -27061,6 +27438,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         getActiveZoneObjects: () => getActiveZoneObjectsCached(),
         getLabEwaldHorns,
         getRecip3DPeakPool: () => getWulffPoolCache().uniquePeaks,
+        getPoolSortedD: () => getWulffPoolCache().sortedD,
+        classifyMorseReflection3D,
         getPeakByHklKey: (hk) => {{
           const mp = getWulffPoolCache().byHklKey;
           return mp ? (mp.get(hk) || null) : null;

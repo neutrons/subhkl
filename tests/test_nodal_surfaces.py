@@ -4323,10 +4323,10 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout.strip().splitlines()[-1])
 
-    # 1. All-Peaks O(1) pool cache + aggressive zoomed-out 2D Wulff LOD pruning (no uniform carpet!)
+    # 1. All-Peaks O(1) pool cache + balanced zoomed-out 2D Wulff LOD pruning (no uniform carpet, not over-thinned!)
     assert out["poolCachedRefEqual"] is True
     assert out["totalAllPeaks"] > 4000
-    assert out["wulffZoomedOutCount"] < 260
+    assert 200 < out["wulffZoomedOutCount"] < 450
     assert out["wulffZoomedInCount"] > out["wulffZoomedOutCount"] * 1.4
     assert out["morseSurvivedZoomOut"] is True
 
@@ -4364,3 +4364,507 @@ console.log(JSON.stringify({
     assert out["stereoOtherMorseRxAfter"] > out["stereoOtherMorseRxBefore"] * 1.12
     assert out["detEllipseRxAfter3dDrag"] > out["detEllipseRxBefore"] * 1.12
     assert out["sigmaAfterDetWheel"] < out["sigmaAfter3dDrag"]
+
+
+def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
+    """Verify zero-pop rotation/zoom in All-Peaks (2D Wulff & 3D) and 3-tier Morse peak accessibility highlights."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    # Cubic cell a = 20 Å -> a* = 0.05 Å^-1, d_min = 2.0 Å -> > 4,000 reflections in All-Peaks.
+    a_star = 0.05
+    # Four Morse extrema:
+    # A: (6, 0, -6)  -> d = 2.357 Å >= 2.0, at Rg=I diffracts at λ = 3.333 Å ∈ [1, 4] right onto +x Bank 1 -> Tier 2 (in_view)
+    # B: (0, 6, -6)  -> d = 2.357 Å >= 2.0, 90° away around z, rotatable onto +x Bank 1 -> Tier 1 (reachable)
+    # C: (0, 8, 0)   -> d = 2.500 Å >= 2.0, along +y: Tier 1 under 3-axis goniometer, Tier 0 in y-spindle blind cone!
+    # D: (9, 0, -9)  -> d = 1.571 Å < d_min = 2.0 -> Tier 0 (out_of_limits), kept visible in All-Peaks via Morse stub!
+    morse_rows = np.array(
+        [
+            [
+                6.02,
+                0.0,
+                -5.98,
+                96.0,
+                0.0,
+                9.0,
+                9.0,
+                9.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                1.2,
+            ],
+            [
+                0.0,
+                6.02,
+                -5.98,
+                92.0,
+                0.0,
+                9.0,
+                9.0,
+                9.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1.2,
+            ],
+            [
+                0.0,
+                8.01,
+                0.0,
+                88.0,
+                0.0,
+                9.0,
+                9.0,
+                9.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1.2,
+            ],
+            [
+                9.02,
+                0.0,
+                -8.98,
+                85.0,
+                0.0,
+                9.0,
+                9.0,
+                9.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                1.2,
+            ],
+        ],
+        dtype="<f4",
+    )
+    morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
+    nodal_data = {
+        "has_phases": True,
+        "d_min": 1.4,
+        "roi": {
+            "mode": "origin",
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 15.0 * a_star,
+            "mean_g_star": a_star,
+        },
+        "brick": {
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 15.0 * a_star,
+            "mean_g_star": a_star,
+        },
+        "antinode_quantiles": [float(i) for i in range(101)],
+        "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "detector_antinode_quantiles": [float(i) for i in range(101)],
+        "detector_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "morse_maxima": [],
+        "detector_morse_count": 4,
+        "detector_morse_b64": morse_b64,
+    }
+    payload = {
+        "instrument": "MANDI",
+        "space_group": "P 1",
+        "unit_cell": [20.0, 20.0, 20.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[a_star, 0.0, 0.0], [0.0, a_star, 0.0], [0.0, 0.0, a_star]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "goniometer_kinematics": {
+            "instrument": "TEST3AX",
+            "axes": [
+                {
+                    "name": "omega",
+                    "short_label": "ω",
+                    "axis": [0.0, 1.0, 0.0],
+                    "sense": 1,
+                    "default_angle_deg": 0.0,
+                },
+                {
+                    "name": "chi",
+                    "short_label": "χ",
+                    "axis": [1.0, 0.0, 0.0],
+                    "sense": 1,
+                    "default_angle_deg": 0.0,
+                },
+                {
+                    "name": "phi",
+                    "short_label": "φ",
+                    "axis": [0.0, 0.0, 1.0],
+                    "sense": 1,
+                    "default_angle_deg": 0.0,
+                },
+            ],
+            "zero_offsets_deg": [0.0, 0.0, 0.0],
+            "angles_deg": [0.0, 0.0, 0.0],
+            "angles_per_run": {"0": [0.0, 0.0, 0.0]},
+        },
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [1.0, 4.0],
+        "d_min": 2.0,
+        "mtz_has_phases": True,
+        "nodal_data": nodal_data,
+        "detector_configs": {
+            "1": {
+                "panel_type": "flat",
+                "center": [0.40, -0.15, -0.15],
+                "uhat": [0.0, 0.0, 1.0],
+                "vhat": [0.0, 1.0, 0.0],
+                "width": 0.30,
+                "height": 0.30,
+                "m": 256,
+                "n": 256,
+            }
+        },
+        "panels": [
+            {
+                "bank": 1,
+                "az_min": 69.0,
+                "az_max": 111.0,
+                "el_min": -21.0,
+                "el_max": 21.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [6, 0, -6],
+                "asu_hkl": [6, 0, 6],
+                "bank": 1,
+                "det_x": 90.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 2.357,
+                "wavelength": 3.3333,
+                "intensity": 400.0,
+                "sigma": 8.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+                "q_hat_lab": [0.707107, 0.0, -0.707107],
+            }
+        ],
+        "sample_peaks": [],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzPopMorse = { state, nodalCtrl, getWulffLodState, setGonioAxisLocked, applyGoniometerAngleChange, syncWulffUI, syncNodalUI, renderStereoInset };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const winListeners = {};
+const stereoStrokes = [];
+const stereoTexts = [];
+function makeCtx(kind) {
+  let curDash = [];
+  let curOps = [];
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() { curOps = []; },
+    closePath() { curOps.push(["Z"]); },
+    moveTo(x, y) { curOps.push(["M", x, y]); },
+    lineTo(x, y) { curOps.push(["L", x, y]); },
+    arc(x, y, r) { curOps.push(["A", x, y, r]); },
+    ellipse(cx, cy, rx, ry, rot) { curOps.push(["E", cx, cy, rx, ry, rot]); },
+    quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {},
+    setLineDash(d) { curDash = Array.isArray(d) ? d.slice() : []; },
+    stroke() {
+      if (kind === "stereo") {
+        stereoStrokes.push({
+          strokeStyle: String(this.strokeStyle),
+          lineWidth: Number(this.lineWidth),
+          alpha: Number(this.globalAlpha),
+          dash: curDash.slice(),
+          ops: curOps.slice(),
+        });
+      }
+    },
+    fill() {}, clip() {}, save() {}, restore() {},
+    fillText(txt) { if (kind === "stereo") stereoTexts.push(String(txt)); },
+    strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0", max: "1000", step: "1",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    setPointerCapture() {}, releasePointerCapture() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo" ? "stereo" : "other");
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchWindowEvent = (evObj) => { (winListeners[evObj.type] || []).forEach(fn => fn(evObj)); };
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  activeElement: null,
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const {
+  state, nodalCtrl, getWulffLodState, setGonioAxisLocked, applyGoniometerAngleChange,
+  syncWulffUI, syncNodalUI, renderStereoInset,
+} = globalThis.__rzPopMorse;
+
+state.showStereo = true;
+state.wulffExpanded = true;
+state.wulffScope = "all_peaks";
+state.showMorseCapsules = true;
+state.antinodePercentile = 0.20;
+state.morseMahalSigma = 1.0;
+state.dMin = 2.0;
+state.lamMin = 1.0;
+state.lamMax = 4.0;
+syncWulffUI();
+syncNodalUI();
+
+// 1. 2D Wulff All-Peaks: ZERO rotation popping across 10 orientation steps & ZERO zoom-in disappearance!
+state.stereoViewMode = "wulff2d";
+state.wulffZoom = 1.0;
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+const baseSetWulff = new Set(getWulffLodState(true).visiblePeaks.map(p => p._hklKey));
+let wulffRotPopTotal = 0;
+for (let step = 1; step <= 10; step++) {
+  state.wulffYawDeg = step * 19.0;
+  state.wulffPitchDeg = -28.0 + step * 5.6;
+  const curSet = new Set(getWulffLodState(true).visiblePeaks.map(p => p._hklKey));
+  baseSetWulff.forEach(k => { if (!curSet.has(k)) wulffRotPopTotal += 1; });
+  curSet.forEach(k => { if (!baseSetWulff.has(k)) wulffRotPopTotal += 1; });
+}
+
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+let wulffZoomDisappeared = 0;
+const zoomSteps = [0.75, 0.90, 1.05, 1.25, 1.40];
+let prevZoomSet = null;
+for (const z of zoomSteps) {
+  state.wulffZoom = z;
+  const curSet = new Set(getWulffLodState(true).visiblePeaks.map(p => p._hklKey));
+  if (prevZoomSet) {
+    prevZoomSet.forEach(k => { if (!curSet.has(k)) wulffZoomDisappeared += 1; });
+  }
+  prevZoomSet = curSet;
+}
+
+// 2. 3D Reciprocal View: ZERO rotation popping at zoom = 0.50 (entire sphere stays inside 600x600 viewport)
+state.stereoViewMode = "recip3d";
+state.showBraggPeaks = true;
+state.showWulffFriedel = false;
+state.recip3dZoom = 0.50;
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+// Count rendered Bragg spot outlines (single small arc ops, excluding Ewald horn wireframe lines & large ROI sphere)
+const countRenderedSpots3D = () => stereoStrokes.filter(
+  s => s.ops.length === 1 && s.ops[0][0] === "A" && s.ops[0][3] < 12.0
+).length;
+const strokesYaw0 = countRenderedSpots3D();
+state.wulffYawDeg = 17.5;
+state.wulffPitchDeg = -14.0;
+stereoStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const strokesYawRot = countRenderedSpots3D();
+
+// 3. 3-Tier Morse Peak Accessibility Highlights in 3D (Peaks OFF to inspect pure Morse highlights cleanly!)
+state.showBraggPeaks = false;
+state.recip3dZoom = 0.30;
+state.wulffYawDeg = 18.0;
+state.wulffPitchDeg = 12.0;
+stereoStrokes.length = 0;
+stereoTexts.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const initialSummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+const hasEmeraldInViewStroke = stereoStrokes.some(s => s.strokeStyle === "#4ade80");
+const hasCrosshairTickStroke = stereoStrokes.some(s => s.strokeStyle === "#bbf7d0" && s.ops.filter(o => o[0] === "L").length === 4);
+const hasCyanDiamondStroke = stereoStrokes.some(s => s.strokeStyle === "#38bdf8" && s.ops.some(o => o[0] === "Z") && s.ops.filter(o => o[0] === "L").length === 3);
+const hasMutedDashedOutStroke = stereoStrokes.some(s => s.dash.length === 2 && Math.abs(s.alpha - 0.50) < 0.05);
+const hudHasMorseTierPill = stereoTexts.some(t => t.includes("Morse Peaks:") && t.includes("in view") && t.includes("rotatable"));
+
+// 4. Unlock ONLY ω (y-axis = [0,1,0], dof 0) while χ and φ stay locked:
+//    (0, 8, 0) lies along +y (spindle blind cone!) -> demotes from Tier 1 to Tier 0!
+//    (0, 6, -6) still cannot reach +x bank by y-rotation alone? Let's check: y-rotation of [0, 0.3, -0.3] sweeps [ -0.3 sin ω, 0.3, -0.3 cos ω ], which stays at y = +0.3 (el > 0), also checking φ (dof 2, z-axis)!
+setGonioAxisLocked(0, false); // unlock ω (y-axis) only
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const yAxisOnlySummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+
+// Now lock ω back and unlock ONLY φ (z-axis = [0,0,1], dof 2):
+// Rotating around z sweeps (0, 6, -6) = [0, 0.3, -0.3] -> [0.3, 0, -0.3] right onto +x Bank 1! -> Tier 1!
+setGonioAxisLocked(0, true);
+setGonioAxisLocked(2, false);
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const zAxisOnlySummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+
+// 5. Rotate φ by -90° so (0, 6, -6) lands dead-center on Bank 1 while (6, 0, -6) rotates off Bank 1!
+applyGoniometerAngleChange([0.0, 0.0, -90.0], { dragging: false });
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const afterPhiMinus90Summary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+
+console.log(JSON.stringify({
+  wulffBaseCount: baseSetWulff.size,
+  wulffRotPopTotal,
+  wulffZoomDisappeared,
+  strokesYaw0,
+  strokesYawRot,
+  initialSummary,
+  hasEmeraldInViewStroke,
+  hasCrosshairTickStroke,
+  hasCyanDiamondStroke,
+  hasMutedDashedOutStroke,
+  hudHasMorseTierPill,
+  yAxisOnlySummary,
+  zAxisOnlySummary,
+  afterPhiMinus90Summary,
+}));
+"""
+    )
+    js_path = tmp_path / "pop_free_lod_and_three_tier_morse.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1. Zero-pop All-Peaks 2D Wulff LOD (rich density, 0 rotation pops, 0 zoom-in disappearances)
+    assert out["wulffBaseCount"] > 400
+    assert out["wulffRotPopTotal"] == 0
+    assert out["wulffZoomDisappeared"] == 0
+
+    # 2. Zero-pop 3D All-Peaks LOD under rotation
+    assert out["strokesYaw0"] > 500
+    assert out["strokesYaw0"] == out["strokesYawRot"]
+
+    # 3. Initial 3-tier Morse peak highlights (all 3 axes locked -> full 3-DOF instrument capability):
+    #    (6,0,-6) = Tier 2 (in view), (0,6,-6) = Tier 1 (reachable), (0,8,0) = Tier 1 (reachable), (9,0,-9) = Tier 0 (d < d_min)
+    by_k0 = out["initialSummary"]["byKey"]
+    assert by_k0["6,0,-6"] == 2
+    assert by_k0["0,6,-6"] == 1
+    assert by_k0["0,8,0"] == 1
+    assert by_k0["9,0,-9"] == 0
+    assert out["initialSummary"]["inView"] == 1
+    assert out["initialSummary"]["reachable"] == 2
+    assert out["initialSummary"]["outOfLimits"] == 1
+    assert out["hasEmeraldInViewStroke"] is True
+    assert out["hasCrosshairTickStroke"] is True
+    assert out["hasCyanDiamondStroke"] is True
+    assert out["hasMutedDashedOutStroke"] is True
+    assert out["hudHasMorseTierPill"] is True
+
+    # 4. Single-axis spindle blind-zone awareness:
+    #    With ONLY y-axis (ω) unlocked, (0,8,0) sits on the y-spindle -> demotes to Tier 0!
+    assert out["yAxisOnlySummary"]["byKey"]["0,8,0"] == 0
+    #    With ONLY z-axis (φ) unlocked, (0,6,-6) can sweep around z onto +x Bank 1 -> Tier 1!
+    assert out["zAxisOnlySummary"]["byKey"]["0,6,-6"] == 1
+
+    # 5. Rotating φ = -90° brings (0,6,-6) into view (Tier 1 -> Tier 2) and rotates (6,0,-6) out of view (Tier 2 -> Tier 1)!
+    by_rot = out["afterPhiMinus90Summary"]["byKey"]
+    assert by_rot["0,6,-6"] == 2
+    assert by_rot["6,0,-6"] == 1
+    assert by_rot["9,0,-9"] == 0
