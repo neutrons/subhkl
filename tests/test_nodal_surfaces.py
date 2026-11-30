@@ -4563,7 +4563,7 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
     inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
     instrumented_js = (
         inline_js.rstrip()[: -len("})();")]
-        + "\nglobalThis.__rzPopMorse = { state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool, setGonioAxisLocked, applyGoniometerAngleChange, syncWulffUI, syncNodalUI, renderStereoInset };\n})();"
+        + "\nglobalThis.__rzPopMorse = { state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool, getRecip3DLodInfo, getWulffPoolCache, buildReciprocalSublatticeChain, setGonioAxisLocked, applyGoniometerAngleChange, syncWulffUI, syncNodalUI, renderStereoInset };\n})();"
     )
     vm_js = (
         """
@@ -4715,6 +4715,7 @@ globalThis.document = {
         + """
 const {
   state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool,
+  getRecip3DLodInfo, getWulffPoolCache, buildReciprocalSublatticeChain,
   setGonioAxisLocked, applyGoniometerAngleChange,
   syncWulffUI, syncNodalUI, renderStereoInset,
 } = globalThis.__rzPopMorse;
@@ -4808,9 +4809,9 @@ const spotsCountYawRot = stereoFills.filter(
   f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0
 ).length;
 
-// Also verify zoom-in increases rendered detail smoothly when sphere stays inside viewport (0.08 -> 0.14 -> 0.20)
+// Verify zoom-in steps cleanly through complete 3D Bravais sublattices (0.08: P(4) -> 0.14: F(4) -> 0.28: P(2))
 const zoomCounts3D = [];
-for (const z3 of [0.08, 0.14, 0.20]) {
+for (const z3 of [0.08, 0.14, 0.28]) {
   state.recip3dZoom = z3;
   stereoFills.length = 0;
   nodalCtrl.invalidate3D();
@@ -4819,6 +4820,43 @@ for (const z3 of [0.08, 0.14, 0.20]) {
     stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0).length
   );
 }
+
+// Verify 100% crystallographic Bravais sublattice purity on zoomed-out shells (NO random galaxy scatter!)
+const lodInfoCubic = getRecip3DLodInfo();
+const peaksCubic = getWulffPoolCache().uniquePeaks;
+const endsCubic = Array.from(lodInfoCubic.levelEnds);
+const p4End = endsCubic.find(c => c >= 200 && c <= 400) || 0;
+const f4End = endsCubic.find(c => c >= 800 && c <= 1400) || 0;
+let p4Violations = 0;
+for (let r = 0; r < p4End; r++) {
+  const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
+  if ((hkl[0] % 4) !== 0 || (hkl[1] % 4) !== 0 || (hkl[2] % 4) !== 0) p4Violations += 1;
+}
+let f4Violations = 0;
+for (let r = 0; r < f4End; r++) {
+  const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
+  if (
+    (hkl[0] % 2) !== 0 ||
+    (hkl[1] % 2) !== 0 ||
+    (hkl[2] % 2) !== 0 ||
+    ((((hkl[0] >> 1) + (hkl[1] >> 1) + (hkl[2] >> 1)) & 1) !== 0)
+  ) {
+    f4Violations += 1;
+  }
+}
+
+// Also verify anisotropic reciprocal-axis coarsening: for a=16, b=32, c=64 Å (|a*| = 2|b*| = 4|c*|),
+// coarse pure-box rules prune l 4x more aggressively than h and 2x more than k so reciprocal spacing stays balanced!
+const anisoRules = buildReciprocalSublatticeChain(
+  [[1.0 / 16.0, 0.0, 0.0], [0.0, 1.0 / 32.0, 0.0], [0.0, 0.0, 1.0 / 64.0]],
+  16, 32, 64
+);
+const anisoCoarseBox = anisoRules.find(r => r.kind === 0 && r.eh >= 2 && r.eh <= 3);
+const anisoBalanced = Boolean(
+  anisoCoarseBox &&
+  anisoCoarseBox.el === anisoCoarseBox.eh + 2 &&
+  anisoCoarseBox.ek === anisoCoarseBox.eh + 1
+);
 
 // 3. Simplified Morse Peak Highlights in 3D (Peaks OFF to inspect Morse spots cleanly!):
 //    - No green circle (#4ade80 arc)
@@ -4872,6 +4910,11 @@ console.log(JSON.stringify({
   maxSpotScreenRad,
   maxHornScreenRad,
   zoomCounts3D,
+  p4End,
+  f4End,
+  p4Violations,
+  f4Violations,
+  anisoBalanced,
   initialSummary,
   hasGreenCircleStroke,
   hasCrosshairTickStroke,
@@ -4906,6 +4949,11 @@ console.log(JSON.stringify({
     assert out["maxHornScreenRad"] > 50.0
     assert out["maxSpotScreenRad"] >= 0.90 * out["maxHornScreenRad"]
     assert out["zoomCounts3D"][0] < out["zoomCounts3D"][1] < out["zoomCounts3D"][2]
+    assert out["p4End"] > 200
+    assert out["f4End"] > 900
+    assert out["p4Violations"] == 0
+    assert out["f4Violations"] == 0
+    assert out["anisoBalanced"] is True
 
     # 3. Simplified Morse highlight: only peaks satisfying d >= d_min & lam limits are in summary (total = 3, no (14,0,-14) stub);
     #    no green circle, no crosshair ticks, no 45° rotated square; in-view (6,0,-6) (Re>0) filled in bright yellow (#fde047)!

@@ -4911,30 +4911,53 @@ def get_nodal_surfaces_js() -> str:
             ? (deps.getRecip3DPeakPool() || [])
             : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
           const lodInfo = (typeof deps.getRecip3DLodInfo === "function") ? deps.getRecip3DLodInfo() : null;
-          const hasOctree = Boolean(lodInfo && lodInfo.order && lodInfo.order.length === peaks.length);
-          const gMaxPool = (hasOctree && lodInfo.maxGMag > 1e-6)
+          const hasLatticeLod = Boolean(lodInfo && lodInfo.order && lodInfo.order.length === peaks.length);
+          const gMaxPool = (hasLatticeLod && lodInfo.maxGMag > 1e-6)
             ? lodInfo.maxGMag
             : (1.0 / Math.max(0.25, Number(st.dMin) || 1.5));
           // On-screen pixel radius of the full accessible reciprocal sphere (evaluated at origin so
           // rotating or panning NEVER changes targetBgCount / targetRoiCount -> zero popping!).
-          // Below viewportR (entire sphere visible on screen), scale sub-linearly so the whole sphere
-          // stays airy (~1k–2k spots); above viewportR (zooming into a sub-region), scale ~quadratically
-          // so on-screen density stays rich while off-screen octree nodes are frustum-culled in O(1).
+          // Snap targetBgCount to complete Bravais sublattice shells (lodInfo.levelEnds) so zoomed-out
+          // views show a crisp, periodic crystal superlattice along (a*, b*, c*) rather than random points.
           const sphereRadPx0 = Rpx * zoom * (gMaxPool * invScale);
           const viewportR = Math.max(80.0, 0.52 * Math.min(w, h));
-          const radRatio = Math.max(0.18, sphereRadPx0 / viewportR);
-          const friedelDiv = st.showWulffFriedel ? 1.85 : 1.0;
-          const fullSphereBudget = (isExp ? 1900 : 1250) / friedelDiv;
+          const radRatio = Math.max(0.12, sphereRadPx0 / viewportR);
+          const pairedRatio = hasLatticeLod ? (lodInfo.pairedRatio || 0.0) : 0.0;
+          const friedelMult = st.showWulffFriedel ? Math.max(1.0, 2.0 - pairedRatio) : 1.0;
+          const fullSphereBudget = (isExp ? 2300 : 1650) / friedelMult;
           const rawBgTarget = radRatio <= 1.0
-            ? fullSphereBudget * Math.pow(radRatio, 0.85)
+            ? fullSphereBudget * Math.pow(radRatio, 1.45)
             : fullSphereBudget * Math.pow(radRatio, 1.85);
-          const minBgTarget = Math.round((isExp ? 520 : 380) / friedelDiv);
-          const targetBgCount = peaks.length <= 1200
-            ? peaks.length
-            : Math.min(peaks.length, Math.max(minBgTarget, Math.round(rawBgTarget)));
-          const targetRoiCount = peaks.length <= 1200
-            ? peaks.length
-            : Math.min(peaks.length, Math.max(targetBgCount, Math.round(targetBgCount * 1.55)));
+          const minBgTarget = Math.round((isExp ? 280 : 200) / friedelMult);
+
+          let targetBgCount = peaks.length;
+          let targetRoiCount = peaks.length;
+          if (peaks.length > 600) {
+            const clampedRaw = Math.min(peaks.length, Math.max(minBgTarget, Math.round(rawBgTarget)));
+            const ends = (hasLatticeLod && lodInfo.levelEnds && lodInfo.levelEnds.length > 0) ? lodInfo.levelEnds : null;
+            if (ends) {
+              let chosenLvl = 0;
+              while (chosenLvl + 1 < ends.length && ends[chosenLvl] < minBgTarget * 0.55) {
+                chosenLvl++;
+              }
+              for (let lv = chosenLvl; lv + 1 < ends.length; lv++) {
+                const geomMid = Math.sqrt(ends[lv] * ends[lv + 1]);
+                if (clampedRaw >= geomMid) chosenLvl = lv + 1;
+                else break;
+              }
+              const snappedBg = ends[chosenLvl];
+              targetBgCount = (snappedBg >= clampedRaw * 0.32) ? snappedBg : clampedRaw;
+              if (hasRoi && targetBgCount < peaks.length) {
+                const nextLvl = Math.min(ends.length - 1, chosenLvl + 1);
+                targetRoiCount = Math.max(targetBgCount, ends[nextLvl]);
+              } else {
+                targetRoiCount = targetBgCount;
+              }
+            } else {
+              targetBgCount = clampedRaw;
+              targetRoiCount = Math.min(peaks.length, Math.max(targetBgCount, Math.round(targetBgCount * 1.55)));
+            }
+          }
 
           const emitPeakByIdx = (idx, allowOutsideRoi) => {
             const p = peaks[idx];
@@ -4945,9 +4968,9 @@ def get_nodal_surfaces_js() -> str:
             const inHornPriority = p._inEwaldHorn === true && st.goniometerLocked === false;
             const mustKeep = Boolean(mHit || isFocus || inHornPriority);
 
-            const gx = hasOctree ? lodInfo.gx[idx] : (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
-            const gy = hasOctree ? lodInfo.gy[idx] : (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
-            const gz = hasOctree ? lodInfo.gz[idx] : (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
+            const gx = hasLatticeLod ? lodInfo.gx[idx] : (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
+            const gy = hasLatticeLod ? lodInfo.gy[idx] : (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
+            const gz = hasLatticeLod ? lodInfo.gz[idx] : (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
             const inRoi = isInsideRoiFast(gx, gy, gz);
             const keepDirect = mustKeep || allowOutsideRoi || inRoi;
             let emittedAny = false;
@@ -4958,19 +4981,26 @@ def get_nodal_surfaces_js() -> str:
             }
 
             if (st.showWulffFriedel) {
-              const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
-              const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
               const inRoiF = isInsideRoiFast(-gx, -gy, -gz);
-              if (Boolean(mHitF) || allowOutsideRoi || inRoiF) {
-                emittedAny = true;
-                if (mHitF) emittedMorseKeys.add(fKey);
-                tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey);
+              // Skip duplicate Friedel spot when (-h,-k,-l) is already in the emitted sublattice prefix (e.g. All-Peaks)
+              const mIdx = hasLatticeLod && lodInfo.mateIdx ? lodInfo.mateIdx[idx] : -1;
+              const mateRank = mIdx >= 0 && lodInfo.rankOfIdx ? lodInfo.rankOfIdx[mIdx] : -1;
+              const mateLimit = inRoiF ? targetRoiCount : targetBgCount;
+              const mateAlreadyEmitted = mateRank >= 0 && mateRank < mateLimit;
+              if (!mateAlreadyEmitted) {
+                const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
+                const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
+                if (Boolean(mHitF) || allowOutsideRoi || inRoiF) {
+                  emittedAny = true;
+                  if (mHitF) emittedMorseKeys.add(fKey);
+                  tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey);
+                }
               }
             }
             if (emittedAny) emittedPeakSet.add(p);
           };
 
-          if (hasOctree) {
+          if (hasLatticeLod) {
             const ord = lodInfo.order;
             for (let r = 0; r < targetRoiCount; r++) {
               emitPeakByIdx(ord[r], r < targetBgCount);

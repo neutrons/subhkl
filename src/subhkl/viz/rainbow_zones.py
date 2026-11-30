@@ -17102,8 +17102,133 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return pObj;
   }}
 
-  // Direct hash-stratified full-sphere sampler when N_sphere > MAX_DYNAMIC_LATTICE_POINTS (dCutEff < poolFloor)
-  // so huge unit cells / high-res d_min still populate the ENTIRE 1/d_min sphere out to the detector wireframe!
+  // Build a nested hierarchy of crystallographic 3D Bravais sublattices L_0 ⊂ L_1 ⊂ ... ⊂ L_(M-1) = Z^3
+  // matched to the reciprocal basis lengths (|a*|, |b*|, |c*|). Coarsens the densest reciprocal axis first
+  // so anisotropic cells gain balanced spacing, and uses symmetric 2D/3D centered Bravais sublattices
+  // ((u + v) mod 2 == 0, (u + v + w) mod 2 == 0) when axes have comparable spacing so cubic/tetragonal/hexagonal
+  // symmetry is preserved at every zoom level.
+  function buildReciprocalSublatticeChain(ub, maxH, maxK, maxL) {{
+    const gA = ub ? Math.max(1e-6, Math.hypot(ub[0][0], ub[1][0], ub[2][0])) : 1.0;
+    const gB = ub ? Math.max(1e-6, Math.hypot(ub[0][1], ub[1][1], ub[2][1])) : 1.0;
+    const gC = ub ? Math.max(1e-6, Math.hypot(ub[0][2], ub[1][2], ub[2][2])) : 1.0;
+    const gAxis = [gA, gB, gC];
+    const lims = [
+      Math.max(1, Math.min(16384, maxH | 0)),
+      Math.max(1, Math.min(16384, maxK | 0)),
+      Math.max(1, Math.min(16384, maxL | 0)),
+    ];
+    const e = [0, 0, 0];
+    const makeRule = (eh, ek, el, kind, a0, a1) => ({{
+      eh,
+      ek,
+      el,
+      mH: (1 << eh) - 1,
+      mK: (1 << ek) - 1,
+      mL: (1 << el) - 1,
+      kind,
+      a0,
+      a1,
+      density: 1.0 / (Math.pow(2.0, eh + ek + el) * (kind !== 0 ? 2.0 : 1.0)),
+    }});
+
+    const fineToCoarse = [makeRule(0, 0, 0, 0, 0, 1)];
+    for (let iter = 0; iter < 16; iter++) {{
+      const active = [];
+      for (let a = 0; a < 3; a++) {{
+        if (e[a] < 14 && (1 << e[a]) <= lims[a]) active.push(a);
+      }}
+      if (active.length === 0) break;
+      let minStep = Infinity;
+      for (let i = 0; i < active.length; i++) {{
+        const stp = (1 << e[active[i]]) * gAxis[active[i]];
+        if (stp < minStep) minStep = stp;
+      }}
+      const sel = [];
+      for (let i = 0; i < active.length; i++) {{
+        const a = active[i];
+        if ((1 << e[a]) * gAxis[a] <= minStep * 1.45) sel.push(a);
+      }}
+      if (sel.length === 2) {{
+        fineToCoarse.push(makeRule(e[0], e[1], e[2], 2, sel[0], sel[1]));
+      }} else if (sel.length === 3) {{
+        fineToCoarse.push(makeRule(e[0], e[1], e[2], 3, 0, 1));
+      }}
+      for (let i = 0; i < sel.length; i++) e[sel[i]] += 1;
+      fineToCoarse.push(makeRule(e[0], e[1], e[2], 0, 0, 1));
+    }}
+    fineToCoarse.reverse();
+    return fineToCoarse;
+  }}
+
+  function testHklInSublatticeRule(h, k, l, r) {{
+    if ((h & r.mH) !== 0 || (k & r.mK) !== 0 || (l & r.mL) !== 0) return false;
+    if (r.kind === 0) return true;
+    if (r.kind === 3) {{
+      return (((h >> r.eh) + (k >> r.ek) + (l >> r.el)) & 1) === 0;
+    }}
+    const v0 = r.a0 === 0 ? (h >> r.eh) : (r.a0 === 1 ? (k >> r.ek) : (l >> r.el));
+    const v1 = r.a1 === 0 ? (h >> r.eh) : (r.a1 === 1 ? (k >> r.ek) : (l >> r.el));
+    return ((v0 + v1) & 1) === 0;
+  }}
+
+  // O(1) average (~2 bitwise checks) classification into coarsest containing Bravais sublattice tier [0 .. M-1]
+  function classifyHklSublatticeTier(h, k, l, rules) {{
+    const last = rules.length - 1;
+    let tier = last;
+    for (let t = last - 1; t >= 0; t--) {{
+      if (testHklInSublatticeRule(h, k, l, rules[t])) tier = t;
+      else break;
+    }}
+    return tier;
+  }}
+
+  function selectPoolIndicesBySublattice(pool, nActive, lamMin, maxCount, ub, keepMorse) {{
+    const {{ hArr, kArr, lArr, dArr }} = pool;
+    const hasMorse = Boolean(
+      keepMorse &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
+      nodalCtrl.hasPhases()
+    );
+    let maxH = 1, maxK = 1, maxL = 1;
+    for (let i = 0; i < nActive; i++) {{
+      const ah = Math.abs(hArr[i]), ak = Math.abs(kArr[i]), al = Math.abs(lArr[i]);
+      if (ah > maxH) maxH = ah;
+      if (ak > maxK) maxK = ak;
+      if (al > maxL) maxL = al;
+    }}
+    const rules = buildReciprocalSublatticeChain(ub, maxH, maxK, maxL);
+    const numTiers = rules.length;
+    const tierBuckets = new Array(numTiers);
+    for (let t = 0; t < numTiers; t++) tierBuckets[t] = [];
+
+    const selected = [];
+    const used = new Uint8Array(nActive);
+    if (hasMorse) {{
+      for (let idx = 0; idx < nActive; idx++) {{
+        if (2.0 * dArr[idx] <= lamMin + 1e-6) continue;
+        if (nodalCtrl.hasAnyMorseCandidate(`${{hArr[idx]}},${{kArr[idx]}},${{lArr[idx]}}`)) {{
+          used[idx] = 1;
+          selected.push(idx);
+        }}
+      }}
+    }}
+    for (let idx = 0; idx < nActive; idx++) {{
+      if (used[idx] || 2.0 * dArr[idx] <= lamMin + 1e-6) continue;
+      const t = classifyHklSublatticeTier(hArr[idx], kArr[idx], lArr[idx], rules);
+      tierBuckets[t].push(idx);
+    }}
+    for (let t = 0; t < numTiers && selected.length < maxCount; t++) {{
+      const b = tierBuckets[t];
+      const take = Math.min(b.length, maxCount - selected.length);
+      for (let m = 0; m < take; m++) selected.push(b[m]);
+    }}
+    return selected;
+  }}
+
+  // Direct Bravais-sublattice full-sphere sampler when N_sphere > MAX_DYNAMIC_LATTICE_POINTS (dCutEff < poolFloor):
+  // populates a clean reciprocal superlattice across the ENTIRE 1/d_min sphere plus an inner primitive ball near (0,0,0)!
   function _sampleDirectReciprocalSphere(ub, dCutEff, lamMin, lamMax, maxCount) {{
     if (!ub) return [];
     const qMax = 1.0 / Math.max(dCutEff, 0.25);
@@ -17113,19 +17238,27 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const vol = computeUnitCellVolumeAng3(DATA.unit_cell || DATA.cell, ub);
     const mLat = getLatticeCenteringMult();
     const nEst = (4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * Math.pow(Math.max(dCutEff, 0.25), 3));
-    const latStep = nEst > 12000000 ? Math.max(1, Math.floor(Math.cbrt(nEst / 10000000.0))) : 1;
-    const effScanned = nEst / (latStep * latStep * latStep);
-    const keepProb = Math.min(1.0, (maxCount * 1.08) / Math.max(1.0, effScanned));
-    const keepThresh = keepProb >= 0.999999 ? 0xffffffff : Math.max(1, Math.floor(keepProb * 4294967295));
 
     const aLen = Math.max(1.0, Math.hypot(invUb[0][0], invUb[0][1], invUb[0][2]));
     const bLen = Math.max(1.0, Math.hypot(invUb[1][0], invUb[1][1], invUb[1][2]));
+    const cLen = Math.max(1.0, Math.hypot(invUb[2][0], invUb[2][1], invUb[2][2]));
     const b1x = ub[0][0], b1y = ub[1][0], b1z = ub[2][0];
     const b2x = ub[0][1], b2y = ub[1][1], b2z = ub[2][1];
     const b3x = ub[0][2], b3y = ub[1][2], b3z = ub[2][2];
     const cStar2 = Math.max(1e-10, b3x * b3x + b3y * b3y + b3z * b3z);
     const hLim = Math.min(2048, Math.ceil(aLen * qMax));
     const kLim = Math.min(2048, Math.ceil(bLen * qMax));
+    const lLim = Math.min(4096, Math.ceil(cLen * qMax));
+    const rules = buildReciprocalSublatticeChain(ub, hLim, kLim, lLim);
+    // Choose finest Bravais sublattice rule whose full-sphere count fits ~78% of maxCount
+    let chosenRule = rules[0];
+    for (let t = rules.length - 1; t >= 0; t--) {{
+      if (nEst * rules[t].density <= maxCount * 0.80) {{
+        chosenRule = rules[t];
+        break;
+      }}
+    }}
+
     const sgHelper = buildClientSpaceGroupHelper();
     const hasMorseLookup = Boolean(
       typeof nodalCtrl !== "undefined" &&
@@ -17187,42 +17320,53 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
     }}
 
-    const hStart = -Math.floor(hLim / latStep) * latStep;
-    const kStart = -Math.floor(kLim / latStep) * latStep;
-    for (let h = hStart; h <= hLim; h += latStep) {{
-      const hbx = h * b1x, hby = h * b1y, hbz = h * b1z;
-      const hh = Math.imul(h, 73856093);
-      for (let k = kStart; k <= kLim; k += latStep) {{
-        const px = hbx + k * b2x;
-        const py = hby + k * b2y;
-        const pz = hbz + k * b2z;
-        const pDotB3 = px * b3x + py * b3y + pz * b3z;
-        const p2 = px * px + py * py + pz * pz;
-        const disc = pDotB3 * pDotB3 - cStar2 * (p2 - qMax2);
-        if (disc < 0) continue;
-        const sq = Math.sqrt(disc);
-        let lLo = Math.max(-4096, Math.ceil((-pDotB3 - sq) / cStar2 - 1e-7));
-        const lHi = Math.min(4096, Math.floor((-pDotB3 + sq) / cStar2 + 1e-7));
-        if (latStep > 1) {{
-          const rem = ((lLo % latStep) + latStep) % latStep;
-          if (rem !== 0) lLo += (latStep - rem);
-        }}
-        const hhk = hh ^ Math.imul(k, 19349663);
-        for (let l = lLo; l <= lHi; l += latStep) {{
-          if (h === 0 && k === 0 && l === 0) continue;
-          if (keepThresh < 0xffffffff) {{
-            let hv = (hhk ^ Math.imul(l, 83492791)) >>> 0;
-            hv = Math.imul(hv ^ (hv >>> 16), 0x45d9f3b) >>> 0;
-            hv = (hv ^ (hv >>> 16)) >>> 0;
-            if (hv > keepThresh) continue;
+    const sweepSublatticeSphere = (rule, qBound, limitCount) => {{
+      const qB2 = qBound * qBound;
+      const sh = 1 << rule.eh, sk = 1 << rule.ek, sl = 1 << rule.el;
+      const hMaxS = Math.min(2048, Math.ceil(aLen * qBound));
+      const kMaxS = Math.min(2048, Math.ceil(bLen * qBound));
+      const hStart = -Math.floor(hMaxS / sh) * sh;
+      const kStart = -Math.floor(kMaxS / sk) * sk;
+      for (let h = hStart; h <= hMaxS; h += sh) {{
+        const hbx = h * b1x, hby = h * b1y, hbz = h * b1z;
+        for (let k = kStart; k <= kMaxS; k += sk) {{
+          const px = hbx + k * b2x;
+          const py = hby + k * b2y;
+          const pz = hbz + k * b2z;
+          const pDotB3 = px * b3x + py * b3y + pz * b3z;
+          const p2 = px * px + py * py + pz * pz;
+          const disc = pDotB3 * pDotB3 - cStar2 * (p2 - qB2);
+          if (disc < 0) continue;
+          const sq = Math.sqrt(disc);
+          let lLo = Math.max(-4096, Math.ceil((-pDotB3 - sq) / cStar2 - 1e-7));
+          const lHi = Math.min(4096, Math.floor((-pDotB3 + sq) / cStar2 + 1e-7));
+          if (sl > 1) {{
+            const rem = ((lLo % sl) + sl) % sl;
+            if (rem !== 0) lLo += (sl - rem);
           }}
-          pushHkl(h, k, l);
-          if (arr.length >= maxCount) break;
+          for (let l = lLo; l <= lHi; l += sl) {{
+            if (h === 0 && k === 0 && l === 0) continue;
+            if (rule.kind !== 0 && !testHklInSublatticeRule(h, k, l, rule)) continue;
+            pushHkl(h, k, l);
+            if (arr.length >= limitCount) return;
+          }}
         }}
-        if (arr.length >= maxCount) break;
       }}
-      if (arr.length >= maxCount) break;
+    }};
+
+    // 1. Exact Bravais superlattice across 100% of the accessible 1/d_min sphere!
+    sweepSublatticeSphere(chosenRule, qMax, maxCount);
+
+    // 2. Fill remaining budget with inner low-|g| primitive lattice ball so 2D Wulff also has all odd-index rays
+    const remBudget = maxCount - arr.length;
+    if (remBudget >= 400 && chosenRule.density < 0.999) {{
+      const dInner = Math.max(
+        dCutEff,
+        Math.cbrt((4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * remBudget))
+      );
+      sweepSublatticeSphere(rules[rules.length - 1], 1.0 / dInner, maxCount);
     }}
+
     arr.sort((a, b) => b.d_spacing - a.d_spacing);
     return arr;
   }}
@@ -17253,15 +17397,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (nActive <= 0) return null;
       const baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
       if (_planningPoolCacheSig !== baseSig) {{
-        const stride = nActive > maxPoolSpots ? (nActive / maxPoolSpots) : 1.0;
-        const count = Math.min(nActive, maxPoolSpots);
         const arr = [];
         const {{
           hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
           asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
         }} = pool;
-        for (let k = 0; k < count; k++) {{
-          const idx = stride > 1.0 ? Math.min(nActive - 1, Math.floor(k * stride)) : k;
+        let selIndices = null;
+        if (nActive > maxPoolSpots) {{
+          selIndices = selectPoolIndicesBySublattice(pool, nActive, lamMin, maxPoolSpots, ub, true);
+        }}
+        const loopLen = selIndices ? selIndices.length : nActive;
+        for (let k = 0; k < loopLen; k++) {{
+          const idx = selIndices ? selIndices[k] : k;
           const dVal = dArr[idx];
           if (2.0 * dVal <= lamMin + 1e-6) continue;
           const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
@@ -17384,44 +17531,19 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (nActive <= 0) return [];
       baseSig = `${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}|${{nodalSeq}}`;
       if (_allPeaksPoolCacheSig !== baseSig) {{
-        const stride = nActive > maxAllPeaks ? (nActive / maxAllPeaks) : 1.0;
-        const hasMorseLookup = Boolean(
-          typeof nodalCtrl !== "undefined" &&
-          nodalCtrl &&
-          typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
-          nodalCtrl.hasPhases()
-        );
         const {{
           hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
           asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
         }} = pool;
 
-        const selectedIndices = [];
-        if (stride <= 1.0) {{
+        let selectedIndices;
+        if (nActive <= maxAllPeaks) {{
+          selectedIndices = [];
           for (let idx = 0; idx < nActive; idx++) {{
             if (2.0 * dArr[idx] > lamMin + 1e-6) selectedIndices.push(idx);
           }}
         }} else {{
-          const usedIdx = new Uint8Array(nActive);
-          if (hasMorseLookup) {{
-            for (let idx = 0; idx < nActive; idx++) {{
-              if (2.0 * dArr[idx] <= lamMin + 1e-6) continue;
-              const hkStrM = `${{hArr[idx]}},${{kArr[idx]}},${{lArr[idx]}}`;
-              if (nodalCtrl.hasAnyMorseCandidate(hkStrM)) {{
-                usedIdx[idx] = 1;
-                selectedIndices.push(idx);
-              }}
-            }}
-          }}
-          const targetRem = Math.max(0, maxAllPeaks - selectedIndices.length);
-          const remStride = nActive / Math.max(1, targetRem);
-          for (let s = 0; s < targetRem; s++) {{
-            const idx = Math.min(nActive - 1, Math.floor(s * remStride));
-            if (!usedIdx[idx] && 2.0 * dArr[idx] > lamMin + 1e-6) {{
-              usedIdx[idx] = 1;
-              selectedIndices.push(idx);
-            }}
-          }}
+          selectedIndices = selectPoolIndicesBySublattice(pool, nActive, lamMin, maxAllPeaks, ub, true);
         }}
 
         const arr = [];
@@ -26654,32 +26776,46 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return _wulffPoolCache;
   }}
 
-  // Build a crystal-frame 3D spatial octree LOD permutation over [-gMax, +gMax]^3 so any prefix
-  // order[0 .. K-1] uniformly spans the ENTIRE accessible reciprocal-space sphere out to the detector
-  // wireframe (min(1/d_min, 2/lam_min)), with zero rotation/pan popping and strict zoom-in refinement.
-  function buildRecip3DSpatialLod(uniquePeaks, ub) {{
+  // Build a crystallographic 3D Bravais sublattice hierarchy LOD over (h, k, l) along reciprocal lattice
+  // directions (a*, b*, c*) so zoomed-out views display clean, periodic crystal superlattices across the
+  // entire accessible sphere (min(1/d_min, 2/lam_min)) rather than galaxy-like random scatter.
+  function buildRecip3DSpatialLod(uniquePeaks, ub, indexByHklKey) {{
     const n = Array.isArray(uniquePeaks) ? uniquePeaks.length : 0;
     if (n === 0 || !ub) {{
-      return {{ order: new Int32Array(0), gx: new Float32Array(0), gy: new Float32Array(0), gz: new Float32Array(0), maxGMag: 0.0 }};
+      return {{
+        order: new Int32Array(0),
+        rankOfIdx: new Int32Array(0),
+        mateIdx: new Int32Array(0),
+        levelEnds: new Int32Array(0),
+        gx: new Float32Array(0),
+        gy: new Float32Array(0),
+        gz: new Float32Array(0),
+        maxGMag: 0.0,
+        pairedRatio: 0.0,
+      }};
     }}
     const gx = new Float32Array(n);
     const gy = new Float32Array(n);
     const gz = new Float32Array(n);
-    const prio = new Float64Array(n);
-    const hasMorse = Boolean(
-      typeof nodalCtrl !== "undefined" &&
-      nodalCtrl &&
-      typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
-      nodalCtrl.hasPhases()
-    );
+    const gMagArr = new Float32Array(n);
+    const mateIdx = new Int32Array(n);
+    mateIdx.fill(-1);
+
     const b00 = ub[0][0], b01 = ub[0][1], b02 = ub[0][2];
     const b10 = ub[1][0], b11 = ub[1][1], b12 = ub[1][2];
     const b20 = ub[2][0], b21 = ub[2][1], b22 = ub[2][2];
     let maxGMag = 0.0;
+    let maxH = 1, maxK = 1, maxL = 1;
+    let pairedCount = 0;
+
     for (let i = 0; i < n; i++) {{
       const p = uniquePeaks[i];
       if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
-      const h = p.hkl[0], k = p.hkl[1], l = p.hkl[2];
+      const h = p.hkl[0] | 0, k = p.hkl[1] | 0, l = p.hkl[2] | 0;
+      const ah = Math.abs(h), ak = Math.abs(k), al = Math.abs(l);
+      if (ah > maxH) maxH = ah;
+      if (ak > maxK) maxK = ak;
+      if (al > maxL) maxL = al;
       const x = b00 * h + b01 * k + b02 * l;
       const y = b10 * h + b11 * k + b12 * l;
       const z = b20 * h + b21 * k + b22 * l;
@@ -26687,136 +26823,86 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       gy[i] = y;
       gz[i] = z;
       const gMag = Math.hypot(x, y, z);
+      gMagArr[i] = gMag;
       if (gMag > maxGMag) maxGMag = gMag;
-      const hk = p._hklKey || `${{h}},${{k}},${{l}}`;
-      const isM = hasMorse && nodalCtrl.hasAnyMorseCandidate(hk) ? 1.0 : 0.0;
-      const isObs = p.id >= 0 ? 1.0 : 0.0;
-      const dv = typeof p.d_spacing === "number" && p.d_spacing > 0 ? p.d_spacing : 0.0;
-      prio[i] = isM * 1e12 + isObs * 1e8 + _peakSnrScore(p) * 100.0 + dv;
+      if (indexByHklKey) {{
+        const fKey = p._friedelKey || `${{-h}},${{-k}},${{-l}}`;
+        const mIdx = indexByHklKey.get(fKey);
+        if (mIdx !== undefined && mIdx !== i) {{
+          mateIdx[i] = mIdx;
+          pairedCount += 1;
+        }}
+      }}
     }}
 
-    if (n <= 1200) {{
+    const pairedRatio = n > 0 ? pairedCount / n : 0.0;
+    if (n <= 600) {{
       const order = new Int32Array(n);
-      for (let i = 0; i < n; i++) order[i] = i;
-      return {{ order, gx, gy, gz, maxGMag }};
+      const rankOfIdx = new Int32Array(n);
+      for (let i = 0; i < n; i++) {{
+        order[i] = i;
+        rankOfIdx[i] = i;
+      }}
+      return {{
+        order,
+        rankOfIdx,
+        mateIdx,
+        levelEnds: new Int32Array([n]),
+        gx,
+        gy,
+        gz,
+        maxGMag,
+        pairedRatio,
+      }};
     }}
 
-    const gBound = Math.max(1e-4, maxGMag * 1.001);
-    const rootDiag = Math.sqrt(12.0) * gBound;
-    const idxArr = new Int32Array(n);
-    for (let i = 0; i < n; i++) idxArr[i] = i;
+    const rules = buildReciprocalSublatticeChain(ub, maxH, maxK, maxL);
+    const numTiers = rules.length;
+    const buckets = new Array(numTiers);
+    for (let t = 0; t < numTiers; t++) buckets[t] = [];
 
-    const NUM_BUCKETS = 64;
-    const buckets = new Array(NUM_BUCKETS);
-    for (let b = 0; b < NUM_BUCKETS; b++) buckets[b] = [];
-
-    const stack = [{{
-      s: 0, e: n,
-      x0: -gBound, x1: gBound,
-      y0: -gBound, y1: gBound,
-      z0: -gBound, z1: gBound,
-    }}];
-
-    while (stack.length > 0) {{
-      const nd = stack.pop();
-      const s = nd.s, e = nd.e;
-      if (e <= s) continue;
-      let bestIdx = idxArr[s];
-      let bestP = prio[bestIdx];
-      for (let k = s + 1; k < e; k++) {{
-        const id = idxArr[k];
-        const pr = prio[id];
-        if (pr > bestP || (pr === bestP && id < bestIdx)) {{
-          bestP = pr;
-          bestIdx = id;
-        }}
-      }}
-      const canDiag = Math.hypot(nd.x1 - nd.x0, nd.y1 - nd.y0, nd.z1 - nd.z0);
-      const bIdx = Math.max(0, Math.min(NUM_BUCKETS - 1, Math.floor(-Math.log2(Math.max(1e-9, canDiag / rootDiag)) * 4.0)));
-      buckets[bIdx].push(bestIdx);
-      if (e - s <= 1) continue;
-
-      const dx = nd.x1 - nd.x0, dy = nd.y1 - nd.y0, dz = nd.z1 - nd.z0;
-      let axis = 0;
-      if (dy >= dx && dy >= dz) axis = 1;
-      else if (dz >= dx && dz >= dy) axis = 2;
-      const coordArr = axis === 0 ? gx : (axis === 1 ? gy : gz);
-      const cLo = axis === 0 ? nd.x0 : (axis === 1 ? nd.y0 : nd.z0);
-      const cHi = axis === 0 ? nd.x1 : (axis === 1 ? nd.y1 : nd.z1);
-      const mid = 0.5 * (cLo + cHi);
-
-      let i = s, j = e - 1;
-      while (i <= j) {{
-        while (i <= j && coordArr[idxArr[i]] < mid) i++;
-        while (i <= j && coordArr[idxArr[j]] >= mid) j--;
-        if (i < j) {{
-          const tmp = idxArr[i];
-          idxArr[i] = idxArr[j];
-          idxArr[j] = tmp;
-          i++;
-          j--;
-        }}
-      }}
-
-      if (i === s || i === e) {{
-        // All points fell in one half-voxel: subdivide canonical box around that half until separated,
-        // or split at index midpoint if voxel is already microscopic.
-        if (canDiag < rootDiag * 1e-5) {{
-          const mIdx = (s + e) >> 1;
-          stack.push({{ s: mIdx, e, x0: nd.x0, x1: nd.x1, y0: nd.y0, y1: nd.y1, z0: nd.z0, z1: nd.z1 }});
-          stack.push({{ s, e: mIdx, x0: nd.x0, x1: nd.x1, y0: nd.y0, y1: nd.y1, z0: nd.z0, z1: nd.z1 }});
-        }} else if (i === e) {{
-          stack.push({{
-            s, e,
-            x0: nd.x0, x1: axis === 0 ? mid : nd.x1,
-            y0: nd.y0, y1: axis === 1 ? mid : nd.y1,
-            z0: nd.z0, z1: axis === 2 ? mid : nd.z1,
-          }});
-        }} else {{
-          stack.push({{
-            s, e,
-            x0: axis === 0 ? mid : nd.x0, x1: nd.x1,
-            y0: axis === 1 ? mid : nd.y0, y1: nd.y1,
-            z0: axis === 2 ? mid : nd.z0, z1: nd.z1,
-          }});
-        }}
+    for (let i = 0; i < n; i++) {{
+      const p = uniquePeaks[i];
+      if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) {{
+        buckets[numTiers - 1].push(i);
         continue;
       }}
-
-      // Push upper then lower child
-      stack.push({{
-        s: i, e,
-        x0: axis === 0 ? mid : nd.x0, x1: nd.x1,
-        y0: axis === 1 ? mid : nd.y0, y1: nd.y1,
-        z0: axis === 2 ? mid : nd.z0, z1: nd.z1,
-      }});
-      stack.push({{
-        s, e: i,
-        x0: nd.x0, x1: axis === 0 ? mid : nd.x1,
-        y0: nd.y0, y1: axis === 1 ? mid : nd.y1,
-        z0: nd.z0, z1: axis === 2 ? mid : nd.z1,
-      }});
+      const t = classifyHklSublatticeTier(p.hkl[0] | 0, p.hkl[1] | 0, p.hkl[2] | 0, rules);
+      buckets[t].push(i);
     }}
 
     const order = new Int32Array(n);
-    const emitted = new Uint8Array(n);
+    const rankOfIdx = new Int32Array(n);
+    const endsList = [];
     let outPos = 0;
-    for (let b = 0; b < NUM_BUCKETS; b++) {{
-      const arr = buckets[b];
-      for (let k = 0; k < arr.length; k++) {{
-        const id = arr[k];
-        if (!emitted[id]) {{
-          emitted[id] = 1;
-          order[outPos++] = id;
-        }}
+
+    for (let t = 0; t < numTiers; t++) {{
+      const b = buckets[t];
+      if (b.length === 0) continue;
+      b.sort((ia, ib) => {{
+        const da = gMagArr[ia] - gMagArr[ib];
+        if (Math.abs(da) > 1e-7) return da;
+        return ia - ib;
+      }});
+      for (let m = 0; m < b.length; m++) {{
+        const idx = b[m];
+        rankOfIdx[idx] = outPos;
+        order[outPos++] = idx;
       }}
+      endsList.push(outPos);
     }}
-    if (outPos < n) {{
-      for (let id = 0; id < n; id++) {{
-        if (!emitted[id]) order[outPos++] = id;
-      }}
-    }}
-    return {{ order, gx, gy, gz, maxGMag }};
+
+    return {{
+      order,
+      rankOfIdx,
+      mateIdx,
+      levelEnds: new Int32Array(endsList),
+      gx,
+      gy,
+      gz,
+      maxGMag,
+      pairedRatio,
+    }};
   }}
 
   function getRecip3DLodInfo() {{
@@ -26824,7 +26910,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const ub = getActiveUbMatrix();
     const ubSig = ub ? `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}}` : "0";
     if (!cache.recip3dLod || cache.recip3dLod.ubSig !== ubSig) {{
-      const built = buildRecip3DSpatialLod(cache.uniquePeaks, ub);
+      const built = buildRecip3DSpatialLod(cache.uniquePeaks, ub, cache.indexByHklKey);
       built.ubSig = ubSig;
       cache.recip3dLod = built;
     }}
