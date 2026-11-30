@@ -355,13 +355,57 @@ _GONIO_SYMBOL_MAP: dict[str, str] = {
 
 
 def _short_gonio_axis_label(full_name: str, fallback_idx: int) -> tuple[str, str, bool]:
-    """Return ``(short_name, display_symbol, editable)`` for a goniometer axis."""
+    """Return ``(short_name, display_symbol, is_coupled_tag)`` for a goniometer axis."""
     raw = str(full_name or "").strip()
     is_coupled_bracket = "#" in raw
     tail = raw.split(":")[-1].strip() if raw else f"ax{fallback_idx + 1}"
     base = tail.split("#")[0].strip() or f"ax{fallback_idx + 1}"
     sym = _GONIO_SYMBOL_MAP.get(base.lower(), base)
-    return base, sym, (not is_coupled_bracket)
+    return base, sym, is_coupled_bracket
+
+
+def _build_goniometer_dofs_spec(
+    names: list[str],
+    short_names: list[str],
+    symbols: list[str],
+    sample_angles_deg: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Group coupled stages sharing a parameter name (e.g. ``alpha`` tilt/antitilt) into lockable DOFs."""
+    dofs: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    for idx, nm in enumerate(names):
+        sh = short_names[idx] if idx < len(short_names) else f"ax{idx + 1}"
+        sym = symbols[idx] if idx < len(symbols) else sh
+        key_norm = sh.strip().lower() or f"ax{idx + 1}"
+        existing = by_key.get(key_norm)
+        can_couple = False
+        if existing is not None:
+            first_i = int(existing["stage_indices"][0])
+            if "#" in str(nm) or "#" in str(names[first_i]):
+                can_couple = True
+            elif sample_angles_deg is not None and len(sample_angles_deg) > idx:
+                can_couple = (
+                    abs(
+                        float(sample_angles_deg[idx])
+                        - float(sample_angles_deg[first_i])
+                    )
+                    <= 1e-2
+                )
+            else:
+                can_couple = True
+        if existing is not None and can_couple:
+            existing["stage_indices"].append(idx)
+        else:
+            unique_key = key_norm if key_norm not in by_key else f"{key_norm}_{idx}"
+            entry = {
+                "key": unique_key,
+                "name": sh,
+                "short_label": sym,
+                "stage_indices": [idx],
+            }
+            by_key[unique_key] = entry
+            dofs.append(entry)
+    return dofs
 
 
 def _lookup_instrument_goniometer_spec(
@@ -422,24 +466,26 @@ def _build_instrument_goniometers_json() -> str:
             axes_list: list[list[float]] = []
             short_names: list[str] = []
             symbols: list[str] = []
-            editable: list[bool] = []
             default_angles: list[float] = []
             for idx, nm in enumerate(names):
                 row = [float(x) for x in g_dict[nm][:4]]
                 axes_list.append(row)
-                sh, sym, is_ed = _short_gonio_axis_label(nm, idx)
+                sh, sym, _is_coupled = _short_gonio_axis_label(nm, idx)
                 short_names.append(sh)
                 symbols.append(sym)
-                editable.append(is_ed)
-                default_angles.append(
-                    45.0 if (not is_ed and sh.lower() == "alpha") else 0.0
-                )
+                default_angles.append(45.0 if sh.lower() == "alpha" else 0.0)
+            dofs_spec = _build_goniometer_dofs_spec(
+                names,
+                short_names,
+                symbols,
+                np.asarray(default_angles, dtype=float),
+            )
             spec_doc = {
                 "names": names,
                 "short_names": short_names,
                 "symbols": symbols,
                 "axes": axes_list,
-                "editable": editable,
+                "dofs": dofs_spec,
                 "default_angles_deg": default_angles,
             }
             for alias in {
@@ -624,15 +670,33 @@ def _build_goniometer_kinematics_payload(
 
     short_names: list[str] = []
     symbols: list[str] = []
-    editable: list[bool] = []
+    coupled_tags: list[bool] = []
     default_angles = np.zeros(n_ax, dtype=float)
     for idx, nm in enumerate(names):
-        sh, sym, is_ed = _short_gonio_axis_label(nm, idx)
+        sh, sym, is_coupled = _short_gonio_axis_label(nm, idx)
         short_names.append(sh)
         symbols.append(sym)
-        editable.append(is_ed)
-        if not is_ed and sh.lower() == "alpha":
+        coupled_tags.append(is_coupled)
+        if sh.lower() == "alpha":
             default_angles[idx] = 45.0
+
+    sample_raw_ang = next(
+        (
+            np.asarray(v, dtype=float)
+            for v in angles_per_run_raw.values()
+            if v is not None and len(v) == n_ax
+        ),
+        default_angles,
+    )
+    dofs_spec = _build_goniometer_dofs_spec(names, short_names, symbols, sample_raw_ang)
+    # When decomposing an R matrix without explicit HDF5 angles, hold coupled multi-stage
+    # brackets (such as alpha=45°) at their nominal default so 3-circle motors solve uniquely.
+    decomp_free_flags = [True] * n_ax
+    for d in dofs_spec:
+        s_idxs = d["stage_indices"]
+        if len(s_idxs) > 1 or any(coupled_tags[si] for si in s_idxs):
+            for si in s_idxs:
+                decomp_free_flags[si] = False
 
     resolved_by_run: dict[int, np.ndarray] = {}
     all_run_keys = sorted(
@@ -649,7 +713,7 @@ def _build_goniometer_kinematics_payload(
             with contextlib.suppress(Exception):
                 resolved_by_run[ur_i] = _decompose_goniometer_angles_deg(
                     axes_arr,
-                    editable,
+                    decomp_free_flags,
                     zero_offs,
                     default_angles,
                     np.asarray(R_run, dtype=float),
@@ -663,7 +727,7 @@ def _build_goniometer_kinematics_payload(
         "names": names,
         "short_names": short_names,
         "symbols": symbols,
-        "editable": editable,
+        "dofs": dofs_spec,
         "zero_offsets_deg": [round(float(v), 6) for v in zero_offs.tolist()],
         "base_angles_deg": [round(float(v), 4) for v in active_angles.tolist()],
         "angles_per_run": {
@@ -11246,16 +11310,12 @@ def build_rainbow_zone_payload(
         R_per_run_all=R_per_run_all,
         active_frame=int(active_frame),
     )
-    if gonio_summary == "—" and goniometer_kinematics.get("symbols"):
+    if gonio_summary == "—" and goniometer_kinematics.get("dofs"):
+        base_angs = goniometer_kinematics["base_angles_deg"]
         gonio_summary = (
             " ".join(
-                f"{sym}={ang:.1f}°"
-                for sym, ang, is_ed in zip(
-                    goniometer_kinematics["symbols"],
-                    goniometer_kinematics["base_angles_deg"],
-                    goniometer_kinematics["editable"],
-                )
-                if is_ed
+                f"{dof['short_label']}={base_angs[dof['stage_indices'][0]]:.1f}°"
+                for dof in goniometer_kinematics["dofs"]
             )
             or "—"
         )
@@ -11742,18 +11802,22 @@ def render_rainbow_html(
   }}
 
   #val-gonio {{
-    max-width: calc(175px * var(--top-bar-scale, 1));
-    overflow: hidden;
-    text-overflow: ellipsis;
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: calc(3px * var(--top-bar-scale, 1));
   }}
 
   #hud-gonio-pill {{
     gap: calc(4px * var(--top-bar-scale, 1));
+    align-items: center;
     transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }}
 
-  #hud-gonio-pill.gonio-unlocked {{
+  #hud-gonio-pill.unlocked {{
     border-color: rgba(245, 158, 11, 0.72);
     box-shadow: 0 0 8px rgba(245, 158, 11, 0.18);
   }}
@@ -11762,39 +11826,50 @@ def render_rainbow_html(
     border-color: rgba(251, 191, 36, 0.78);
   }}
 
-  #hud-gonio-pill.gonio-unlocked #val-gonio {{
-    max-width: none;
-    overflow: visible;
-    text-overflow: clip;
+  .gonio-dof-list {{
     display: inline-flex;
     align-items: center;
-    gap: calc(4px * var(--top-bar-scale, 1));
+    gap: calc(3px * var(--top-bar-scale, 1));
   }}
 
-  .gonio-lock-btn {{
+  .gonio-axis-lock-btn {{
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: calc(1px * var(--top-bar-scale, 1)) calc(4px * var(--top-bar-scale, 1)) !important;
-    min-width: calc(20px * var(--top-bar-scale, 1));
-    height: calc(18px * var(--top-bar-scale, 1));
-    border-radius: 4px;
-    background: rgba(15, 23, 42, 0.78);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    color: var(--accent-cyan);
-    line-height: 1;
-  }}
-
-  .gonio-lock-btn.locked {{
-    background: rgba(56, 189, 248, 0.14);
-    border-color: rgba(56, 189, 248, 0.68);
+    padding: 0 !important;
+    width: calc(15px * var(--top-bar-scale, 1));
+    height: calc(14px * var(--top-bar-scale, 1));
+    border-radius: 3px;
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.42);
     color: #38bdf8;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }}
 
-  .gonio-lock-btn.unlocked {{
-    background: rgba(245, 158, 11, 0.18);
-    border-color: rgba(245, 158, 11, 0.85);
+  .gonio-axis-lock-btn:hover {{
+    border-color: #7dd3fc;
+    color: #bae6fd;
+  }}
+
+  .gonio-axis-lock-btn.unlocked {{
+    background: rgba(245, 158, 11, 0.20);
+    border-color: rgba(245, 158, 11, 0.88);
     color: #fbbf24;
+  }}
+
+  .gonio-axis-lock-btn.unlocked:hover {{
+    border-color: #fde047;
+    color: #fef08a;
+  }}
+
+  .gonio-lock-svg {{
+    width: calc(10px * var(--top-bar-scale, 1));
+    height: calc(10px * var(--top-bar-scale, 1));
+    display: block;
+    pointer-events: none;
   }}
 
   .gonio-reset-btn {{
@@ -11803,43 +11878,62 @@ def render_rainbow_html(
     justify-content: center;
     padding: 0 calc(4px * var(--top-bar-scale, 1)) !important;
     height: calc(18px * var(--top-bar-scale, 1));
-    font-size: calc(0.64rem * var(--top-bar-scale, 1)) !important;
     border-radius: 4px;
     background: rgba(244, 63, 133, 0.14);
     border: 1px solid rgba(244, 63, 133, 0.55);
     color: #fda4af;
     line-height: 1;
+    cursor: pointer;
   }}
 
   .gonio-dof-chip {{
     display: inline-flex;
     align-items: center;
-    gap: calc(2px * var(--top-bar-scale, 1));
+    gap: calc(2.5px * var(--top-bar-scale, 1));
     background: rgba(15, 23, 42, 0.86);
-    border: 1px solid rgba(71, 85, 105, 0.65);
+    border: 1px solid rgba(71, 85, 105, 0.58);
     border-radius: 4px;
-    padding: 0 calc(3px * var(--top-bar-scale, 1));
+    padding: 0 calc(3px * var(--top-bar-scale, 1)) 0 calc(2px * var(--top-bar-scale, 1));
     height: calc(18px * var(--top-bar-scale, 1));
+    transition: border-color 0.12s ease, background 0.12s ease;
   }}
 
-  .gonio-dof-chip:hover {{
-    border-color: #fbbf24;
+  .gonio-dof-chip.unlocked {{
+    border-color: rgba(245, 158, 11, 0.78);
+    background: rgba(30, 27, 18, 0.88);
   }}
 
-  .gonio-dof-sym {{
+  .gonio-dof-chip.unlocked:hover {{
+    border-color: #fde047;
+  }}
+
+  .gonio-dof-name {{
     font-size: calc(0.64rem * var(--top-bar-scale, 1));
     color: #94a3b8;
     font-weight: 600;
   }}
 
+  .gonio-dof-chip.unlocked .gonio-dof-name {{
+    color: #fde68a;
+  }}
+
   .gonio-dof-val {{
     font-size: calc(0.68rem * var(--top-bar-scale, 1));
-    color: #fbbf24;
+    color: var(--accent-gold);
     font-weight: 700;
-    cursor: text;
     padding: 0 1px;
-    min-width: calc(34px * var(--top-bar-scale, 1));
+    min-width: calc(30px * var(--top-bar-scale, 1));
     text-align: right;
+  }}
+
+  .gonio-dof-chip.locked .gonio-dof-val {{
+    color: #cbd5e1;
+    cursor: default;
+  }}
+
+  .gonio-dof-chip.unlocked .gonio-dof-val {{
+    color: #fbbf24;
+    cursor: text;
   }}
 
   .gonio-dof-input {{
@@ -11860,15 +11954,19 @@ def render_rainbow_html(
   .gonio-step-col {{
     display: inline-flex;
     flex-direction: column;
-    line-height: 0.72;
+    justify-content: center;
+    line-height: 1;
     margin-left: 1px;
+    gap: 1px;
   }}
 
   .gonio-step-btn {{
-    padding: 0 2px !important;
-    font-size: calc(0.46rem * var(--top-bar-scale, 1)) !important;
-    line-height: 0.85 !important;
-    height: calc(8px * var(--top-bar-scale, 1));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 1px !important;
+    width: calc(10px * var(--top-bar-scale, 1));
+    height: calc(7px * var(--top-bar-scale, 1));
     background: transparent !important;
     border: none !important;
     color: #cbd5e1 !important;
@@ -11877,6 +11975,13 @@ def render_rainbow_html(
 
   .gonio-step-btn:hover {{
     color: #fde047 !important;
+  }}
+
+  .gonio-step-svg {{
+    width: calc(8px * var(--top-bar-scale, 1));
+    height: calc(6px * var(--top-bar-scale, 1));
+    display: block;
+    pointer-events: none;
   }}
 
   .controls-cluster {{
@@ -13554,16 +13659,15 @@ def render_rainbow_html(
         <span class="hud-label">ZONES</span>
         <span class="hud-value" id="val-zones">0</span>
       </div>
-      <div class="hud-pill" id="hud-gonio-pill" title="GONIO: Goniometer motor angles for the active frame">
+      <div class="hud-pill" id="hud-gonio-pill" title="GONIO: Goniometer axis angles — each axis has its own lock (locked by default); unlock individual axes to sweep or edit">
         <span class="hud-label">GONIO</span>
-        <button id="btn-gonio-lock" class="gonio-lock-btn locked" type="button" aria-pressed="true" title="Goniometer Locked (Active): 3D / Wulff drag orbits camera. Click to unlock virtual goniometer planning">
-          <svg id="ico-gonio-lock" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3.2" y="7.2" width="9.6" height="7.0" rx="1.6"></rect>
-            <path id="ico-gonio-shackle" d="M5.2 7.2V5.0a2.8 2.8 0 0 1 5.6 0v2.2"></path>
+        <span class="hud-value" id="val-gonio">—</span>
+        <button id="btn-gonio-reset" class="gonio-reset-btn" type="button" style="display:none;" title="Reset virtual goniometer angles back to the active frame's true setting">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.2 7.8a5 5 0 1 0 1.4-3.5L3 6"></path>
+            <polyline points="3 2.6 3 6 6.4 6"></polyline>
           </svg>
         </button>
-        <span class="hud-value" id="val-gonio">—</span>
-        <button id="btn-gonio-reset" class="gonio-reset-btn hidden" type="button" title="Reset virtual goniometer angles back to the active frame's true setting">↺</button>
       </div>
       <div class="hud-pill" id="hud-frame-ctrl" style="gap:3px;padding:1px 5px;" title="FRAME: Select active goniometer frame / run orientation">
         <span class="hud-label">FRAME</span>
@@ -16086,6 +16190,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   let _virtGonioKinSig = "";
   let _virtGonioResidualR = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
   let _virtGonioSyncedRunKey = "";
+  let _virtGonioLocksSchemaKey = "";
   let _ewaldHornsCacheSig = "";
   let _ewaldHornsCacheVal = null;
   let _planningPoolCacheSig = "";
@@ -16185,10 +16290,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
   }}
 
-  function evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, anglesDeg) {{
+  function evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, anglesDeg, dofsSpec = null, axisLocks = null) {{
     let R = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-    const jacCols = [];
-    const editableIdx = [];
+    const stageJac = new Array(axesSpec.length);
     for (let m = 0; m < axesSpec.length; m++) {{
       const ax = axesSpec[m];
       const u = vecUnit(ax.axis || [0, 1, 0]);
@@ -16196,18 +16300,42 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const zOff = Array.isArray(zeroOffsetsDeg) && Number.isFinite(Number(zeroOffsetsDeg[m]))
         ? Number(zeroOffsetsDeg[m])
         : 0.0;
-      const angDeg = ax.editable === false
-        ? (Number.isFinite(Number(ax.fixed_angle_deg)) ? Number(ax.fixed_angle_deg) : (Number(anglesDeg[m]) || 0.0))
-        : (Number(anglesDeg[m]) || 0.0);
-      if (ax.editable !== false) {{
-        const Ru = mat3Vec(R, u);
-        jacCols.push([sense * Ru[0], sense * Ru[1], sense * Ru[2]]);
-        editableIdx.push(m);
-      }}
+      const angDeg = Number.isFinite(Number(anglesDeg && anglesDeg[m]))
+        ? Number(anglesDeg[m])
+        : (Number.isFinite(Number(ax.default_angle_deg)) ? Number(ax.default_angle_deg) : 0.0);
+      const Ru = mat3Vec(R, u);
+      stageJac[m] = [sense * Ru[0], sense * Ru[1], sense * Ru[2]];
       const rad = sense * (angDeg + zOff) * Math.PI / 180.0;
       R = mat3Mul(R, rodriguesMat3(u, rad));
     }}
-    return {{ R, jacCols, editableIdx }};
+    const jacCols = [];
+    const unlockedDofs = [];
+    if (Array.isArray(dofsSpec) && dofsSpec.length > 0) {{
+      for (let d = 0; d < dofsSpec.length; d++) {{
+        const isLocked = Array.isArray(axisLocks) ? Boolean(axisLocks[d]) : false;
+        if (isLocked) continue;
+        const dof = dofsSpec[d];
+        const sIdxs = Array.isArray(dof.stage_indices) ? dof.stage_indices : [d];
+        let jx = 0.0, jy = 0.0, jz = 0.0;
+        for (let q = 0; q < sIdxs.length; q++) {{
+          const sj = stageJac[sIdxs[q]];
+          if (sj) {{
+            jx += sj[0];
+            jy += sj[1];
+            jz += sj[2];
+          }}
+        }}
+        jacCols.push([jx, jy, jz]);
+        unlockedDofs.push(dof);
+      }}
+    }} else {{
+      for (let m = 0; m < axesSpec.length; m++) {{
+        if (axesSpec[m].decomp_fixed === true) continue;
+        jacCols.push(stageJac[m]);
+        unlockedDofs.push({{ dofIndex: m, stage_indices: [m] }});
+      }}
+    }}
+    return {{ R, jacCols, unlockedDofs }};
   }}
 
   function solveSmallDampedLS(Jcols, rhs, lambdaDamp) {{
@@ -16259,26 +16387,30 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return x;
   }}
 
-  function decomposeGoniometerAnglesJS(Rtarget, axesSpec, zeroOffsetsDeg) {{
-    const nStages = axesSpec.length;
-    const base = axesSpec.map(ax => (Number.isFinite(Number(ax.fixed_angle_deg)) ? Number(ax.fixed_angle_deg) : 0.0));
-    const edIdx = [];
-    for (let m = 0; m < nStages; m++) {{
-      if (axesSpec[m].editable !== false) edIdx.push(m);
-    }}
-    if (edIdx.length === 0) return base;
+  function decomposeGoniometerAnglesJS(Rtarget, axesSpec, zeroOffsetsDeg, dofsSpec = null) {{
+    const base = axesSpec.map(ax => (
+      Number.isFinite(Number(ax.default_angle_deg)) ? Number(ax.default_angle_deg) : 0.0
+    ));
+    const freeDofs = Array.isArray(dofsSpec) && dofsSpec.length > 0
+      ? dofsSpec.filter(d => d.stage_indices.length === 1 && !axesSpec[d.stage_indices[0]].coupled_tag)
+      : axesSpec.map((_, m) => ({{ dofIndex: m, stage_indices: [m] }}));
+    if (freeDofs.length === 0) return base;
+    const decompLocks = Array.isArray(dofsSpec) && dofsSpec.length > 0
+      ? dofsSpec.map(d => !(d.stage_indices.length === 1 && !axesSpec[d.stage_indices[0]].coupled_tag))
+      : null;
     const seeds = [base.slice()];
-    if (edIdx.length >= 2) {{
-      const mid = edIdx[Math.min(1, edIdx.length - 1)];
+    if (freeDofs.length >= 2) {{
+      const midStage = freeDofs[Math.min(1, freeDofs.length - 1)].stage_indices[0];
       [35.0, -35.0, 90.0, -90.0, 145.0].forEach(v => {{
         const s = base.slice();
-        s[mid] = v;
+        s[midStage] = v;
         seeds.push(s);
       }});
     }} else {{
+      const firstStage = freeDofs[0].stage_indices[0];
       [90.0, -90.0, 180.0].forEach(v => {{
         const s = base.slice();
-        s[edIdx[0]] = v;
+        s[firstStage] = v;
         seeds.push(s);
       }});
     }}
@@ -16287,20 +16419,28 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     for (let si = 0; si < seeds.length; si++) {{
       const cur = seeds[si].slice();
       for (let it = 0; it < 28; it++) {{
-        const {{ R, jacCols, editableIdx }} = evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, cur);
+        const {{ R, jacCols, unlockedDofs }} = evalGonioChainAndJacobian(
+          axesSpec, zeroOffsetsDeg, cur, dofsSpec, decompLocks
+        );
         const wErr = so3LogVec(mat3Mul(Rtarget, mat3T(R)));
         const errNorm = vecNorm(wErr);
         if (errNorm < 1e-9) break;
         const dRad = solveSmallDampedLS(jacCols, wErr, 1e-3);
         let stepMax = 0.0;
-        for (let k = 0; k < editableIdx.length; k++) {{
+        for (let k = 0; k < unlockedDofs.length; k++) {{
           const stepDeg = Math.max(-35.0, Math.min(35.0, (dRad[k] || 0.0) * 180.0 / Math.PI));
-          cur[editableIdx[k]] += stepDeg;
+          for (const mIdx of unlockedDofs[k].stage_indices) {{
+            cur[mIdx] += stepDeg;
+          }}
           if (Math.abs(stepDeg) > stepMax) stepMax = Math.abs(stepDeg);
         }}
         if (stepMax < 1e-7) break;
       }}
-      for (let k = 0; k < edIdx.length; k++) cur[edIdx[k]] = wrapAngleDeg180(cur[edIdx[k]]);
+      for (let k = 0; k < freeDofs.length; k++) {{
+        const m0 = freeDofs[k].stage_indices[0];
+        const w = wrapAngleDeg180(cur[m0]);
+        for (const mIdx of freeDofs[k].stage_indices) cur[mIdx] = w;
+      }}
       const {{ R: Rf }} = evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, cur);
       const eF = vecNorm(so3LogVec(mat3Mul(Rtarget, mat3T(Rf))));
       if (eF < bestErr - 1e-7) {{
@@ -16312,46 +16452,116 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return bestAngles;
   }}
 
+  const _JS_GONIO_SYMBOL_MAP = {{
+    omega: "ω",
+    chi: "χ",
+    phi: "φ",
+    kappa: "κ",
+    alpha: "α",
+    theta: "θ",
+    twotheta: "2θ",
+  }};
+
   function normalizeGonioSpecDoc(doc) {{
     if (!doc || !Array.isArray(doc.axes) || doc.axes.length === 0) return null;
     const names = Array.isArray(doc.names) ? doc.names : [];
     const symbols = Array.isArray(doc.symbols) ? doc.symbols : [];
     const shortNames = Array.isArray(doc.short_names) ? doc.short_names : [];
-    const editableArr = Array.isArray(doc.editable) ? doc.editable : [];
     const baseAngles = Array.isArray(doc.base_angles_deg)
       ? doc.base_angles_deg
       : (Array.isArray(doc.angles_deg) ? doc.angles_deg : (Array.isArray(doc.default_angles_deg) ? doc.default_angles_deg : []));
     return doc.axes.map((ax, i) => {{
       if (ax && !Array.isArray(ax) && typeof ax === "object") {{
+        const rawNm = String(ax.name || names[i] || `axis_${{i}}`);
+        const tailNm = rawNm.split(":").pop().trim() || `ax${{i + 1}}`;
+        const baseNm = tailNm.split("#")[0].trim() || `ax${{i + 1}}`;
+        const sym = String(ax.short_label || symbols[i] || shortNames[i] || _JS_GONIO_SYMBOL_MAP[baseNm.toLowerCase()] || baseNm);
+        const defAng = ax.fixed_angle_deg !== null && ax.fixed_angle_deg !== undefined && Number.isFinite(Number(ax.fixed_angle_deg))
+          ? Number(ax.fixed_angle_deg)
+          : (baseAngles.length > i && Number.isFinite(Number(baseAngles[i]))
+            ? Number(baseAngles[i])
+            : (baseNm.toLowerCase() === "alpha" ? 45.0 : 0.0));
         return {{
           index: i,
-          name: String(ax.name || names[i] || `axis_${{i}}`),
-          short_label: String(ax.short_label || symbols[i] || shortNames[i] || ax.name || `ax${{i}}`),
+          name: rawNm,
+          base_name: baseNm,
+          short_label: sym,
           axis: vecUnit(Array.isArray(ax.axis) && ax.axis.length >= 3 ? ax.axis.slice(0, 3).map(Number) : [0, 1, 0]),
           sense: Number(ax.sense) < 0 ? -1 : 1,
-          editable: ax.editable !== false,
-          fixed_angle_deg: ax.fixed_angle_deg !== null && ax.fixed_angle_deg !== undefined && Number.isFinite(Number(ax.fixed_angle_deg))
-            ? Number(ax.fixed_angle_deg)
-            : null,
+          coupled_tag: rawNm.includes("#"),
+          default_angle_deg: defAng,
         }};
       }}
       const row = Array.isArray(ax) ? ax : [0, 1, 0, 1];
-      const nm = String(names[i] || `axis_${{i}}`);
-      const sh = String(symbols[i] || shortNames[i] || nm);
-      const isEd = editableArr.length > i ? Boolean(editableArr[i]) : !nm.includes("#");
+      const rawNm = String(names[i] || `axis_${{i}}`);
+      const tailNm = rawNm.split(":").pop().trim() || `ax${{i + 1}}`;
+      const baseNm = String(shortNames[i] || tailNm.split("#")[0].trim() || `ax${{i + 1}}`);
+      const sh = String(symbols[i] || _JS_GONIO_SYMBOL_MAP[baseNm.toLowerCase()] || baseNm);
       const defAng = baseAngles.length > i && Number.isFinite(Number(baseAngles[i]))
         ? Number(baseAngles[i])
-        : (!isEd && nm.toLowerCase().includes("alpha") ? 45.0 : 0.0);
+        : (baseNm.toLowerCase() === "alpha" ? 45.0 : 0.0);
       return {{
         index: i,
-        name: nm,
+        name: rawNm,
+        base_name: baseNm,
         short_label: sh,
         axis: vecUnit([Number(row[0]) || 0.0, Number(row[1]) || 0.0, Number(row[2]) || 0.0]),
         sense: row.length >= 4 && Number(row[3]) < 0 ? -1 : 1,
-        editable: isEd,
-        fixed_angle_deg: isEd ? null : defAng,
+        coupled_tag: rawNm.includes("#"),
+        default_angle_deg: defAng,
       }};
     }});
+  }}
+
+  function buildGonioDofsJS(axes, rawDoc) {{
+    if (rawDoc && Array.isArray(rawDoc.dofs) && rawDoc.dofs.length > 0) {{
+      return rawDoc.dofs.map((d, dIdx) => {{
+        const sIdxs = Array.isArray(d.stage_indices) && d.stage_indices.length > 0
+          ? d.stage_indices.map(v => Number(v) | 0).filter(v => v >= 0 && v < axes.length)
+          : [Math.min(dIdx, axes.length - 1)];
+        const ax0 = axes[sIdxs[0]] || axes[0];
+        const baseNm = String(d.name || ax0.base_name || ax0.name || `ax${{dIdx + 1}}`);
+        return {{
+          dofIndex: dIdx,
+          key: String(d.key || baseNm.toLowerCase()),
+          name: baseNm,
+          short_label: String(d.short_label || ax0.short_label || baseNm),
+          stage_indices: sIdxs,
+        }};
+      }});
+    }}
+    const dofs = [];
+    const byKey = Object.create(null);
+    for (let i = 0; i < axes.length; i++) {{
+      const ax = axes[i];
+      const baseNm = String(ax.base_name || ax.name || `ax${{i + 1}}`);
+      const keyNorm = baseNm.trim().toLowerCase() || `ax${{i + 1}}`;
+      const existing = byKey[keyNorm];
+      let canCouple = false;
+      if (existing) {{
+        const i0 = existing.stage_indices[0];
+        if (ax.coupled_tag || axes[i0].coupled_tag) {{
+          canCouple = true;
+        }} else {{
+          canCouple = Math.abs((Number(ax.default_angle_deg) || 0.0) - (Number(axes[i0].default_angle_deg) || 0.0)) <= 1e-2;
+        }}
+      }}
+      if (existing && canCouple) {{
+        existing.stage_indices.push(i);
+      }} else {{
+        const uKey = byKey[keyNorm] ? `${{keyNorm}}_${{i}}` : keyNorm;
+        const entry = {{
+          dofIndex: dofs.length,
+          key: uKey,
+          name: baseNm,
+          short_label: String(ax.short_label || baseNm),
+          stage_indices: [i],
+        }};
+        byKey[uKey] = entry;
+        dofs.push(entry);
+      }}
+    }}
+    return dofs;
   }}
 
   function getGoniometerKinematics() {{
@@ -16364,6 +16574,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       return _virtGonioKinCache;
     }}
     let axes = normalizeGonioSpecDoc(rawKin);
+    let sourceDoc = rawKin;
     let zeroOffsetsDeg = [];
     if (axes) {{
       zeroOffsetsDeg = Array.isArray(rawKin.zero_offsets_deg)
@@ -16375,17 +16586,19 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         Object.keys(INSTRUMENT_GONIOMETERS).forEach(k => {{ upperMap[k.toUpperCase()] = INSTRUMENT_GONIOMETERS[k]; }});
       }}
       const instDoc = (INSTRUMENT_GONIOMETERS && INSTRUMENT_GONIOMETERS[instKey]) || upperMap[instKey.toUpperCase()] || null;
+      sourceDoc = instDoc;
       axes = normalizeGonioSpecDoc(instDoc);
       if (!axes) {{
         axes = [
-          {{ index: 0, name: "omega", short_label: "ω", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null }},
-          {{ index: 1, name: "chi", short_label: "χ", axis: [0, 0, 1], sense: 1, editable: true, fixed_angle_deg: null }},
-          {{ index: 2, name: "phi", short_label: "φ", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null }},
+          {{ index: 0, name: "omega", base_name: "omega", short_label: "ω", axis: [0, 1, 0], sense: 1, coupled_tag: false, default_angle_deg: 0.0 }},
+          {{ index: 1, name: "chi", base_name: "chi", short_label: "χ", axis: [0, 0, 1], sense: 1, coupled_tag: false, default_angle_deg: 0.0 }},
+          {{ index: 2, name: "phi", base_name: "phi", short_label: "φ", axis: [0, 1, 0], sense: 1, coupled_tag: false, default_angle_deg: 0.0 }},
         ];
       }}
       zeroOffsetsDeg = new Array(axes.length).fill(0.0);
     }}
     while (zeroOffsetsDeg.length < axes.length) zeroOffsetsDeg.push(0.0);
+    const dofs = buildGonioDofsJS(axes, sourceDoc);
     const rawBaseAngles = rawKin && (Array.isArray(rawKin.base_angles_deg) ? rawKin.base_angles_deg : rawKin.angles_deg);
     const anglesPerRun = (rawKin && rawKin.angles_per_run && typeof rawKin.angles_per_run === "object")
       ? rawKin.angles_per_run
@@ -16394,6 +16607,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       _rawRef: rawKin,
       instrument: instKey,
       axes,
+      dofs,
       zero_offsets_deg: zeroOffsetsDeg,
       angles_deg: (Array.isArray(rawBaseAngles) && rawBaseAngles.length === axes.length)
         ? rawBaseAngles.map(Number)
@@ -16404,6 +16618,67 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return _virtGonioKinCache;
   }}
 
+  function getGonioAxisLocks() {{
+    const kin = getGoniometerKinematics();
+    const nDofs = kin.dofs.length;
+    const schemaKey = `${{kin.instrument}}|${{kin.dofs.map(d => d.key).join(",")}}`;
+    if (typeof state === "undefined") return new Array(nDofs).fill(true);
+    if (
+      !Array.isArray(state.gonioAxisLocks) ||
+      state.gonioAxisLocks.length !== nDofs ||
+      _virtGonioLocksSchemaKey !== schemaKey
+    ) {{
+      _virtGonioLocksSchemaKey = schemaKey;
+      state.gonioAxisLocks = new Array(nDofs).fill(true);
+    }}
+    state.goniometerLocked = state.gonioAxisLocks.every(Boolean);
+    return state.gonioAxisLocks;
+  }}
+
+  function setGonioAxisLocked(dofIndex, locked) {{
+    const kin = getGoniometerKinematics();
+    const locks = getGonioAxisLocks();
+    if (dofIndex < 0 || dofIndex >= locks.length) return false;
+    syncVirtualGonioFromFrame(false);
+    locks[dofIndex] = Boolean(locked);
+    state.goniometerLocked = locks.every(Boolean);
+    repredictPeaksDynamic({{ virtualGonioDrag: false }});
+    _wulffPoolCache.sig = "";
+    _wulffLodCache.sig = "";
+    _lastWulffRenderSig = "";
+    _lastDetRenderSig = "";
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.invalidate3D === "function") {{
+      nodalCtrl.invalidate3D();
+    }}
+    updateHUD();
+    renderZoneList();
+    renderDetector();
+    renderStereoInset(true);
+    const unlockedNames = kin.dofs.filter((_, idx) => !locks[idx]).map(d => d.short_label);
+    const lockedNames = kin.dofs.filter((_, idx) => locks[idx]).map(d => d.short_label);
+    if (unlockedNames.length > 0) {{
+      const lockedNote = lockedNames.length > 0 ? ` (locked: ${{lockedNames.join(", ")}})` : "";
+      setStatusLine(
+        `[GONIO UNLOCKED: ${{unlockedNames.join(", ")}}]`,
+        `Sweeping along <strong>${{unlockedNames.join(", ")}}</strong>${{lockedNote}} • Drag 3D / Wulff or edit unlocked angles (<strong>Alt+Drag</strong> orbits camera)`
+      );
+    }} else {{
+      setStatusLine(
+        "[GONIO ALL LOCKED]",
+        isVirtualGonioMatrixOffset()
+          ? `All axes locked at planned orientation <strong>${{formatVirtualGonioSummary()}}</strong> (click reset to restore frame)`
+          : `All goniometer axes locked to frame orientation <strong>${{formatVirtualGonioSummary()}}</strong>`
+      );
+    }}
+    return true;
+  }}
+
+  function toggleGonioAxisLock(dofIndex) {{
+    const locks = getGonioAxisLocks();
+    if (dofIndex < 0 || dofIndex >= locks.length) return false;
+    return setGonioAxisLocked(dofIndex, !locks[dofIndex]);
+  }}
+
   function getFrameGoniometerAnglesDeg() {{
     const kin = getGoniometerKinematics();
     const runIdx = (typeof state !== "undefined" && typeof state.selectedFrameIndex === "number")
@@ -16411,31 +16686,24 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
     const perRun = kin.angles_per_run && kin.angles_per_run[String(runIdx)];
     if (Array.isArray(perRun) && perRun.length === kin.axes.length) {{
-      return perRun.map((v, i) => (
-        kin.axes[i].editable === false && kin.axes[i].fixed_angle_deg !== null
-          ? kin.axes[i].fixed_angle_deg
-          : (Number(v) || 0.0)
-      ));
+      return perRun.map(v => Number(v) || 0.0);
     }}
     if (
       Array.isArray(kin.angles_deg) &&
       kin.angles_deg.length === kin.axes.length &&
       runIdx === (typeof DATA.frame_index === "number" ? DATA.frame_index : 0)
     ) {{
-      return kin.angles_deg.map((v, i) => (
-        kin.axes[i].editable === false && kin.axes[i].fixed_angle_deg !== null
-          ? kin.axes[i].fixed_angle_deg
-          : (Number(v) || 0.0)
-      ));
+      return kin.angles_deg.map(v => Number(v) || 0.0);
     }}
     const Rframe = getFrameTrueGoniometerR();
-    const decomposed = decomposeGoniometerAnglesJS(Rframe, kin.axes, kin.zero_offsets_deg);
+    const decomposed = decomposeGoniometerAnglesJS(Rframe, kin.axes, kin.zero_offsets_deg, kin.dofs);
     if (kin.angles_per_run) kin.angles_per_run[String(runIdx)] = decomposed.slice();
     return decomposed;
   }}
 
   function syncVirtualGonioFromFrame(forceReset = false) {{
     const kin = getGoniometerKinematics();
+    getGonioAxisLocks();
     const runIdx = (typeof state !== "undefined" && typeof state.selectedFrameIndex === "number")
       ? state.selectedFrameIndex
       : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
@@ -16482,7 +16750,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function isVirtualGonioPlanningActive() {{
     if (typeof state === "undefined") return false;
-    return state.goniometerLocked === false || isVirtualGonioMatrixOffset();
+    const locks = getGonioAxisLocks();
+    return locks.some(b => !b) || isVirtualGonioMatrixOffset();
   }}
 
   function formatVirtualGonioSummary(anglesDeg) {{
@@ -16491,23 +16760,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       ? anglesDeg
       : syncVirtualGonioFromFrame(false);
     const parts = [];
-    for (let i = 0; i < kin.axes.length; i++) {{
-      const ax = kin.axes[i];
-      if (ax.editable === false) continue;
-      parts.push(`${{ax.short_label}}=${{(Number(angs[i]) || 0.0).toFixed(1)}}°`);
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      const dof = kin.dofs[d];
+      const s0 = dof.stage_indices[0];
+      parts.push(`${{dof.short_label}}=${{(Number(angs[s0]) || 0.0).toFixed(1)}}°`);
     }}
     return parts.length > 0 ? parts.join(" ") : "—";
   }}
 
   // Continuous Lie-bracket gimbal-lock-breaking differential IK step in Lab space:
-  // Projects an arbitrary Lab-frame incremental rotation vector dPsiLab onto the goniometer's
-  // editable motor degrees of freedom while smoothly opening singular configurations (e.g. chi=0° or kappa=0°).
+  // Projects an arbitrary Lab-frame incremental rotation vector dPsiLab strictly onto the currently
+  // UNLOCKED goniometer degrees of freedom while keeping all locked axes invariant and smoothly
+  // opening singular configurations (e.g. chi=0° or kappa=0°) when outer/middle/inner axes are unlocked.
   function stepVirtualGoniometerByLabRotVec(dPsiLab, opts = null) {{
     const kin = getGoniometerKinematics();
+    const locks = getGonioAxisLocks();
     const curAngles = syncVirtualGonioFromFrame(false).slice();
-    const initChain = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, curAngles);
-    const edIdx = initChain.editableIdx;
-    if (edIdx.length === 0) return false;
+    const initChain = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, curAngles, kin.dofs, locks);
+    const uDofs = initChain.unlockedDofs;
+    if (uDofs.length === 0) return false;
     const psiNorm = vecNorm(dPsiLab);
     if (!(psiNorm > 1e-9)) return false;
 
@@ -16515,54 +16786,67 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const Rdes = mat3Mul(so3ExpVec(dPsiLab), Rcur);
     const work = curAngles.slice();
 
-    // Universal Lie-bracket continuous gimbal-lock escape predictor for 3-DOF goniometers:
-    // Whenever outer j0 and middle j1 are non-collinear (||j0 x j1|| > 0.15) while outer j0 and inner j2
-    // approach collinearity (s_gl = ||j0 x j2|| < 0.22), e2 = unit(j0 x j1) = d(j1)/d(theta0) is the
-    // singular direction orthogonal to span(j0, j1, j2). Counter-rotating (theta0, theta2) in the
-    // nullspace while nudging theta1 generates exact second-order rotation along j0 x j1 = e2!
-    if (edIdx.length === 3) {{
-      const j0 = initChain.jacCols[0];
-      const j1 = initChain.jacCols[1];
-      const j2 = initChain.jacCols[2];
-      const c01 = vecCross(j0, j1);
-      const n01 = vecNorm(c01);
+    // Universal Lie-bracket continuous gimbal-lock escape predictor when >= 3 DOFs are unlocked:
+    // Whenever outer j_outer and inner j_inner approach collinearity (s_gl = ||j_outer x j_inner|| < 0.22)
+    // while an intermediate unlocked DOF j_mid is non-collinear (||j_outer x j_mid|| > 0.15),
+    // counter-rotating (outer, inner) in the nullspace while nudging mid generates exact second-order
+    // rotation along unit(j_outer x j_mid) without touching any locked axis!
+    if (uDofs.length >= 3) {{
+      const iOut = 0;
+      const iIn = uDofs.length - 1;
+      const j0 = initChain.jacCols[iOut];
+      const j2 = initChain.jacCols[iIn];
+      let iMid = -1;
+      let bestN01 = 0.0;
+      let bestC01 = null;
+      for (let m = 1; m < iIn; m++) {{
+        const cand = vecCross(j0, initChain.jacCols[m]);
+        const cn = vecNorm(cand);
+        if (cn > bestN01) {{
+          bestN01 = cn;
+          bestC01 = cand;
+          iMid = m;
+        }}
+      }}
       const sGl = vecNorm(vecCross(j0, j2));
       const sThresh = 0.22;
-      if (n01 > 0.15 && sGl < sThresh) {{
-        const e2 = [c01[0] / n01, c01[1] / n01, c01[2] / n01];
+      if (iMid > 0 && bestN01 > 0.15 && sGl < sThresh && vecNorm(j0) > 0.4 && vecNorm(j2) > 0.4) {{
+        const e2 = [bestC01[0] / bestN01, bestC01[1] / bestN01, bestC01[2] / bestN01];
         const psi2 = vecDot(dPsiLab, e2);
         if (Math.abs(psi2) > 1e-6) {{
           const ratio = sGl / sThresh;
           const wGl = (1.0 - ratio * ratio) * (1.0 - ratio * ratio);
           const epsDeg = 0.25;
-          const pPlus = work.slice(); pPlus[edIdx[1]] += epsDeg;
-          const pMinus = work.slice(); pMinus[edIdx[1]] -= epsDeg;
-          const chPlus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pPlus);
-          const chMinus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pMinus);
-          const sPlus = vecNorm(vecCross(chPlus.jacCols[0], chPlus.jacCols[2]));
-          const sMinus = vecNorm(vecCross(chMinus.jacCols[0], chMinus.jacCols[2]));
+          const pPlus = work.slice();
+          for (const si of uDofs[iMid].stage_indices) pPlus[si] += epsDeg;
+          const pMinus = work.slice();
+          for (const si of uDofs[iMid].stage_indices) pMinus[si] -= epsDeg;
+          const chPlus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pPlus, kin.dofs, locks);
+          const chMinus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pMinus, kin.dofs, locks);
+          const sPlus = vecNorm(vecCross(chPlus.jacCols[iOut], chPlus.jacCols[iIn]));
+          const sMinus = vecNorm(vecCross(chMinus.jacCols[iOut], chMinus.jacCols[iIn]));
           const sOpen = sPlus >= sMinus - 1e-9 ? 1.0 : -1.0;
           const align02 = vecDot(j0, j2) >= 0.0 ? 1.0 : -1.0;
           const psiSign = psi2 >= 0.0 ? 1.0 : -1.0;
-          const dTheta1Rad = sOpen * wGl * Math.abs(psi2);
-          const dGammaRad = sOpen * psiSign * wGl * Math.min(0.085, 2.8 * Math.abs(psi2) + 0.018);
-          work[edIdx[0]] += dGammaRad * 180.0 / Math.PI;
-          work[edIdx[1]] += dTheta1Rad * 180.0 / Math.PI;
-          work[edIdx[2]] -= align02 * dGammaRad * 180.0 / Math.PI;
+          const dThetaMidDeg = (sOpen * wGl * Math.abs(psi2)) * 180.0 / Math.PI;
+          const dGammaDeg = (sOpen * psiSign * wGl * Math.min(0.085, 2.8 * Math.abs(psi2) + 0.018)) * 180.0 / Math.PI;
+          for (const si of uDofs[iOut].stage_indices) work[si] += dGammaDeg;
+          for (const si of uDofs[iMid].stage_indices) work[si] += dThetaMidDeg;
+          for (const si of uDofs[iIn].stage_indices) work[si] -= align02 * dGammaDeg;
         }}
       }}
     }}
 
-    // Trust-region damped Gauss-Newton / Levenberg-Marquardt refinement onto Rdes
+    // Trust-region damped Gauss-Newton / Levenberg-Marquardt refinement strictly over unlocked DOFs
     const maxStepRad = 0.095;
     for (let it = 0; it < 4; it++) {{
-      const ch = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, work);
+      const ch = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, work, kin.dofs, locks);
       const Rk = mat3Mul(ch.R, _virtGonioResidualR);
       const wErr = so3LogVec(mat3Mul(Rdes, mat3T(Rk)));
       if (vecNorm(wErr) < 1e-8) break;
       let sSing = 1.0;
       if (ch.jacCols.length >= 3) {{
-        sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[2]));
+        sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[ch.jacCols.length - 1]));
       }} else if (ch.jacCols.length === 2) {{
         sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[1]));
       }}
@@ -16573,8 +16857,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         if (Math.abs(dRad[k]) > maxAbs) maxAbs = Math.abs(dRad[k]);
       }}
       const scale = maxAbs > maxStepRad ? (maxStepRad / maxAbs) : 1.0;
-      for (let k = 0; k < edIdx.length; k++) {{
-        work[edIdx[k]] += (dRad[k] || 0.0) * scale * 180.0 / Math.PI;
+      for (let k = 0; k < uDofs.length; k++) {{
+        const stepDeg = (dRad[k] || 0.0) * scale * 180.0 / Math.PI;
+        for (const si of uDofs[k].stage_indices) {{
+          work[si] += stepDeg;
+        }}
       }}
       if (maxAbs * scale < 1e-7) break;
     }}
@@ -16621,11 +16908,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const kin = getGoniometerKinematics();
     syncVirtualGonioFromFrame(false);
     const RgOld = getActiveGoniometerR();
-    const cleaned = kin.axes.map((ax, i) => {{
-      if (ax.editable === false && ax.fixed_angle_deg !== null) return ax.fixed_angle_deg;
+    const cleaned = kin.axes.map((_, i) => {{
       const v = Number(nextAnglesDeg && nextAnglesDeg[i]);
       return Number.isFinite(v) ? v : (Number(state.gonioAnglesDeg && state.gonioAnglesDeg[i]) || 0.0);
     }});
+    // Enforce coupled stage equality within any multi-stage DOF (e.g. alpha tilt/antitilt)
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      const sIdxs = kin.dofs[d].stage_indices;
+      if (sIdxs.length > 1) {{
+        const primary = cleaned[sIdxs[0]];
+        for (let q = 1; q < sIdxs.length; q++) cleaned[sIdxs[q]] = primary;
+      }}
+    }}
     state.gonioAnglesDeg = cleaned;
     const RgNew = getActiveGoniometerR();
     if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.rebindLabFixedCenter === "function") {{
@@ -17371,7 +17665,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     wulffPitchDeg: 0.0,
     wulffZoom: 1.0,
     recip3dZoom: 1.0,
-    goniometerLocked: true,        // Locked by default; unlock to project 3D/Wulff drags & angle edits onto motor DOFs
+    goniometerLocked: true,        // True when all goniometer axes are locked; false when >= 1 axis is unlocked
+    gonioAxisLocks: null,          // Per-DOF boolean lock state (all true = locked by default)
     gonioAnglesDeg: null,          // Active virtual goniometer motor angles [deg] per kinematic stage
     stereoViewMode: "wulff",       // "wulff" | "recip3d"
     showNodalSurfacesRe: true,     // Cyan Re(Z)=0 nodal surface in 3D Reciprocal Space
@@ -21525,31 +21820,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (elZones) elZones.textContent = zonesText;
     const elGonio = document.getElementById("val-gonio");
     const gonioPill = document.getElementById("hud-gonio-pill");
-    const btnGonioLock = document.getElementById("btn-gonio-lock");
     const btnGonioReset = document.getElementById("btn-gonio-reset");
-    const isUnlocked = state.goniometerLocked === false;
+    const locks = typeof getGonioAxisLocks === "function" ? getGonioAxisLocks() : [];
+    const anyUnlocked = locks.length > 0 ? locks.some(b => !b) : (state.goniometerLocked === false);
+    state.goniometerLocked = !anyUnlocked;
     const isOffset = typeof isVirtualGonioMatrixOffset === "function" ? isVirtualGonioMatrixOffset() : false;
     const fmtVirtGonio = () => (typeof formatVirtualGonioSummary === "function" ? formatVirtualGonioSummary() : "—");
     if (gonioPill && gonioPill.classList && typeof gonioPill.classList.toggle === "function") {{
-      gonioPill.classList.toggle("unlocked", isUnlocked);
-    }}
-    if (btnGonioLock) {{
-      if (btnGonioLock.classList && typeof btnGonioLock.classList.toggle === "function") {{
-        btnGonioLock.classList.toggle("unlocked", isUnlocked);
-      }}
-      if (typeof btnGonioLock.setAttribute === "function") {{
-        btnGonioLock.setAttribute("aria-pressed", isUnlocked ? "false" : "true");
-      }}
-      btnGonioLock.textContent = isUnlocked ? "🔓" : "🔒";
-      setElementTooltip(
-        btnGonioLock,
-        isUnlocked
-          ? "Goniometer UNLOCKED (Experiment Planning Mode): Dragging 3D Reciprocal Space or Wulff Sphere projects onto goniometer motor DOFs while Ewald horns stay stationary. Click to lock."
-          : "Goniometer LOCKED to frame orientation: Click to unlock virtual goniometer planning & direct motor angle controls."
-      );
+      gonioPill.classList.toggle("unlocked", anyUnlocked);
+      gonioPill.classList.toggle("gonio-virtual-offset", isOffset);
     }}
     if (btnGonioReset && btnGonioReset.style) {{
-      btnGonioReset.style.display = (isUnlocked || isOffset) ? "inline-flex" : "none";
+      btnGonioReset.style.display = (anyUnlocked || isOffset) ? "inline-flex" : "none";
       btnGonioReset.disabled = !isOffset;
       btnGonioReset.style.opacity = isOffset ? "1" : "0.42";
     }}
@@ -21559,19 +21841,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const fIdx = typeof DATA.frame_index === "number" ? DATA.frame_index : 0;
       const curF = frames[fIdx];
       const baseSummary = (curF && curF.motor_summary) || DATA.goniometer_summary || fmtVirtGonio();
-      if (!isUnlocked && !isOffset) {{
-        gonioText = baseSummary || "—";
-        elGonio.textContent = gonioText;
-      }} else if (!isUnlocked && isOffset) {{
-        gonioText = `${{fmtVirtGonio()}} (plan)`;
-        elGonio.textContent = gonioText;
-      }} else {{
-        gonioText = fmtVirtGonio();
-        const activeFocused = typeof document !== "undefined" ? document.activeElement : null;
-        const editingInside = Boolean(activeFocused && elGonio.contains && elGonio.contains(activeFocused) && activeFocused.tagName === "INPUT");
-        if (!editingInside && typeof renderUnlockedGonioDofChips === "function") {{
-          renderUnlockedGonioDofChips(elGonio);
+      gonioText = (anyUnlocked || isOffset) ? fmtVirtGonio() : (baseSummary || fmtVirtGonio());
+      const activeFocused = typeof document !== "undefined" ? document.activeElement : null;
+      const editingInside = Boolean(activeFocused && elGonio.contains && elGonio.contains(activeFocused) && activeFocused.tagName === "INPUT");
+      if (typeof renderGonioAxisChips === "function" && typeof getGoniometerKinematics === "function") {{
+        if (!editingInside) {{
+          renderGonioAxisChips(elGonio);
         }}
+      }} else {{
+        elGonio.textContent = gonioText || "—";
       }}
     }}
     syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText }});
@@ -21579,134 +21857,248 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
   }}
 
-  function renderUnlockedGonioDofChips(container) {{
+  function createStylizedLockSvg(isLocked) {{
+    const ns = "http://www.w3.org/2000/svg";
+    const mk = (tag) => (
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(ns, tag)
+        : document.createElement(tag)
+    );
+    const svg = mk("svg");
+    svg.setAttribute("class", "gonio-lock-svg");
+    svg.setAttribute("data-lock-state", isLocked ? "locked" : "unlocked");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "10");
+    svg.setAttribute("height", "10");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    const body = mk("rect");
+    body.setAttribute("x", "3.2");
+    body.setAttribute("y", isLocked ? "7.4" : "7.8");
+    body.setAttribute("width", "9.6");
+    body.setAttribute("height", isLocked ? "6.8" : "6.4");
+    body.setAttribute("rx", "1.5");
+    body.setAttribute("stroke", "currentColor");
+    body.setAttribute("stroke-width", "1.7");
+    if (isLocked) {{
+      body.setAttribute("fill", "currentColor");
+      body.setAttribute("fill-opacity", "0.16");
+    }}
+    svg.appendChild(body);
+
+    const shackle = mk("path");
+    shackle.setAttribute("class", "gonio-lock-shackle");
+    shackle.setAttribute(
+      "d",
+      isLocked
+        ? "M5.3 7.4V5.0a2.7 2.7 0 0 1 5.4 0v2.4"
+        : "M10.7 7.8V4.2a2.7 2.7 0 0 0-5.2-1.0"
+    );
+    shackle.setAttribute("stroke", "currentColor");
+    shackle.setAttribute("stroke-width", "1.7");
+    shackle.setAttribute("stroke-linecap", "round");
+    svg.appendChild(shackle);
+
+    const keyhole = mk("circle");
+    keyhole.setAttribute("cx", "8");
+    keyhole.setAttribute("cy", isLocked ? "10.8" : "11.0");
+    keyhole.setAttribute("r", "0.95");
+    keyhole.setAttribute("fill", "currentColor");
+    svg.appendChild(keyhole);
+    return svg;
+  }}
+
+  function createStylizedChevronSvg(directionUp) {{
+    const ns = "http://www.w3.org/2000/svg";
+    const mk = (tag) => (
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(ns, tag)
+        : document.createElement(tag)
+    );
+    const svg = mk("svg");
+    svg.setAttribute("class", "gonio-step-svg");
+    svg.setAttribute("viewBox", "0 0 10 6");
+    svg.setAttribute("width", "8");
+    svg.setAttribute("height", "6");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const poly = mk("polyline");
+    poly.setAttribute("points", directionUp ? "1.5,4.8 5,1.2 8.5,4.8" : "1.5,1.2 5,4.8 8.5,1.2");
+    poly.setAttribute("stroke", "currentColor");
+    poly.setAttribute("stroke-width", "1.65");
+    poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(poly);
+    return svg;
+  }}
+
+  function renderGonioAxisChips(container) {{
     if (!container || typeof document === "undefined") return;
     const kin = getGoniometerKinematics();
     const angs = syncVirtualGonioFromFrame(false);
+    const locks = getGonioAxisLocks();
     container.innerHTML = "";
     const wrap = document.createElement("span");
     wrap.className = "gonio-dof-list";
     const stepForEvent = (ev) => (ev && ev.shiftKey ? 5.0 : (ev && ev.altKey ? 0.1 : 1.0));
-    const stepAxis = (axisIndex, deltaDeg) => {{
+    const setDofAngle = (dof, nextAngleDeg) => {{
       const cur = syncVirtualGonioFromFrame(false).slice();
-      cur[axisIndex] = (Number(cur[axisIndex]) || 0.0) + deltaDeg;
+      for (const si of dof.stage_indices) cur[si] = nextAngleDeg;
       applyGoniometerAngleChange(cur, {{ dragging: false }});
     }};
-    for (let i = 0; i < kin.axes.length; i++) {{
-      const ax = kin.axes[i];
-      if (ax.editable === false) continue;
+    const stepDof = (dof, deltaDeg) => {{
+      const cur = syncVirtualGonioFromFrame(false);
+      const baseV = Number(cur[dof.stage_indices[0]]) || 0.0;
+      setDofAngle(dof, baseV + deltaDeg);
+    }};
+
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      const dof = kin.dofs[d];
+      const isLocked = Boolean(locks[d]);
+      const curDeg = Number(angs[dof.stage_indices[0]]) || 0.0;
       const chip = document.createElement("span");
-      chip.className = "gonio-dof-chip";
-      chip.dataset.axisIndex = String(i);
-      chip.dataset.axisName = ax.name;
+      chip.className = `gonio-dof-chip ${{isLocked ? "locked" : "unlocked"}}`;
+      chip.dataset.dofIndex = String(d);
+      chip.dataset.axisName = dof.name;
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = `gonio-axis-lock-btn ${{isLocked ? "locked" : "unlocked"}}`;
+      lockBtn.setAttribute("aria-pressed", isLocked ? "true" : "false");
+      lockBtn.setAttribute("aria-label", `${{isLocked ? "Unlock" : "Lock"}} ${{dof.name}} (${{dof.short_label}})`);
       setElementTooltip(
-        chip,
-        `${{ax.name}} (${{ax.short_label}}): Click angle to enter degrees, ▲/▼ or scroll wheel to step (±1°, Shift ±5°, Alt ±0.1°). Unrestricted 360° range.`
+        lockBtn,
+        isLocked
+          ? `${{dof.name}} (${{dof.short_label}}) LOCKED at ${{curDeg.toFixed(1)}}°: Click to unlock sweeping & angle editing along ${{dof.short_label}}`
+          : `${{dof.name}} (${{dof.short_label}}) UNLOCKED: Dragging 3D / Wulff sweeps ${{dof.short_label}}; click to re-lock ${{dof.short_label}}`
       );
+      lockBtn.appendChild(createStylizedLockSvg(isLocked));
+      lockBtn.addEventListener("click", (lev) => {{
+        lev.stopPropagation();
+        toggleGonioAxisLock(d);
+      }});
+      chip.appendChild(lockBtn);
 
       const nameEl = document.createElement("span");
       nameEl.className = "gonio-dof-name";
-      nameEl.textContent = ax.short_label;
+      nameEl.textContent = dof.short_label;
       chip.appendChild(nameEl);
 
       const valBtn = document.createElement("span");
       valBtn.className = "gonio-dof-val";
-      valBtn.tabIndex = 0;
-      valBtn.textContent = `${{(Number(angs[i]) || 0.0).toFixed(1)}}°`;
+      valBtn.textContent = `${{curDeg.toFixed(1)}}°`;
 
-      const openInlineEditor = () => {{
-        const inp = document.createElement("input");
-        inp.type = "text";
-        inp.inputMode = "decimal";
-        inp.className = "gonio-dof-input";
-        inp.value = (Number(syncVirtualGonioFromFrame(false)[i]) || 0.0).toFixed(2);
-        let finished = false;
-        const commit = (applyVal) => {{
-          if (finished) return;
-          finished = true;
-          if (applyVal) {{
-            const parsed = parseFloat(String(inp.value).replace(/°/g, "").trim());
-            if (Number.isFinite(parsed)) {{
-              const next = syncVirtualGonioFromFrame(false).slice();
-              next[i] = parsed;
-              applyGoniometerAngleChange(next, {{ dragging: false }});
-              return;
+      if (isLocked) {{
+        setElementTooltip(
+          chip,
+          `${{dof.name}} (${{dof.short_label}}) = ${{curDeg.toFixed(1)}}° (locked) — click the lock icon on ${{dof.short_label}} to sweep or edit this axis`
+        );
+        chip.appendChild(valBtn);
+      }} else {{
+        valBtn.tabIndex = 0;
+        setElementTooltip(
+          chip,
+          `${{dof.name}} (${{dof.short_label}}) UNLOCKED: Click angle to type degrees, use chevrons / arrow keys / scroll wheel to step (±1°, Shift ±5°, Alt ±0.1°). Unrestricted 360° range.`
+        );
+        const openInlineEditor = () => {{
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.inputMode = "decimal";
+          inp.className = "gonio-dof-input";
+          inp.value = (Number(syncVirtualGonioFromFrame(false)[dof.stage_indices[0]]) || 0.0).toFixed(2);
+          let finished = false;
+          const commit = (applyVal) => {{
+            if (finished) return;
+            finished = true;
+            if (typeof inp.blur === "function" && typeof document !== "undefined" && document.activeElement === inp) {{
+              inp.blur();
             }}
-          }}
-          updateHUD();
+            if (applyVal) {{
+              const parsed = parseFloat(String(inp.value).replace(/°/g, "").trim());
+              if (Number.isFinite(parsed)) {{
+                setDofAngle(dof, parsed);
+                renderGonioAxisChips(container);
+                return;
+              }}
+            }}
+            renderGonioAxisChips(container);
+          }};
+          inp.addEventListener("keydown", (kev) => {{
+            kev.stopPropagation();
+            if (kev.key === "Enter") {{
+              kev.preventDefault();
+              commit(true);
+            }} else if (kev.key === "Escape") {{
+              kev.preventDefault();
+              commit(false);
+            }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
+              kev.preventDefault();
+              const sgn = kev.key === "ArrowUp" ? 1.0 : -1.0;
+              const step = stepForEvent(kev) * sgn;
+              const curVal = parseFloat(String(inp.value).replace(/°/g, "").trim());
+              const baseV = Number.isFinite(curVal)
+                ? curVal
+                : (Number(syncVirtualGonioFromFrame(false)[dof.stage_indices[0]]) || 0.0);
+              const nextV = baseV + step;
+              inp.value = nextV.toFixed(2);
+              setDofAngle(dof, nextV);
+            }}
+          }});
+          inp.addEventListener("blur", () => commit(true));
+          valBtn.replaceWith(inp);
+          inp.focus();
+          if (typeof inp.select === "function") inp.select();
         }};
-        inp.addEventListener("keydown", (kev) => {{
-          kev.stopPropagation();
-          if (kev.key === "Enter") {{
+
+        valBtn.addEventListener("click", (cev) => {{
+          cev.stopPropagation();
+          openInlineEditor();
+        }});
+        valBtn.addEventListener("keydown", (kev) => {{
+          if (kev.key === "Enter" || kev.key === " ") {{
             kev.preventDefault();
-            commit(true);
-          }} else if (kev.key === "Escape") {{
-            kev.preventDefault();
-            commit(false);
+            kev.stopPropagation();
+            openInlineEditor();
           }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
             kev.preventDefault();
-            const sgn = kev.key === "ArrowUp" ? 1.0 : -1.0;
-            const step = stepForEvent(kev) * sgn;
-            const curVal = parseFloat(String(inp.value).replace(/°/g, "").trim());
-            const baseV = Number.isFinite(curVal) ? curVal : (Number(syncVirtualGonioFromFrame(false)[i]) || 0.0);
-            const nextV = baseV + step;
-            inp.value = nextV.toFixed(2);
-            const nextArr = syncVirtualGonioFromFrame(false).slice();
-            nextArr[i] = nextV;
-            applyGoniometerAngleChange(nextArr, {{ dragging: false }});
+            kev.stopPropagation();
+            stepDof(dof, (kev.key === "ArrowUp" ? 1.0 : -1.0) * stepForEvent(kev));
           }}
         }});
-        inp.addEventListener("blur", () => commit(true));
-        valBtn.replaceWith(inp);
-        inp.focus();
-        if (typeof inp.select === "function") inp.select();
-      }};
+        chip.appendChild(valBtn);
 
-      valBtn.addEventListener("click", (cev) => {{
-        cev.stopPropagation();
-        openInlineEditor();
-      }});
-      valBtn.addEventListener("keydown", (kev) => {{
-        if (kev.key === "Enter" || kev.key === " ") {{
-          kev.preventDefault();
-          kev.stopPropagation();
-          openInlineEditor();
-        }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
-          kev.preventDefault();
-          kev.stopPropagation();
-          stepAxis(i, (kev.key === "ArrowUp" ? 1.0 : -1.0) * stepForEvent(kev));
-        }}
-      }});
-      chip.appendChild(valBtn);
+        const stepCol = document.createElement("span");
+        stepCol.className = "gonio-step-col";
+        const btnUp = document.createElement("button");
+        btnUp.type = "button";
+        btnUp.className = "gonio-step-btn gonio-step-up";
+        btnUp.setAttribute("aria-label", `Increase ${{dof.short_label}}`);
+        btnUp.appendChild(createStylizedChevronSvg(true));
+        btnUp.addEventListener("click", (uev) => {{
+          uev.stopPropagation();
+          stepDof(dof, stepForEvent(uev));
+        }});
+        const btnDown = document.createElement("button");
+        btnDown.type = "button";
+        btnDown.className = "gonio-step-btn gonio-step-down";
+        btnDown.setAttribute("aria-label", `Decrease ${{dof.short_label}}`);
+        btnDown.appendChild(createStylizedChevronSvg(false));
+        btnDown.addEventListener("click", (dev) => {{
+          dev.stopPropagation();
+          stepDof(dof, -stepForEvent(dev));
+        }});
+        stepCol.appendChild(btnUp);
+        stepCol.appendChild(btnDown);
+        chip.appendChild(stepCol);
 
-      const stepCol = document.createElement("span");
-      stepCol.className = "gonio-step-col";
-      const btnUp = document.createElement("button");
-      btnUp.type = "button";
-      btnUp.className = "gonio-step-btn gonio-step-up";
-      btnUp.textContent = "▲";
-      btnUp.addEventListener("click", (uev) => {{
-        uev.stopPropagation();
-        stepAxis(i, stepForEvent(uev));
-      }});
-      const btnDown = document.createElement("button");
-      btnDown.type = "button";
-      btnDown.className = "gonio-step-btn gonio-step-down";
-      btnDown.textContent = "▼";
-      btnDown.addEventListener("click", (dev) => {{
-        dev.stopPropagation();
-        stepAxis(i, -stepForEvent(dev));
-      }});
-      stepCol.appendChild(btnUp);
-      stepCol.appendChild(btnDown);
-      chip.appendChild(stepCol);
-
-      chip.addEventListener("wheel", (wev) => {{
-        wev.preventDefault();
-        wev.stopPropagation();
-        const dir = wev.deltaY < 0 ? 1.0 : -1.0;
-        stepAxis(i, dir * stepForEvent(wev));
-      }}, {{ passive: false }});
+        chip.addEventListener("wheel", (wev) => {{
+          wev.preventDefault();
+          wev.stopPropagation();
+          const dir = wev.deltaY < 0 ? 1.0 : -1.0;
+          stepDof(dof, dir * stepForEvent(wev));
+        }}, {{ passive: false }});
+      }}
 
       wrap.appendChild(chip);
     }}
@@ -34592,38 +34984,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? state.selectedFrameIndex
         : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
       selectFrame(cur + 1);
-    }});
-  }}
-
-  const btnGonioLockEl = document.getElementById("btn-gonio-lock");
-  if (btnGonioLockEl) {{
-    btnGonioLockEl.addEventListener("click", (ev) => {{
-      ev.stopPropagation();
-      syncVirtualGonioFromFrame(false);
-      state.goniometerLocked = !state.goniometerLocked;
-      repredictPeaksDynamic({{ virtualGonioDrag: false }});
-      _wulffPoolCache.sig = "";
-      _wulffLodCache.sig = "";
-      _lastWulffRenderSig = "";
-      _lastDetRenderSig = "";
-      if (nodalCtrl && typeof nodalCtrl.invalidate3D === "function") nodalCtrl.invalidate3D();
-      updateHUD();
-      renderZoneList();
-      renderDetector();
-      renderStereoInset(true);
-      if (!state.goniometerLocked) {{
-        setStatusLine(
-          "[GONIO PLANNING UNLOCKED]",
-          `Drag 3D Reciprocal Space / Wulff Sphere or step/click angles (${{formatVirtualGonioSummary()}}) • Ewald horns stay stationary; Hold <strong>Alt+Drag</strong> to orbit camera`
-        );
-      }} else {{
-        setStatusLine(
-          "[GONIO LOCKED]",
-          isVirtualGonioMatrixOffset()
-            ? `Locked at planned orientation <strong>${{formatVirtualGonioSummary()}}</strong> (click ↺ to reset to frame)`
-            : `Locked to frame orientation <strong>${{formatVirtualGonioSummary()}}</strong>`
-        );
-      }}
     }});
   }}
 

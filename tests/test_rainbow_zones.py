@@ -14055,14 +14055,16 @@ console.log(JSON.stringify({
 
 
 def test_goniometer_kinematics_payload_and_instrument_specs(tmp_path):
-    """Verify Python goniometer kinematics decomposition, coupled # stages, and HDF5 extraction."""
+    """Verify Python goniometer kinematics decomposition, coupled DOF grouping, and HDF5 extraction."""
     import h5py
     import numpy as np
     from scipy.spatial.transform import Rotation
 
     from subhkl.viz.rainbow_zones import (
+        _build_goniometer_dofs_spec,
         _build_goniometer_kinematics_payload,
         _build_instrument_goniometers_json,
+        _short_gonio_axis_label,
         build_rainbow_zone_payload,
     )
 
@@ -14071,14 +14073,33 @@ def test_goniometer_kinematics_payload_and_instrument_specs(tmp_path):
     assert "CG4D" in inst_gonios
     assert "SNAP" in inst_gonios
 
-    # CG4D has 5 stages: omega (editable), alpha#tilt (fixed 45°), kappa (editable), alpha#antitilt (fixed 45°), phi (editable)
+    # CG4D has 5 stages grouped into 4 independent DOFs: omega, alpha (coupled [1, 3] at 45°), kappa, phi
     cg4d_spec = inst_gonios["CG4D"]
     assert len(cg4d_spec["names"]) == 5
-    assert cg4d_spec["editable"] == [True, False, True, False, True]
+    assert [d["stage_indices"] for d in cg4d_spec["dofs"]] == [[0], [1, 3], [2], [4]]
+    assert [d["short_label"] for d in cg4d_spec["dofs"]] == ["ω", "α", "κ", "φ"]
     assert np.isclose(cg4d_spec["default_angles_deg"][1], 45.0)
     assert np.isclose(cg4d_spec["default_angles_deg"][3], 45.0)
 
-    # SNAP has 1 editable stage (omega) -> decomposing R_frame = R_omega(38°) @ R_mount recovers omega ≈ 38° cleanly!
+    # Also verify solve.h5 / merged.h5 stripped names (no #tilt/#antitilt flag!) group coupled alpha=45° cleanly
+    solve_names = [
+        "CG4D:Mot:omega",
+        "CG4D:Mot:alpha",
+        "CG4D:Mot:kappa",
+        "CG4D:Mot:alpha",
+        "CG4D:Mot:phi",
+    ]
+    solve_labels = [_short_gonio_axis_label(nm, i) for i, nm in enumerate(solve_names)]
+    solve_h5_dofs = _build_goniometer_dofs_spec(
+        solve_names,
+        [x[0] for x in solve_labels],
+        [x[1] for x in solve_labels],
+        np.array([0.0, 45.0, 0.0, 45.0, 70.0]),
+    )
+    assert [d["stage_indices"] for d in solve_h5_dofs] == [[0], [1, 3], [2], [4]]
+    assert [d["short_label"] for d in solve_h5_dofs] == ["ω", "α", "κ", "φ"]
+
+    # SNAP has 1 DOF (omega) -> decomposing R_frame = R_omega(38°) @ R_mount recovers omega ≈ 38° cleanly!
     R_mount = Rotation.from_euler("xz", [7.5, -4.2], degrees=True).as_matrix()
     R_snap_true = (
         Rotation.from_rotvec(np.deg2rad(38.0) * np.array([0.0, 1.0, 0.0])).as_matrix()
@@ -14094,7 +14115,7 @@ def test_goniometer_kinematics_payload_and_instrument_specs(tmp_path):
         R_per_run_all={0: R_snap_true},
         active_frame=0,
     )
-    assert snap_kin["editable"] == [True]
+    assert len(snap_kin["dofs"]) == 1
     assert abs(snap_kin["base_angles_deg"][0] - 38.0) < 1.5
 
     # End-to-end HDF5 payload extraction with explicit goniometer/axes + angles across 2 runs
@@ -14142,6 +14163,7 @@ def test_goniometer_kinematics_payload_and_instrument_specs(tmp_path):
     pl = build_rainbow_zone_payload(replay_h5=str(h5_path), frame_index=1)
     gk = pl["goniometer_kinematics"]
     assert gk["names"] == ["omega", "chi", "phi"]
+    assert [d["short_label"] for d in gk["dofs"]] == ["ω", "χ", "φ"]
     assert np.allclose(gk["base_angles_deg"], ang_r1, atol=1e-4)
     assert np.allclose(gk["angles_per_run"]["0"], ang_r0, atol=1e-4)
     assert np.allclose(gk["angles_per_run"]["1"], ang_r1, atol=1e-4)

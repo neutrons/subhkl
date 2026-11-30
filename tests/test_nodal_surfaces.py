@@ -2641,8 +2641,9 @@ def test_virtual_goniometer_planning_gimbal_lock_horns_and_image_warp(tmp_path: 
         }
     )
     html = render_rainbow_html(payload)
-    assert 'id="btn-gonio-lock"' in html
+    assert 'id="btn-gonio-lock"' not in html
     assert 'id="btn-gonio-reset"' in html
+    assert "🔒" not in html and "🔓" not in html
 
     inline_js = re.findall(r"<script>([\s\S]*?)</script>", html)[-1]
     idx_close = inline_js.rfind("})();")
@@ -2653,6 +2654,7 @@ def test_virtual_goniometer_planning_gimbal_lock_horns_and_image_warp(tmp_path: 
 globalThis.__rzGonio = {
   DATA, PANELS, PEAKS, bankCanvases, state, nodalCtrl,
   getActiveGoniometerR, getFrameTrueGoniometerR, evalVirtualGoniometerR,
+  getGonioAxisLocks, setGonioAxisLocked, toggleGonioAxisLock,
   applyGoniometerAngleChange, stepVirtualGoniometerByLabRotVec,
   resetVirtualGoniometerToFrame, syncVirtualGonioFromFrame,
   getLabEwaldHorns, buildWarpedPanelScreenGrid, detToScreen,
@@ -2786,14 +2788,20 @@ function makeEl(idOrTag) {
     get() { return _txt; },
     set(v) {
       _txt = String(v ?? "");
-      if (_txt === "") el.children = [];
+      if (_txt === "") {
+        for (const c of el.children) c.parentElement = null;
+        el.children = [];
+      }
     }
   });
   Object.defineProperty(el, "innerHTML", {
     get() { return _html; },
     set(v) {
       _html = String(v ?? "");
-      if (_html === "") el.children = [];
+      if (_html === "") {
+        for (const c of el.children) c.parentElement = null;
+        el.children = [];
+      }
     }
   });
   return el;
@@ -2841,6 +2849,7 @@ globalThis.document = {
   baseURI: "http://localhost:8080/",
   getElementById: (id) => getEl(id),
   createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
   createTextNode: (txt) => ({ textContent: txt }),
   querySelector: () => null,
   querySelectorAll: () => [],
@@ -2854,6 +2863,7 @@ const G = globalThis.__rzGonio;
 const {
   DATA, PANELS, PEAKS, bankCanvases, state, nodalCtrl,
   getActiveGoniometerR, getFrameTrueGoniometerR, evalVirtualGoniometerR,
+  getGonioAxisLocks, setGonioAxisLocked, toggleGonioAxisLock,
   applyGoniometerAngleChange, stepVirtualGoniometerByLabRotVec,
   resetVirtualGoniometerToFrame, syncVirtualGonioFromFrame,
   getLabEwaldHorns, buildWarpedPanelScreenGrid, detToScreen,
@@ -2877,34 +2887,66 @@ DATA.goniometer_R_per_run = { "0": R_init };
 resetVirtualGoniometerToFrame();
 drainRaf();
 
-// 1. Default state: LOCKED (active by default)
+function collectTextRecursive(node) {
+  let out = String(node?.textContent || "");
+  for (const ch of (node?.children || [])) out += collectTextRecursive(ch);
+  return out;
+}
+
+// 1. Default state: ALL per-axis locks active by default, stylized vector SVGs (zero emojis!), no steppers when locked
 const defaultLocked = state.goniometerLocked === true;
-const lockBtn = getEl("btn-gonio-lock");
+const defaultAxisLocks = getGonioAxisLocks().slice();
 const gonioPill = getEl("hud-gonio-pill");
 const valGonio = getEl("val-gonio");
-const defaultLockIcon = lockBtn.textContent;
-const defaultAriaPressed = lockBtn.getAttribute("aria-pressed");
+const dofList0 = valGonio.children[0];
+const dofChipCount = dofList0 ? dofList0.children.length : 0;
+const defaultSvgStates = dofList0.children.map(ch => {
+  const lockBtn = ch.children[0];
+  const svg = lockBtn.children[0];
+  return {
+    tag: svg.tagName,
+    stateAttr: svg.getAttribute("data-lock-state"),
+    ariaPressed: lockBtn.getAttribute("aria-pressed"),
+    childCountWhenLocked: ch.children.length, // [lockBtn, nameEl, valSpan] (no stepCol while locked!)
+  };
+});
+const hasAnyLockEmoji = /[\u{1F512}\u{1F513}]/u.test(collectTextRecursive(gonioPill));
 
-// Unlock via lock button click!
-lockBtn.click();
+// 1b. Unlock ONLY omega (axis 0) -> selective 1-axis sweep keeps chi & phi strictly locked!
+dofList0.children[0].children[0].click();
 drainRaf();
-const unlockedState = state.goniometerLocked === false;
-const unlockedIcon = lockBtn.textContent;
+const singleAxisUnlockedState = state.goniometerLocked === false;
+const singleAxisLocks = getGonioAxisLocks().slice(); // [false, true, true]
 const pillUnlockedClass = gonioPill.classList.contains("unlocked");
 const dofList1 = valGonio.children[0];
-const dofChipCount = dofList1 ? dofList1.children.length : 0;
+const omegaSvgAfterUnlock = dofList1.children[0].children[0].children[0].getAttribute("data-lock-state");
+const chiSvgStillLocked = dofList1.children[1].children[0].children[0].getAttribute("data-lock-state");
+const omegaChildrenWhenUnlocked = dofList1.children[0].children.length; // [lockBtn, nameEl, valBtn, stepCol]
+const chiChildrenWhenLocked = dofList1.children[1].children.length;     // [lockBtn, nameEl, valSpan]
 
-// 2. Direct motor angle controls: up/down stepper + click-to-type unrestricted >360 deg angle!
-const omegaChip = dofList1.children[0]; // [nameEl, valBtn, stepCol]
-const omegaStepUp = omegaChip.children[2].children[0];
+// Sweep 3D rotation while ONLY omega is unlocked -> chi (25.0) and phi (-10.0) stay completely unchanged!
+stepVirtualGoniometerByLabRotVec([0.12, 0.20, -0.15]);
+const omegaSweptOnly = state.gonioAnglesDeg.slice();
+resetVirtualGoniometerToFrame();
+drainRaf();
+
+// Unlock chi & phi as well via their individual per-axis SVG lock buttons
+valGonio.children[0].children[1].children[0].click();
+valGonio.children[0].children[2].children[0].click();
+drainRaf();
+const allThreeAxisLocks = getGonioAxisLocks().slice(); // [false, false, false]
+
+// 2. Direct motor angle controls on unlocked chips: stylized SVG up/down stepper + click-to-type unrestricted >360 deg angle!
+const omegaChip = valGonio.children[0].children[0]; // [lockBtn, nameEl, valBtn, stepCol]
+const omegaStepUp = omegaChip.children[3].children[0];
+const stepUpUsesSvg = omegaStepUp.children[0]?.tagName === "SVG";
 omegaStepUp.click();
 drainRaf();
 const omegaAfterStepUp = state.gonioAnglesDeg[0]; // 15.0 + 1.0 = 16.0
 
 // Click-to-type exact unrestricted angle (e.g. 405.5 deg > 2*pi, no axis limits!)
-const dofList2 = valGonio.children[0];
-const chiChip = dofList2.children[1];
-const chiValSpan = chiChip.children[1];
+const chiChip = valGonio.children[0].children[1];
+const chiValSpan = chiChip.children[2];
 chiValSpan.click();
 const chiInput = chiChip.children.find(c => c.tagName === "INPUT");
 chiInput.value = "405.5";
@@ -2912,7 +2954,7 @@ chiInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {}, sto
 drainRaf();
 const chiAfterDirectEntry = state.gonioAnglesDeg[1];
 
-// Reset button restores frame angles [15, 25, -10]
+// Reset button restores frame angles [15, 25, -10] while keeping current lock selections
 getEl("btn-gonio-reset").click();
 drainRaf();
 const anglesAfterReset = state.gonioAnglesDeg.slice();
@@ -3031,14 +3073,16 @@ for (let r = 0; r < gridIdentity.length; r++) {
 }
 
 // 5. CONTINUOUS GIMBAL-LOCK BREAKING!
-// (A) Euler 3-circle (omega=Y, chi=Z, phi=Y) starting at EXACT gimbal lock [0, 0, 0]:
-//     At chi=0, j_omega=(0,1,0) and j_phi=(0,1,0) are 100% collinear, and Lab +X (1,0,0) = j_omega x j_chi is completely singular!
+// (A) Euler 3-circle (omega=Y, chi=Z, phi=Y) starting at EXACT gimbal lock [0, 0, 0] with all 3 axes unlocked:
 DATA.goniometer_R = [[1,0,0],[0,1,0],[0,0,1]];
 DATA.goniometer_R_per_run = { "0": [[1,0,0],[0,1,0],[0,0,1]] };
 DATA.goniometer_kinematics.angles_deg = [0.0, 0.0, 0.0];
 DATA.goniometer_kinematics.angles_per_run = { "0": [0.0, 0.0, 0.0] };
 DATA.goniometer_kinematics = Object.assign({}, DATA.goniometer_kinematics);
 syncVirtualGonioFromFrame(true);
+setGonioAxisLocked(0, false);
+setGonioAxisLocked(1, false);
+setGonioAxisLocked(2, false);
 let R_target_euler = evalVirtualGoniometerR([0.0, 0.0, 0.0]);
 const eulerMaxMotorJump = [0.0];
 for (let k = 0; k < 25; k++) {
@@ -3058,23 +3102,34 @@ const eulerFinalChiDeg = state.gonioAnglesDeg[1];
 const eulerRotErrVec = so3LogVec(mat3Mul(R_target_euler, mat3T(R_achieved_euler)));
 const eulerTrackErrDeg = Math.hypot(eulerRotErrVec[0], eulerRotErrVec[1], eulerRotErrVec[2]) * 180.0 / Math.PI;
 
-// (B) CG4D Kappa 5-stage goniometer (omega, alpha#tilt=45, kappa, alpha#antitilt=45, phi) at EXACT gimbal lock kappa=0!
+// (B) CG4D Kappa 5-stage goniometer with solve.h5-style stripped names (no # flag on virtual stage alpha=45°!):
+//     User unlocks omega (DOF 0), kappa (DOF 2), phi (DOF 3) while keeping virtual stage alpha=45° (DOF 1) LOCKED!
 DATA.instrument = "CG4D";
 DATA.goniometer_R = [[1,0,0],[0,1,0],[0,0,1]];
 DATA.goniometer_R_per_run = { "0": [[1,0,0],[0,1,0],[0,0,1]] };
 DATA.goniometer_kinematics = {
   instrument: "CG4D",
   axes: [
-    { name: "omega", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null },
-    { name: "alpha#tilt", axis: [0, 0, 1], sense: 1, editable: false, fixed_angle_deg: 45.0 },
-    { name: "kappa", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null },
-    { name: "alpha#antitilt", axis: [0, 0, 1], sense: -1, editable: false, fixed_angle_deg: 45.0 },
-    { name: "phi", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null },
+    { name: "CG4D:Mot:omega", axis: [0, 1, 0], sense: 1 },
+    { name: "CG4D:Mot:alpha", axis: [0, 0, 1], sense: 1 },
+    { name: "CG4D:Mot:kappa", axis: [0, 1, 0], sense: 1 },
+    { name: "CG4D:Mot:alpha", axis: [0, 0, 1], sense: -1 },
+    { name: "CG4D:Mot:phi", axis: [0, 1, 0], sense: 1 },
   ],
   angles_deg: [0.0, 45.0, 0.0, 45.0, 0.0],
   angles_per_run: { "0": [0.0, 45.0, 0.0, 45.0, 0.0] },
 };
 syncVirtualGonioFromFrame(true);
+// Verify CG4D renders 4 per-axis lock chips: ω, α, κ, φ (all locked by default!)
+updateHUD();
+const cg4dChipLabels = valGonio.children[0].children.map(ch => ch.children[1].textContent);
+const cg4dDefaultLocks = getGonioAxisLocks().slice(); // [true, true, true, true]
+// Unlock ω (0), κ (2), φ (3), leaving rigid virtual stage α=45° (1) LOCKED!
+setGonioAxisLocked(0, false);
+setGonioAxisLocked(1, true);
+setGonioAxisLocked(2, false);
+setGonioAxisLocked(3, false);
+
 // At [0, 45, 0, 45, 0], j_omega=(0,1,0), j_kappa=(-sin45, cos45, 0), j_phi=(0,1,0) -> singular direction is j_omega x j_kappa = (0, 0, 1) (Lab +Z)!
 let R_target_kappa = evalVirtualGoniometerR(state.gonioAnglesDeg);
 let kappaMaxMotorJump = 0.0;
@@ -3090,37 +3145,37 @@ for (let k = 0; k < 25; k++) {
 const R_achieved_kappa = evalVirtualGoniometerR(state.gonioAnglesDeg);
 const kappaRotErrVec = so3LogVec(mat3Mul(R_target_kappa, mat3T(R_achieved_kappa)));
 const kappaTrackErrDeg = Math.hypot(kappaRotErrVec[0], kappaRotErrVec[1], kappaRotErrVec[2]) * 180.0 / Math.PI;
-const cg4dFixedBracketsPreserved = (
+const cg4dLockedAlphaPreserved = (
   Math.abs(state.gonioAnglesDeg[1] - 45.0) < 1e-9 &&
   Math.abs(state.gonioAnglesDeg[3] - 45.0) < 1e-9
 );
 const kappaOpenedDeg = state.gonioAnglesDeg[2];
 
-// (C) 1-DOF SNAP goniometer (omega around +Y only): arbitrary 3D drag projects strictly onto Lab +Y!
-DATA.instrument = "SNAP";
-const R_snap_init = rodriguesMat3([0, 1, 0], 10.0 * Math.PI / 180.0);
-DATA.goniometer_R = R_snap_init;
-DATA.goniometer_R_per_run = { "0": R_snap_init };
-DATA.goniometer_kinematics = {
-  instrument: "SNAP",
-  axes: [{ name: "omega", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null }],
-  angles_deg: [10.0],
-  angles_per_run: { "0": [10.0] },
-};
-syncVirtualGonioFromFrame(true);
-const R_snap0 = evalVirtualGoniometerR(state.gonioAnglesDeg);
+// (C) Selective single-axis sweep on CG4D: lock ω, α, κ and unlock ONLY φ (DOF 3) -> sweeps strictly φ!
+resetVirtualGoniometerToFrame();
+setGonioAxisLocked(0, true);
+setGonioAxisLocked(1, true);
+setGonioAxisLocked(2, true);
+setGonioAxisLocked(3, false);
 stepVirtualGoniometerByLabRotVec([0.15, 0.25, -0.18]);
-const R_snap1 = evalVirtualGoniometerR(state.gonioAnglesDeg);
-const snapRelVec = so3LogVec(mat3Mul(R_snap1, mat3T(R_snap0)));
+const cg4dPhiOnlyAngles = state.gonioAnglesDeg.slice();
 
 console.log(JSON.stringify({
   defaultLocked,
-  defaultLockIcon,
-  defaultAriaPressed,
-  unlockedState,
-  unlockedIcon,
-  pillUnlockedClass,
+  defaultAxisLocks,
   dofChipCount,
+  defaultSvgStates,
+  hasAnyLockEmoji,
+  singleAxisUnlockedState,
+  singleAxisLocks,
+  pillUnlockedClass,
+  omegaSvgAfterUnlock,
+  chiSvgStillLocked,
+  omegaChildrenWhenUnlocked,
+  chiChildrenWhenLocked,
+  omegaSweptOnly,
+  allThreeAxisLocks,
+  stepUpUsesSvg,
   omegaAfterStepUp,
   chiAfterDirectEntry,
   anglesAfterReset,
@@ -3140,12 +3195,13 @@ console.log(JSON.stringify({
   eulerFinalChiDeg,
   eulerTrackErrDeg,
   eulerMaxMotorJump: eulerMaxMotorJump[0],
-  cg4dFixedBracketsPreserved,
+  cg4dChipLabels,
+  cg4dDefaultLocks,
+  cg4dLockedAlphaPreserved,
   kappaOpenedDeg,
   kappaTrackErrDeg,
   kappaMaxMotorJump,
-  snapOffAxisNorm: Math.hypot(snapRelVec[0], snapRelVec[2]),
-  snapOmegaDeltaDeg: snapRelVec[1] * 180.0 / Math.PI,
+  cg4dPhiOnlyAngles,
 }));
 """
     )
@@ -3156,16 +3212,31 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout.strip().splitlines()[-1])
 
-    # 1. Lock button defaults to locked (🔒), unlocks cleanly (🔓) with 3 interactive DOF chips
+    # 1. Per-axis stylized SVG lock buttons (all locked by default, zero emojis, selective 1-axis unlocking)
     assert out["defaultLocked"] is True
-    assert out["defaultLockIcon"] == "🔒"
-    assert out["defaultAriaPressed"] == "true"
-    assert out["unlockedState"] is True
-    assert out["unlockedIcon"] == "🔓"
-    assert out["pillUnlockedClass"] is True
+    assert out["defaultAxisLocks"] == [True, True, True]
     assert out["dofChipCount"] == 3
+    assert out["hasAnyLockEmoji"] is False
+    for svg_info in out["defaultSvgStates"]:
+        assert svg_info["tag"] == "SVG"
+        assert svg_info["stateAttr"] == "locked"
+        assert svg_info["ariaPressed"] == "true"
+        assert svg_info["childCountWhenLocked"] == 3
+    assert out["singleAxisUnlockedState"] is True
+    assert out["singleAxisLocks"] == [False, True, True]
+    assert out["pillUnlockedClass"] is True
+    assert out["omegaSvgAfterUnlock"] == "unlocked"
+    assert out["chiSvgStillLocked"] == "locked"
+    assert out["omegaChildrenWhenUnlocked"] == 4
+    assert out["chiChildrenWhenLocked"] == 3
+    # Only omega moved; locked chi (25.0) & phi (-10.0) remained invariant!
+    assert abs(out["omegaSweptOnly"][0] - 15.0) > 5.0
+    assert np.isclose(out["omegaSweptOnly"][1], 25.0, atol=1e-9)
+    assert np.isclose(out["omegaSweptOnly"][2], -10.0, atol=1e-9)
+    assert out["allThreeAxisLocks"] == [False, False, False]
 
-    # 2. Direct motor angle up/down & unrestricted >2pi angle entry + reset
+    # 2. Direct motor angle SVG up/down & unrestricted >2pi angle entry + reset
+    assert out["stepUpUsesSvg"] is True
     assert np.isclose(out["omegaAfterStepUp"], 16.0, atol=1e-6)
     assert np.isclose(out["chiAfterDirectEntry"], 405.5, atol=1e-6)
     assert np.allclose(out["anglesAfterReset"], [15.0, 25.0, -10.0], atol=1e-6)
@@ -3185,13 +3256,16 @@ console.log(JSON.stringify({
     assert out["cachedWarpedBlitCalls"] == 1
     assert out["imageShiftedPx"] > 8.0
 
-    # 5. Continuous Lie-bracket gimbal-lock breaking for BOTH Euler (chi=0) and Kappa (kappa=0) + 1-DOF projection
+    # 5. Continuous Lie-bracket gimbal-lock breaking + CG4D locked virtual stage alpha=45° + selective single-axis sweep
     assert abs(out["eulerFinalChiDeg"]) > 20.0
     assert out["eulerTrackErrDeg"] < 2.2
     assert out["eulerMaxMotorJump"] < 30.0  # smooth continuous path, no 180° flip!
-    assert out["cg4dFixedBracketsPreserved"] is True
+    assert out["cg4dChipLabels"] == ["ω", "α", "κ", "φ"]
+    assert out["cg4dDefaultLocks"] == [True, True, True, True]
+    assert out["cg4dLockedAlphaPreserved"] is True
     assert abs(out["kappaOpenedDeg"]) > 25.0
     assert out["kappaTrackErrDeg"] < 2.5
     assert out["kappaMaxMotorJump"] < 30.0
-    assert out["snapOffAxisNorm"] < 1e-9
-    assert np.isclose(out["snapOmegaDeltaDeg"], np.rad2deg(0.25), atol=0.15)
+    # Selective φ-only sweep on CG4D leaves locked ω=0, α=45, κ=0 strictly untouched!
+    assert np.allclose(out["cg4dPhiOnlyAngles"][:4], [0.0, 45.0, 0.0, 45.0], atol=1e-9)
+    assert np.isclose(out["cg4dPhiOnlyAngles"][4], np.rad2deg(0.25), atol=0.15)

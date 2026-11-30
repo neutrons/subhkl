@@ -4358,6 +4358,7 @@ def get_nodal_surfaces_js() -> str:
         mtzOverlaySig,
         decodedCacheSig,
         st.goniometerLocked === false ? 0 : 1,
+        Array.isArray(st.gonioAxisLocks) ? st.gonioAxisLocks.map(b => (b ? 1 : 0)).join("") : "",
         Rg[0][0].toFixed(5), Rg[0][1].toFixed(5), Rg[0][2].toFixed(5),
         Rg[1][0].toFixed(5), Rg[1][1].toFixed(5), Rg[1][2].toFixed(5),
         Rg[2][0].toFixed(5), Rg[2][1].toFixed(5), Rg[2][2].toFixed(5),
