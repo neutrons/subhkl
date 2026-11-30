@@ -343,6 +343,336 @@ def _build_space_group_symmetry_lookup_json() -> str:
     return _CACHED_SG_SYMMETRY_JSON
 
 
+_CACHED_INSTRUMENT_GONIOMETERS_JSON: str | None = None
+
+_GONIO_SYMBOL_MAP: dict[str, str] = {
+    "omega": "ω",
+    "chi": "χ",
+    "phi": "φ",
+    "kappa": "κ",
+    "alpha": "α",
+}
+
+
+def _short_gonio_axis_label(full_name: str, fallback_idx: int) -> tuple[str, str, bool]:
+    """Return ``(short_name, display_symbol, editable)`` for a goniometer axis."""
+    raw = str(full_name or "").strip()
+    is_coupled_bracket = "#" in raw
+    tail = raw.split(":")[-1].strip() if raw else f"ax{fallback_idx + 1}"
+    base = tail.split("#")[0].strip() or f"ax{fallback_idx + 1}"
+    sym = _GONIO_SYMBOL_MAP.get(base.lower(), base)
+    return base, sym, (not is_coupled_bracket)
+
+
+def _lookup_instrument_goniometer_spec(
+    instrument: str,
+) -> tuple[list[str], np.ndarray]:
+    """Resolve ``(names, axes_Mx4)`` for ``instrument`` from ``reduction_settings.json``."""
+    inst_norm = str(instrument or "").strip().upper()
+    with contextlib.suppress(Exception):
+        from subhkl.config import reduction_settings
+
+        all_cfg = reduction_settings.copy()
+        cand_cfg = None
+        for k, v in all_cfg.items():
+            if not isinstance(v, dict):
+                continue
+            if (
+                str(k).strip().upper() == inst_norm
+                or str(v.get("Name") or "").strip().upper() == inst_norm
+                or str(v.get("InstrumentName") or "").strip().upper() == inst_norm
+                or str(v.get("FancyName") or "").strip().upper() == inst_norm
+            ):
+                cand_cfg = v
+                break
+        if isinstance(cand_cfg, dict) and isinstance(cand_cfg.get("Goniometer"), dict):
+            g_dict = cand_cfg["Goniometer"]
+            names = [str(nm) for nm in g_dict]
+            axes = np.asarray([g_dict[nm] for nm in names], dtype=float)
+            if axes.ndim == 2 and len(axes) > 0 and axes.shape[1] >= 4:
+                return names, axes[:, :4]
+    # Standard 3-circle Euler fallback (omega, chi, phi) for standalone .mtz / generic instruments
+    return (
+        ["omega", "chi", "phi"],
+        np.array(
+            [
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+            ],
+            dtype=float,
+        ),
+    )
+
+
+def _build_instrument_goniometers_json() -> str:
+    """Serialize all beamline goniometer specifications from ``reduction_settings.json``."""
+    global _CACHED_INSTRUMENT_GONIOMETERS_JSON
+    if _CACHED_INSTRUMENT_GONIOMETERS_JSON is not None:
+        return _CACHED_INSTRUMENT_GONIOMETERS_JSON
+    out: dict[str, dict[str, Any]] = {}
+    with contextlib.suppress(Exception):
+        from subhkl.config import reduction_settings
+
+        for key, cfg in reduction_settings.items():
+            if not isinstance(cfg, dict) or not isinstance(cfg.get("Goniometer"), dict):
+                continue
+            g_dict = cfg["Goniometer"]
+            names = [str(nm) for nm in g_dict]
+            axes_list: list[list[float]] = []
+            short_names: list[str] = []
+            symbols: list[str] = []
+            editable: list[bool] = []
+            default_angles: list[float] = []
+            for idx, nm in enumerate(names):
+                row = [float(x) for x in g_dict[nm][:4]]
+                axes_list.append(row)
+                sh, sym, is_ed = _short_gonio_axis_label(nm, idx)
+                short_names.append(sh)
+                symbols.append(sym)
+                editable.append(is_ed)
+                default_angles.append(
+                    45.0 if (not is_ed and sh.lower() == "alpha") else 0.0
+                )
+            spec_doc = {
+                "names": names,
+                "short_names": short_names,
+                "symbols": symbols,
+                "axes": axes_list,
+                "editable": editable,
+                "default_angles_deg": default_angles,
+            }
+            for alias in {
+                str(key).strip(),
+                str(key).strip().upper(),
+                str(cfg.get("Name") or "").strip().upper(),
+                str(cfg.get("InstrumentName") or "").strip().upper(),
+                str(cfg.get("FancyName") or "").strip().upper(),
+            }:
+                if alias:
+                    out[alias] = spec_doc
+    _CACHED_INSTRUMENT_GONIOMETERS_JSON = json.dumps(out, separators=(",", ":"))
+    return _CACHED_INSTRUMENT_GONIOMETERS_JSON
+
+
+def _so3_log_vec(R_mat: np.ndarray) -> np.ndarray:
+    """Right-handed rotation vector ``psi`` (rad) such that ``exp([psi]_x) == R_mat``."""
+    tr = float(np.trace(R_mat))
+    cos_th = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+    th = math.acos(cos_th)
+    vee = np.array(
+        [
+            float(R_mat[2, 1] - R_mat[1, 2]),
+            float(R_mat[0, 2] - R_mat[2, 0]),
+            float(R_mat[1, 0] - R_mat[0, 1]),
+        ],
+        dtype=float,
+    )
+    if th < 1e-7:
+        return 0.5 * vee
+    sin_th = math.sin(th)
+    if abs(sin_th) > 1e-5:
+        return (0.5 * th / sin_th) * vee
+    # Near pi: extract unit axis from symmetric part (R + I) / 2
+    diag = np.maximum(0.0, 0.5 * (np.diag(R_mat) + 1.0))
+    ax = np.sqrt(diag)
+    i_max = int(np.argmax(ax))
+    for j in range(3):
+        if j != i_max and R_mat[i_max, j] + R_mat[j, i_max] < 0.0:
+            ax[j] = -ax[j]
+    nrm = float(np.linalg.norm(ax))
+    if nrm > 1e-12:
+        ax = ax / nrm
+    if float(np.dot(ax, vee)) < 0.0:
+        ax = -ax
+    return th * ax
+
+
+def _decompose_goniometer_angles_deg(
+    axes: np.ndarray,
+    editable_flags: list[bool],
+    zero_offs_deg: np.ndarray,
+    default_angles_deg: np.ndarray,
+    R_target: np.ndarray,
+) -> np.ndarray:
+    """Solve ``R_kin(angles + zero_offs) ≈ R_target`` over editable motor degrees of freedom."""
+    from subhkl.instrument.goniometer import calc_goniometer_rotation_matrix
+
+    n_axes = len(axes)
+    free_idx = [i for i, ed in enumerate(editable_flags) if ed]
+    base = np.asarray(default_angles_deg[:n_axes], dtype=float).copy()
+    if len(free_idx) == 0 or np.allclose(
+        calc_goniometer_rotation_matrix(axes, base + zero_offs_deg[:n_axes]),
+        R_target,
+        atol=1e-7,
+    ):
+        return base
+
+    seeds = [np.zeros(len(free_idx), dtype=float)]
+    if len(free_idx) >= 2:
+        for mid_deg in (25.0, -25.0, 90.0, -90.0, 135.0):
+            s = np.zeros(len(free_idx), dtype=float)
+            s[min(1, len(free_idx) - 1)] = mid_deg
+            seeds.append(s)
+
+    best_ang = base.copy()
+    best_err = float("inf")
+    deg2rad = math.pi / 180.0
+    rad2deg = 180.0 / math.pi
+
+    for seed in seeds:
+        ang = base.copy()
+        for k, ax_i in enumerate(free_idx):
+            ang[ax_i] = seed[k]
+        for _it in range(22):
+            true_deg = ang + zero_offs_deg[:n_axes]
+            # Forward chain + Lab-frame Jacobian columns j_k
+            R_cum = np.eye(3, dtype=float)
+            stage_R: list[np.ndarray] = []
+            j_cols: list[np.ndarray] = []
+            free_pos = set(free_idx)
+            for m in range(n_axes):
+                u = np.asarray(axes[m, :3], dtype=float)
+                un = float(np.linalg.norm(u))
+                if un > 0.0:
+                    u = u / un
+                s_dir = float(axes[m, 3]) if axes.shape[1] > 3 else 1.0
+                if m in free_pos:
+                    j_cols.append(s_dir * (R_cum @ u))
+                th = s_dir * float(true_deg[m]) * deg2rad
+                K = np.array(
+                    [
+                        [0.0, -u[2], u[1]],
+                        [u[2], 0.0, -u[0]],
+                        [-u[1], u[0], 0.0],
+                    ],
+                    dtype=float,
+                )
+                Rm = np.eye(3) + math.sin(th) * K + (1.0 - math.cos(th)) * (K @ K)
+                stage_R.append(Rm)
+                R_cum = R_cum @ Rm
+            err_lab = _so3_log_vec(R_target @ R_cum.T)
+            err_nrm = float(np.linalg.norm(err_lab))
+            if err_nrm < best_err:
+                best_err = err_nrm
+                best_ang = ang.copy()
+            if err_nrm < 1e-9:
+                break
+            J = np.column_stack(j_cols)  # (3, K)
+            JJT = J.T @ J + 1e-4 * np.eye(len(free_idx))
+            dtheta_rad = np.linalg.solve(JJT, J.T @ err_lab)
+            max_step = float(np.max(np.abs(dtheta_rad)))
+            if max_step > 0.65:
+                dtheta_rad = dtheta_rad * (0.65 / max_step)
+            for k, ax_i in enumerate(free_idx):
+                ang[ax_i] += float(dtheta_rad[k]) * rad2deg
+        if best_err < 1e-7:
+            break
+
+    for ax_i in free_idx:
+        wrapped = ((float(best_ang[ax_i]) + 180.0) % 360.0) - 180.0
+        best_ang[ax_i] = 0.0 if abs(wrapped) < 1e-7 else wrapped
+    return best_ang
+
+
+def _build_goniometer_kinematics_payload(
+    instrument: str,
+    gonio_axes: np.ndarray | None,
+    decoded_gonio_names: list[str],
+    gonio_zero_offs: np.ndarray,
+    angles_per_run_raw: dict[int, np.ndarray],
+    R_single: np.ndarray,
+    R_per_run_all: dict[int, np.ndarray],
+    active_frame: int,
+) -> dict[str, Any]:
+    """Build client-side goniometer kinematics metadata for virtual experiment planning."""
+    if (
+        gonio_axes is not None
+        and np.asarray(gonio_axes).ndim == 2
+        and len(gonio_axes) > 0
+        and np.asarray(gonio_axes).shape[1] >= 3
+    ):
+        raw_ax = np.asarray(gonio_axes, dtype=float)
+        if raw_ax.shape[1] == 3:
+            axes_arr = np.column_stack([raw_ax, np.ones(len(raw_ax), dtype=float)])
+        else:
+            axes_arr = raw_ax[:, :4].copy()
+        n_ax = len(axes_arr)
+        if len(decoded_gonio_names) >= n_ax and any(decoded_gonio_names[:n_ax]):
+            names = [decoded_gonio_names[i] or f"ax{i + 1}" for i in range(n_ax)]
+        else:
+            spec_names, spec_axes = _lookup_instrument_goniometer_spec(instrument)
+            if len(spec_names) == n_ax and np.allclose(spec_axes, axes_arr, atol=1e-4):
+                names = spec_names
+            else:
+                names = [
+                    (
+                        decoded_gonio_names[i]
+                        if i < len(decoded_gonio_names) and decoded_gonio_names[i]
+                        else f"ax{i + 1}"
+                    )
+                    for i in range(n_ax)
+                ]
+        zero_offs = np.zeros(n_ax, dtype=float)
+        n_cp = min(n_ax, len(gonio_zero_offs))
+        if n_cp > 0:
+            zero_offs[:n_cp] = np.asarray(gonio_zero_offs[:n_cp], dtype=float)
+    else:
+        names, axes_arr = _lookup_instrument_goniometer_spec(instrument)
+        n_ax = len(axes_arr)
+        zero_offs = np.zeros(n_ax, dtype=float)
+
+    short_names: list[str] = []
+    symbols: list[str] = []
+    editable: list[bool] = []
+    default_angles = np.zeros(n_ax, dtype=float)
+    for idx, nm in enumerate(names):
+        sh, sym, is_ed = _short_gonio_axis_label(nm, idx)
+        short_names.append(sh)
+        symbols.append(sym)
+        editable.append(is_ed)
+        if not is_ed and sh.lower() == "alpha":
+            default_angles[idx] = 45.0
+
+    resolved_by_run: dict[int, np.ndarray] = {}
+    all_run_keys = sorted(
+        set(R_per_run_all.keys()) | set(angles_per_run_raw.keys()) | {int(active_frame)}
+    )
+    for ur_i in all_run_keys:
+        raw_ang = angles_per_run_raw.get(ur_i)
+        if raw_ang is not None and len(raw_ang) == n_ax:
+            resolved_by_run[ur_i] = np.asarray(raw_ang, dtype=float).copy()
+        else:
+            R_run = R_per_run_all.get(
+                ur_i, R_single if ur_i == int(active_frame) else np.eye(3, dtype=float)
+            )
+            with contextlib.suppress(Exception):
+                resolved_by_run[ur_i] = _decompose_goniometer_angles_deg(
+                    axes_arr,
+                    editable,
+                    zero_offs,
+                    default_angles,
+                    np.asarray(R_run, dtype=float),
+                )
+            if ur_i not in resolved_by_run:
+                resolved_by_run[ur_i] = default_angles.copy()
+
+    active_angles = resolved_by_run.get(int(active_frame), default_angles)
+    return {
+        "axes": [[round(float(v), 8) for v in row] for row in axes_arr.tolist()],
+        "names": names,
+        "short_names": short_names,
+        "symbols": symbols,
+        "editable": editable,
+        "zero_offsets_deg": [round(float(v), 6) for v in zero_offs.tolist()],
+        "base_angles_deg": [round(float(v), 4) for v in active_angles.tolist()],
+        "angles_per_run": {
+            str(k): [round(float(v), 4) for v in ang.tolist()]
+            for k, ang in sorted(resolved_by_run.items())
+        },
+    }
+
+
 def _decode_str(val: Any, default: str = "") -> str:
     if val is None:
         return default
@@ -4501,6 +4831,7 @@ def _extract_from_h5(
                     harm_motor_col = idx_nm
                     break
 
+        angles_per_run_raw: dict[int, np.ndarray] = {}
         for ur_i in range(n_runs_total):
             f0_r = (
                 int(offsets[ur_i])
@@ -4528,6 +4859,8 @@ def _extract_from_h5(
                     if ax_i < len(ang_eff_r) and pm_low in nm_s.lower():
                         ang_eff_r[ax_i] += float(per_run_delta[ur_i])
                         ref_differs_from_nom = True
+            if ang_eff_r is not None:
+                angles_per_run_raw[ur_i] = np.asarray(ang_eff_r, dtype=float).copy()
 
             R_cand_all = _extract_R_from_R_all(f0_r, ur_i)
             R_kin_r: np.ndarray | None = None
@@ -5586,6 +5919,10 @@ def _extract_from_h5(
             "has_tof_data": has_tof_data,
             "R_per_run_all": R_per_run_all,
             "R_gonio": R_gonio,
+            "gonio_axes": gonio_axes,
+            "decoded_gonio_names": decoded_gonio_names,
+            "gonio_zero_offs": gonio_zero_offs,
+            "angles_per_run_raw": angles_per_run_raw,
             "s_lab_per_run_all": s_lab_per_run_all,
             "sample_offset_lab": s_lab_active,
             "solve_diagnostics": solve_diagnostics,
@@ -9941,6 +10278,10 @@ def build_rainbow_zone_payload(
     has_predictor_h5 = False
     has_tof_data = False
     R_per_run_all: dict[int, np.ndarray] = {}
+    gonio_axes: np.ndarray | None = None
+    decoded_gonio_names: list[str] = []
+    gonio_zero_offs = np.zeros(0, dtype=float)
+    angles_per_run_raw: dict[int, np.ndarray] = {}
     solve_diagnostics = None
     pixel_class_by_bank: dict[int, np.ndarray] | None = None
     em_mask_summary: dict[str, Any] = {"available": False}
@@ -10004,6 +10345,11 @@ def build_rainbow_zone_payload(
         has_predictor_h5 = bool(extracted.get("has_predictor_h5"))
         has_tof_data = bool(extracted.get("has_tof_data"))
         R_per_run_all = dict(extracted.get("R_per_run_all") or {})
+        gonio_axes = extracted.get("gonio_axes")
+        decoded_gonio_names = list(extracted.get("decoded_gonio_names") or [])
+        if extracted.get("gonio_zero_offs") is not None:
+            gonio_zero_offs = np.asarray(extracted["gonio_zero_offs"], dtype=float)
+        angles_per_run_raw = dict(extracted.get("angles_per_run_raw") or {})
         s_lab_per_run_all = dict(extracted.get("s_lab_per_run_all") or {})
         s_lab_single = np.asarray(
             extracted.get("sample_offset_lab", np.zeros(3, dtype=float)),
@@ -10890,6 +11236,30 @@ def build_rainbow_zone_payload(
                             and c_msf[j] > 0.0
                         }
 
+    goniometer_kinematics = _build_goniometer_kinematics_payload(
+        instrument=str(instrument),
+        gonio_axes=gonio_axes,
+        decoded_gonio_names=decoded_gonio_names,
+        gonio_zero_offs=gonio_zero_offs,
+        angles_per_run_raw=angles_per_run_raw,
+        R_single=R_single,
+        R_per_run_all=R_per_run_all,
+        active_frame=int(active_frame),
+    )
+    if gonio_summary == "—" and goniometer_kinematics.get("symbols"):
+        gonio_summary = (
+            " ".join(
+                f"{sym}={ang:.1f}°"
+                for sym, ang, is_ed in zip(
+                    goniometer_kinematics["symbols"],
+                    goniometer_kinematics["base_angles_deg"],
+                    goniometer_kinematics["editable"],
+                )
+                if is_ed
+            )
+            or "—"
+        )
+
     out_payload: dict[str, Any] = {
         "subhkl_version": get_subhkl_version(),
         "instrument": str(instrument),
@@ -10908,6 +11278,7 @@ def build_rainbow_zone_payload(
         "d_min": round(d_min_use, 3),
         "frame_index": int(active_frame),
         "goniometer_summary": gonio_summary,
+        "goniometer_kinematics": goniometer_kinematics,
         "goniometer_R": [[round(float(v), 8) for v in row] for row in R_single],
         "goniometer_R_per_run": gonio_R_per_run_payload,
         "sample_offset_lab": [round(float(v), 8) for v in s_lab_single],
@@ -11173,6 +11544,7 @@ def render_rainbow_html(
     sel_bin_4 = " selected" if init_binning == "4" else ""
     sel_bin_2 = " selected" if init_binning == "2" else ""
     sg_symmetry_groups_json = _build_space_group_symmetry_lookup_json()
+    instrument_goniometers_json = _build_instrument_goniometers_json()
     from subhkl.viz.arcade_exit_quips import (
         ARCADE_PIXEL_FONT_DATA_URI,
         build_arcade_exit_quips_json,
@@ -11374,6 +11746,137 @@ def render_rainbow_html(
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }}
+
+  #hud-gonio-pill {{
+    gap: calc(4px * var(--top-bar-scale, 1));
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }}
+
+  #hud-gonio-pill.gonio-unlocked {{
+    border-color: rgba(245, 158, 11, 0.72);
+    box-shadow: 0 0 8px rgba(245, 158, 11, 0.18);
+  }}
+
+  #hud-gonio-pill.gonio-virtual-offset {{
+    border-color: rgba(251, 191, 36, 0.78);
+  }}
+
+  #hud-gonio-pill.gonio-unlocked #val-gonio {{
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
+    display: inline-flex;
+    align-items: center;
+    gap: calc(4px * var(--top-bar-scale, 1));
+  }}
+
+  .gonio-lock-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: calc(1px * var(--top-bar-scale, 1)) calc(4px * var(--top-bar-scale, 1)) !important;
+    min-width: calc(20px * var(--top-bar-scale, 1));
+    height: calc(18px * var(--top-bar-scale, 1));
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: var(--accent-cyan);
+    line-height: 1;
+  }}
+
+  .gonio-lock-btn.locked {{
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.68);
+    color: #38bdf8;
+  }}
+
+  .gonio-lock-btn.unlocked {{
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(245, 158, 11, 0.85);
+    color: #fbbf24;
+  }}
+
+  .gonio-reset-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 calc(4px * var(--top-bar-scale, 1)) !important;
+    height: calc(18px * var(--top-bar-scale, 1));
+    font-size: calc(0.64rem * var(--top-bar-scale, 1)) !important;
+    border-radius: 4px;
+    background: rgba(244, 63, 133, 0.14);
+    border: 1px solid rgba(244, 63, 133, 0.55);
+    color: #fda4af;
+    line-height: 1;
+  }}
+
+  .gonio-dof-chip {{
+    display: inline-flex;
+    align-items: center;
+    gap: calc(2px * var(--top-bar-scale, 1));
+    background: rgba(15, 23, 42, 0.86);
+    border: 1px solid rgba(71, 85, 105, 0.65);
+    border-radius: 4px;
+    padding: 0 calc(3px * var(--top-bar-scale, 1));
+    height: calc(18px * var(--top-bar-scale, 1));
+  }}
+
+  .gonio-dof-chip:hover {{
+    border-color: #fbbf24;
+  }}
+
+  .gonio-dof-sym {{
+    font-size: calc(0.64rem * var(--top-bar-scale, 1));
+    color: #94a3b8;
+    font-weight: 600;
+  }}
+
+  .gonio-dof-val {{
+    font-size: calc(0.68rem * var(--top-bar-scale, 1));
+    color: #fbbf24;
+    font-weight: 700;
+    cursor: text;
+    padding: 0 1px;
+    min-width: calc(34px * var(--top-bar-scale, 1));
+    text-align: right;
+  }}
+
+  .gonio-dof-input {{
+    width: calc(46px * var(--top-bar-scale, 1));
+    height: calc(15px * var(--top-bar-scale, 1));
+    background: #070913;
+    color: #fde047;
+    border: 1px solid #fbbf24;
+    border-radius: 3px;
+    font-family: var(--font-display);
+    font-size: calc(0.66rem * var(--top-bar-scale, 1));
+    font-weight: 700;
+    padding: 0 2px;
+    text-align: right;
+    outline: none;
+  }}
+
+  .gonio-step-col {{
+    display: inline-flex;
+    flex-direction: column;
+    line-height: 0.72;
+    margin-left: 1px;
+  }}
+
+  .gonio-step-btn {{
+    padding: 0 2px !important;
+    font-size: calc(0.46rem * var(--top-bar-scale, 1)) !important;
+    line-height: 0.85 !important;
+    height: calc(8px * var(--top-bar-scale, 1));
+    background: transparent !important;
+    border: none !important;
+    color: #cbd5e1 !important;
+    cursor: pointer;
+  }}
+
+  .gonio-step-btn:hover {{
+    color: #fde047 !important;
   }}
 
   .controls-cluster {{
@@ -13053,7 +13556,14 @@ def render_rainbow_html(
       </div>
       <div class="hud-pill" id="hud-gonio-pill" title="GONIO: Goniometer motor angles for the active frame">
         <span class="hud-label">GONIO</span>
+        <button id="btn-gonio-lock" class="gonio-lock-btn locked" type="button" aria-pressed="true" title="Goniometer Locked (Active): 3D / Wulff drag orbits camera. Click to unlock virtual goniometer planning">
+          <svg id="ico-gonio-lock" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3.2" y="7.2" width="9.6" height="7.0" rx="1.6"></rect>
+            <path id="ico-gonio-shackle" d="M5.2 7.2V5.0a2.8 2.8 0 0 1 5.6 0v2.2"></path>
+          </svg>
+        </button>
         <span class="hud-value" id="val-gonio">—</span>
+        <button id="btn-gonio-reset" class="gonio-reset-btn hidden" type="button" title="Reset virtual goniometer angles back to the active frame's true setting">↺</button>
       </div>
       <div class="hud-pill" id="hud-frame-ctrl" style="gap:3px;padding:1px 5px;" title="FRAME: Select active goniometer frame / run orientation">
         <span class="hud-label">FRAME</span>
@@ -15570,6 +16080,921 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
+  const INSTRUMENT_GONIOMETERS = {instrument_goniometers_json};
+
+  let _virtGonioKinCache = null;
+  let _virtGonioKinSig = "";
+  let _virtGonioResidualR = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  let _virtGonioSyncedRunKey = "";
+  let _ewaldHornsCacheSig = "";
+  let _ewaldHornsCacheVal = null;
+  let _planningPoolCacheSig = "";
+  let _planningPoolCacheArr = [];
+  let _dynZolzCacheSig = "";
+  let _dynZolzCacheMap = new Map();
+
+  function rodriguesMat3(axisUnit, angleRad) {{
+    const ux = axisUnit[0], uy = axisUnit[1], uz = axisUnit[2];
+    const c = Math.cos(angleRad), s = Math.sin(angleRad), t = 1.0 - c;
+    return [
+      [c + ux * ux * t, ux * uy * t - uz * s, ux * uz * t + uy * s],
+      [uy * ux * t + uz * s, c + uy * uy * t, uy * uz * t - ux * s],
+      [uz * ux * t - uy * s, uz * uy * t + ux * s, c + uz * uz * t],
+    ];
+  }}
+
+  function so3ExpVec(w) {{
+    const th = Math.hypot(w[0], w[1], w[2]);
+    if (th < 1e-12) {{
+      return [
+        [1.0, -w[2], w[1]],
+        [w[2], 1.0, -w[0]],
+        [-w[1], w[0], 1.0],
+      ];
+    }}
+    return rodriguesMat3([w[0] / th, w[1] / th, w[2] / th], th);
+  }}
+
+  function so3LogVec(R) {{
+    const tr = R[0][0] + R[1][1] + R[2][2];
+    const cosTh = Math.max(-1.0, Math.min(1.0, 0.5 * (tr - 1.0)));
+    const th = Math.acos(cosTh);
+    const vx = R[2][1] - R[1][2];
+    const vy = R[0][2] - R[2][0];
+    const vz = R[1][0] - R[0][1];
+    if (th < 1e-7) return [0.5 * vx, 0.5 * vy, 0.5 * vz];
+    const sinTh = Math.sin(th);
+    if (Math.abs(sinTh) > 1e-5) {{
+      const s = th / (2.0 * sinTh);
+      return [s * vx, s * vy, s * vz];
+    }}
+    const d0 = Math.max(0.0, 0.5 * (R[0][0] + 1.0));
+    const d1 = Math.max(0.0, 0.5 * (R[1][1] + 1.0));
+    const d2 = Math.max(0.0, 0.5 * (R[2][2] + 1.0));
+    let ux = Math.sqrt(d0), uy = Math.sqrt(d1), uz = Math.sqrt(d2);
+    if (ux >= uy && ux >= uz) {{
+      if (R[0][1] + R[1][0] < 0) uy = -uy;
+      if (R[0][2] + R[2][0] < 0) uz = -uz;
+    }} else if (uy >= ux && uy >= uz) {{
+      if (R[0][1] + R[1][0] < 0) ux = -ux;
+      if (R[1][2] + R[2][1] < 0) uz = -uz;
+    }} else {{
+      if (R[0][2] + R[2][0] < 0) ux = -ux;
+      if (R[1][2] + R[2][1] < 0) uy = -uy;
+    }}
+    const un = Math.hypot(ux, uy, uz) || 1.0;
+    ux /= un; uy /= un; uz /= un;
+    if (ux * vx + uy * vy + uz * vz < 0) {{
+      ux = -ux; uy = -uy; uz = -uz;
+    }}
+    return [th * ux, th * uy, th * uz];
+  }}
+
+  function mat3FrobDiff(A, B) {{
+    let s = 0.0;
+    for (let r = 0; r < 3; r++) {{
+      for (let c = 0; c < 3; c++) {{
+        const d = (A[r][c] || 0.0) - (B[r][c] || 0.0);
+        s += d * d;
+      }}
+    }}
+    return Math.sqrt(s);
+  }}
+
+  function wrapAngleDeg180(deg) {{
+    const x = Number(deg) || 0.0;
+    return (((x + 180.0) % 360.0) + 360.0) % 360.0 - 180.0;
+  }}
+
+  function getFrameTrueGoniometerR() {{
+    if (
+      typeof state !== "undefined" &&
+      typeof state.selectedFrameIndex === "number" &&
+      DATA.goniometer_R_per_run &&
+      typeof DATA.goniometer_R_per_run === "object"
+    ) {{
+      const Rrun = DATA.goniometer_R_per_run[String(state.selectedFrameIndex)];
+      if (Array.isArray(Rrun) && Rrun.length === 3 && Array.isArray(Rrun[0]) && Rrun[0].length === 3) {{
+        return Rrun;
+      }}
+    }}
+    const R = DATA.goniometer_R;
+    if (Array.isArray(R) && R.length === 3 && Array.isArray(R[0]) && R.length === 3) {{
+      return R;
+    }}
+    return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  }}
+
+  function evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, anglesDeg) {{
+    let R = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const jacCols = [];
+    const editableIdx = [];
+    for (let m = 0; m < axesSpec.length; m++) {{
+      const ax = axesSpec[m];
+      const u = vecUnit(ax.axis || [0, 1, 0]);
+      const sense = Number(ax.sense) < 0 ? -1.0 : 1.0;
+      const zOff = Array.isArray(zeroOffsetsDeg) && Number.isFinite(Number(zeroOffsetsDeg[m]))
+        ? Number(zeroOffsetsDeg[m])
+        : 0.0;
+      const angDeg = ax.editable === false
+        ? (Number.isFinite(Number(ax.fixed_angle_deg)) ? Number(ax.fixed_angle_deg) : (Number(anglesDeg[m]) || 0.0))
+        : (Number(anglesDeg[m]) || 0.0);
+      if (ax.editable !== false) {{
+        const Ru = mat3Vec(R, u);
+        jacCols.push([sense * Ru[0], sense * Ru[1], sense * Ru[2]]);
+        editableIdx.push(m);
+      }}
+      const rad = sense * (angDeg + zOff) * Math.PI / 180.0;
+      R = mat3Mul(R, rodriguesMat3(u, rad));
+    }}
+    return {{ R, jacCols, editableIdx }};
+  }}
+
+  function solveSmallDampedLS(Jcols, rhs, lambdaDamp) {{
+    const k = Jcols.length;
+    if (k === 0) return [];
+    const lam2 = lambdaDamp * lambdaDamp;
+    if (k === 1) {{
+      const j0 = Jcols[0];
+      const a00 = vecDot(j0, j0) + lam2;
+      return [a00 > 1e-14 ? vecDot(j0, rhs) / a00 : 0.0];
+    }}
+    const A = new Array(k);
+    const b = new Array(k);
+    for (let r = 0; r < k; r++) {{
+      A[r] = new Array(k);
+      b[r] = vecDot(Jcols[r], rhs);
+      for (let c = 0; c < k; c++) {{
+        A[r][c] = vecDot(Jcols[r], Jcols[c]) + (r === c ? lam2 : 0.0);
+      }}
+    }}
+    // Gaussian elimination with partial pivoting on small k x k system (k <= 6)
+    for (let i = 0; i < k; i++) {{
+      let piv = i;
+      let maxAbs = Math.abs(A[i][i]);
+      for (let r = i + 1; r < k; r++) {{
+        if (Math.abs(A[r][i]) > maxAbs) {{
+          maxAbs = Math.abs(A[r][i]);
+          piv = r;
+        }}
+      }}
+      if (piv !== i) {{
+        const tmpRow = A[i]; A[i] = A[piv]; A[piv] = tmpRow;
+        const tmpB = b[i]; b[i] = b[piv]; b[piv] = tmpB;
+      }}
+      const diag = A[i][i];
+      if (Math.abs(diag) < 1e-14) continue;
+      for (let r = i + 1; r < k; r++) {{
+        const f = A[r][i] / diag;
+        for (let c = i; c < k; c++) A[r][c] -= f * A[i][c];
+        b[r] -= f * b[i];
+      }}
+    }}
+    const x = new Array(k).fill(0.0);
+    for (let i = k - 1; i >= 0; i--) {{
+      let s = b[i];
+      for (let c = i + 1; c < k; c++) s -= A[i][c] * x[c];
+      x[i] = Math.abs(A[i][i]) > 1e-14 ? s / A[i][i] : 0.0;
+    }}
+    return x;
+  }}
+
+  function decomposeGoniometerAnglesJS(Rtarget, axesSpec, zeroOffsetsDeg) {{
+    const nStages = axesSpec.length;
+    const base = axesSpec.map(ax => (Number.isFinite(Number(ax.fixed_angle_deg)) ? Number(ax.fixed_angle_deg) : 0.0));
+    const edIdx = [];
+    for (let m = 0; m < nStages; m++) {{
+      if (axesSpec[m].editable !== false) edIdx.push(m);
+    }}
+    if (edIdx.length === 0) return base;
+    const seeds = [base.slice()];
+    if (edIdx.length >= 2) {{
+      const mid = edIdx[Math.min(1, edIdx.length - 1)];
+      [35.0, -35.0, 90.0, -90.0, 145.0].forEach(v => {{
+        const s = base.slice();
+        s[mid] = v;
+        seeds.push(s);
+      }});
+    }} else {{
+      [90.0, -90.0, 180.0].forEach(v => {{
+        const s = base.slice();
+        s[edIdx[0]] = v;
+        seeds.push(s);
+      }});
+    }}
+    let bestAngles = base.slice();
+    let bestErr = Infinity;
+    for (let si = 0; si < seeds.length; si++) {{
+      const cur = seeds[si].slice();
+      for (let it = 0; it < 28; it++) {{
+        const {{ R, jacCols, editableIdx }} = evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, cur);
+        const wErr = so3LogVec(mat3Mul(Rtarget, mat3T(R)));
+        const errNorm = vecNorm(wErr);
+        if (errNorm < 1e-9) break;
+        const dRad = solveSmallDampedLS(jacCols, wErr, 1e-3);
+        let stepMax = 0.0;
+        for (let k = 0; k < editableIdx.length; k++) {{
+          const stepDeg = Math.max(-35.0, Math.min(35.0, (dRad[k] || 0.0) * 180.0 / Math.PI));
+          cur[editableIdx[k]] += stepDeg;
+          if (Math.abs(stepDeg) > stepMax) stepMax = Math.abs(stepDeg);
+        }}
+        if (stepMax < 1e-7) break;
+      }}
+      for (let k = 0; k < edIdx.length; k++) cur[edIdx[k]] = wrapAngleDeg180(cur[edIdx[k]]);
+      const {{ R: Rf }} = evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, cur);
+      const eF = vecNorm(so3LogVec(mat3Mul(Rtarget, mat3T(Rf))));
+      if (eF < bestErr - 1e-7) {{
+        bestErr = eF;
+        bestAngles = cur;
+        if (bestErr < 1e-7) break;
+      }}
+    }}
+    return bestAngles;
+  }}
+
+  function normalizeGonioSpecDoc(doc) {{
+    if (!doc || !Array.isArray(doc.axes) || doc.axes.length === 0) return null;
+    const names = Array.isArray(doc.names) ? doc.names : [];
+    const symbols = Array.isArray(doc.symbols) ? doc.symbols : [];
+    const shortNames = Array.isArray(doc.short_names) ? doc.short_names : [];
+    const editableArr = Array.isArray(doc.editable) ? doc.editable : [];
+    const baseAngles = Array.isArray(doc.base_angles_deg)
+      ? doc.base_angles_deg
+      : (Array.isArray(doc.angles_deg) ? doc.angles_deg : (Array.isArray(doc.default_angles_deg) ? doc.default_angles_deg : []));
+    return doc.axes.map((ax, i) => {{
+      if (ax && !Array.isArray(ax) && typeof ax === "object") {{
+        return {{
+          index: i,
+          name: String(ax.name || names[i] || `axis_${{i}}`),
+          short_label: String(ax.short_label || symbols[i] || shortNames[i] || ax.name || `ax${{i}}`),
+          axis: vecUnit(Array.isArray(ax.axis) && ax.axis.length >= 3 ? ax.axis.slice(0, 3).map(Number) : [0, 1, 0]),
+          sense: Number(ax.sense) < 0 ? -1 : 1,
+          editable: ax.editable !== false,
+          fixed_angle_deg: ax.fixed_angle_deg !== null && ax.fixed_angle_deg !== undefined && Number.isFinite(Number(ax.fixed_angle_deg))
+            ? Number(ax.fixed_angle_deg)
+            : null,
+        }};
+      }}
+      const row = Array.isArray(ax) ? ax : [0, 1, 0, 1];
+      const nm = String(names[i] || `axis_${{i}}`);
+      const sh = String(symbols[i] || shortNames[i] || nm);
+      const isEd = editableArr.length > i ? Boolean(editableArr[i]) : !nm.includes("#");
+      const defAng = baseAngles.length > i && Number.isFinite(Number(baseAngles[i]))
+        ? Number(baseAngles[i])
+        : (!isEd && nm.toLowerCase().includes("alpha") ? 45.0 : 0.0);
+      return {{
+        index: i,
+        name: nm,
+        short_label: sh,
+        axis: vecUnit([Number(row[0]) || 0.0, Number(row[1]) || 0.0, Number(row[2]) || 0.0]),
+        sense: row.length >= 4 && Number(row[3]) < 0 ? -1 : 1,
+        editable: isEd,
+        fixed_angle_deg: isEd ? null : defAng,
+      }};
+    }});
+  }}
+
+  function getGoniometerKinematics() {{
+    const instKey = String(DATA.instrument || "").trim();
+    const rawKin = DATA.goniometer_kinematics && typeof DATA.goniometer_kinematics === "object"
+      ? DATA.goniometer_kinematics
+      : null;
+    const sig = `${{instKey}}|${{rawKin ? (rawKin.axes || []).length : 0}}|${{DATA.frame_index ?? 0}}`;
+    if (_virtGonioKinCache && _virtGonioKinSig === sig && _virtGonioKinCache._rawRef === rawKin) {{
+      return _virtGonioKinCache;
+    }}
+    let axes = normalizeGonioSpecDoc(rawKin);
+    let zeroOffsetsDeg = [];
+    if (axes) {{
+      zeroOffsetsDeg = Array.isArray(rawKin.zero_offsets_deg)
+        ? rawKin.zero_offsets_deg.map(v => Number(v) || 0.0)
+        : new Array(axes.length).fill(0.0);
+    }} else {{
+      const upperMap = Object.create(null);
+      if (INSTRUMENT_GONIOMETERS && typeof INSTRUMENT_GONIOMETERS === "object") {{
+        Object.keys(INSTRUMENT_GONIOMETERS).forEach(k => {{ upperMap[k.toUpperCase()] = INSTRUMENT_GONIOMETERS[k]; }});
+      }}
+      const instDoc = (INSTRUMENT_GONIOMETERS && INSTRUMENT_GONIOMETERS[instKey]) || upperMap[instKey.toUpperCase()] || null;
+      axes = normalizeGonioSpecDoc(instDoc);
+      if (!axes) {{
+        axes = [
+          {{ index: 0, name: "omega", short_label: "ω", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null }},
+          {{ index: 1, name: "chi", short_label: "χ", axis: [0, 0, 1], sense: 1, editable: true, fixed_angle_deg: null }},
+          {{ index: 2, name: "phi", short_label: "φ", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null }},
+        ];
+      }}
+      zeroOffsetsDeg = new Array(axes.length).fill(0.0);
+    }}
+    while (zeroOffsetsDeg.length < axes.length) zeroOffsetsDeg.push(0.0);
+    const rawBaseAngles = rawKin && (Array.isArray(rawKin.base_angles_deg) ? rawKin.base_angles_deg : rawKin.angles_deg);
+    const anglesPerRun = (rawKin && rawKin.angles_per_run && typeof rawKin.angles_per_run === "object")
+      ? rawKin.angles_per_run
+      : {{}};
+    _virtGonioKinCache = {{
+      _rawRef: rawKin,
+      instrument: instKey,
+      axes,
+      zero_offsets_deg: zeroOffsetsDeg,
+      angles_deg: (Array.isArray(rawBaseAngles) && rawBaseAngles.length === axes.length)
+        ? rawBaseAngles.map(Number)
+        : null,
+      angles_per_run: anglesPerRun,
+    }};
+    _virtGonioKinSig = sig;
+    return _virtGonioKinCache;
+  }}
+
+  function getFrameGoniometerAnglesDeg() {{
+    const kin = getGoniometerKinematics();
+    const runIdx = (typeof state !== "undefined" && typeof state.selectedFrameIndex === "number")
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const perRun = kin.angles_per_run && kin.angles_per_run[String(runIdx)];
+    if (Array.isArray(perRun) && perRun.length === kin.axes.length) {{
+      return perRun.map((v, i) => (
+        kin.axes[i].editable === false && kin.axes[i].fixed_angle_deg !== null
+          ? kin.axes[i].fixed_angle_deg
+          : (Number(v) || 0.0)
+      ));
+    }}
+    if (
+      Array.isArray(kin.angles_deg) &&
+      kin.angles_deg.length === kin.axes.length &&
+      runIdx === (typeof DATA.frame_index === "number" ? DATA.frame_index : 0)
+    ) {{
+      return kin.angles_deg.map((v, i) => (
+        kin.axes[i].editable === false && kin.axes[i].fixed_angle_deg !== null
+          ? kin.axes[i].fixed_angle_deg
+          : (Number(v) || 0.0)
+      ));
+    }}
+    const Rframe = getFrameTrueGoniometerR();
+    const decomposed = decomposeGoniometerAnglesJS(Rframe, kin.axes, kin.zero_offsets_deg);
+    if (kin.angles_per_run) kin.angles_per_run[String(runIdx)] = decomposed.slice();
+    return decomposed;
+  }}
+
+  function syncVirtualGonioFromFrame(forceReset = false) {{
+    const kin = getGoniometerKinematics();
+    const runIdx = (typeof state !== "undefined" && typeof state.selectedFrameIndex === "number")
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const Rframe = getFrameTrueGoniometerR();
+    const runKey = `${{kin.instrument}}|${{runIdx}}|${{Rframe[0][0].toFixed(6)}},${{Rframe[0][1].toFixed(6)}},${{Rframe[1][2].toFixed(6)}},${{Rframe[2][2].toFixed(6)}}`;
+    const frameAngles = getFrameGoniometerAnglesDeg();
+    const {{ R: RkinFrame }} = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, frameAngles);
+    _virtGonioResidualR = mat3Mul(mat3T(RkinFrame), Rframe);
+    if (
+      forceReset ||
+      typeof state === "undefined" ||
+      !Array.isArray(state.gonioAnglesDeg) ||
+      state.gonioAnglesDeg.length !== kin.axes.length ||
+      _virtGonioSyncedRunKey !== runKey
+    ) {{
+      _virtGonioSyncedRunKey = runKey;
+      if (typeof state !== "undefined") {{
+        state.gonioAnglesDeg = frameAngles.slice();
+      }}
+    }}
+    return typeof state !== "undefined" && Array.isArray(state.gonioAnglesDeg)
+      ? state.gonioAnglesDeg
+      : frameAngles;
+  }}
+
+  function evalVirtualGoniometerR(anglesDeg) {{
+    const kin = getGoniometerKinematics();
+    syncVirtualGonioFromFrame(false);
+    const angs = Array.isArray(anglesDeg) && anglesDeg.length === kin.axes.length
+      ? anglesDeg
+      : (state.gonioAnglesDeg || getFrameGoniometerAnglesDeg());
+    const {{ R: Rkin }} = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, angs);
+    return mat3Mul(Rkin, _virtGonioResidualR);
+  }}
+
+  function isVirtualGonioMatrixOffset() {{
+    if (typeof state === "undefined" || !Array.isArray(state.gonioAnglesDeg)) return false;
+    const kin = getGoniometerKinematics();
+    if (state.gonioAnglesDeg.length !== kin.axes.length) return false;
+    const Rframe = getFrameTrueGoniometerR();
+    const Rvirt = evalVirtualGoniometerR(state.gonioAnglesDeg);
+    return mat3FrobDiff(Rvirt, Rframe) > 1e-4;
+  }}
+
+  function isVirtualGonioPlanningActive() {{
+    if (typeof state === "undefined") return false;
+    return state.goniometerLocked === false || isVirtualGonioMatrixOffset();
+  }}
+
+  function formatVirtualGonioSummary(anglesDeg) {{
+    const kin = getGoniometerKinematics();
+    const angs = Array.isArray(anglesDeg) && anglesDeg.length === kin.axes.length
+      ? anglesDeg
+      : syncVirtualGonioFromFrame(false);
+    const parts = [];
+    for (let i = 0; i < kin.axes.length; i++) {{
+      const ax = kin.axes[i];
+      if (ax.editable === false) continue;
+      parts.push(`${{ax.short_label}}=${{(Number(angs[i]) || 0.0).toFixed(1)}}°`);
+    }}
+    return parts.length > 0 ? parts.join(" ") : "—";
+  }}
+
+  // Continuous Lie-bracket gimbal-lock-breaking differential IK step in Lab space:
+  // Projects an arbitrary Lab-frame incremental rotation vector dPsiLab onto the goniometer's
+  // editable motor degrees of freedom while smoothly opening singular configurations (e.g. chi=0° or kappa=0°).
+  function stepVirtualGoniometerByLabRotVec(dPsiLab, opts = null) {{
+    const kin = getGoniometerKinematics();
+    const curAngles = syncVirtualGonioFromFrame(false).slice();
+    const initChain = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, curAngles);
+    const edIdx = initChain.editableIdx;
+    if (edIdx.length === 0) return false;
+    const psiNorm = vecNorm(dPsiLab);
+    if (!(psiNorm > 1e-9)) return false;
+
+    const Rcur = mat3Mul(initChain.R, _virtGonioResidualR);
+    const Rdes = mat3Mul(so3ExpVec(dPsiLab), Rcur);
+    const work = curAngles.slice();
+
+    // Universal Lie-bracket continuous gimbal-lock escape predictor for 3-DOF goniometers:
+    // Whenever outer j0 and middle j1 are non-collinear (||j0 x j1|| > 0.15) while outer j0 and inner j2
+    // approach collinearity (s_gl = ||j0 x j2|| < 0.22), e2 = unit(j0 x j1) = d(j1)/d(theta0) is the
+    // singular direction orthogonal to span(j0, j1, j2). Counter-rotating (theta0, theta2) in the
+    // nullspace while nudging theta1 generates exact second-order rotation along j0 x j1 = e2!
+    if (edIdx.length === 3) {{
+      const j0 = initChain.jacCols[0];
+      const j1 = initChain.jacCols[1];
+      const j2 = initChain.jacCols[2];
+      const c01 = vecCross(j0, j1);
+      const n01 = vecNorm(c01);
+      const sGl = vecNorm(vecCross(j0, j2));
+      const sThresh = 0.22;
+      if (n01 > 0.15 && sGl < sThresh) {{
+        const e2 = [c01[0] / n01, c01[1] / n01, c01[2] / n01];
+        const psi2 = vecDot(dPsiLab, e2);
+        if (Math.abs(psi2) > 1e-6) {{
+          const ratio = sGl / sThresh;
+          const wGl = (1.0 - ratio * ratio) * (1.0 - ratio * ratio);
+          const epsDeg = 0.25;
+          const pPlus = work.slice(); pPlus[edIdx[1]] += epsDeg;
+          const pMinus = work.slice(); pMinus[edIdx[1]] -= epsDeg;
+          const chPlus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pPlus);
+          const chMinus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pMinus);
+          const sPlus = vecNorm(vecCross(chPlus.jacCols[0], chPlus.jacCols[2]));
+          const sMinus = vecNorm(vecCross(chMinus.jacCols[0], chMinus.jacCols[2]));
+          const sOpen = sPlus >= sMinus - 1e-9 ? 1.0 : -1.0;
+          const align02 = vecDot(j0, j2) >= 0.0 ? 1.0 : -1.0;
+          const psiSign = psi2 >= 0.0 ? 1.0 : -1.0;
+          const dTheta1Rad = sOpen * wGl * Math.abs(psi2);
+          const dGammaRad = sOpen * psiSign * wGl * Math.min(0.085, 2.8 * Math.abs(psi2) + 0.018);
+          work[edIdx[0]] += dGammaRad * 180.0 / Math.PI;
+          work[edIdx[1]] += dTheta1Rad * 180.0 / Math.PI;
+          work[edIdx[2]] -= align02 * dGammaRad * 180.0 / Math.PI;
+        }}
+      }}
+    }}
+
+    // Trust-region damped Gauss-Newton / Levenberg-Marquardt refinement onto Rdes
+    const maxStepRad = 0.095;
+    for (let it = 0; it < 4; it++) {{
+      const ch = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, work);
+      const Rk = mat3Mul(ch.R, _virtGonioResidualR);
+      const wErr = so3LogVec(mat3Mul(Rdes, mat3T(Rk)));
+      if (vecNorm(wErr) < 1e-8) break;
+      let sSing = 1.0;
+      if (ch.jacCols.length >= 3) {{
+        sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[2]));
+      }} else if (ch.jacCols.length === 2) {{
+        sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[1]));
+      }}
+      const damp = sSing < 0.18 ? 0.035 * (1.0 - sSing / 0.18) + 1e-3 : 1e-3;
+      const dRad = solveSmallDampedLS(ch.jacCols, wErr, damp);
+      let maxAbs = 0.0;
+      for (let k = 0; k < dRad.length; k++) {{
+        if (Math.abs(dRad[k]) > maxAbs) maxAbs = Math.abs(dRad[k]);
+      }}
+      const scale = maxAbs > maxStepRad ? (maxStepRad / maxAbs) : 1.0;
+      for (let k = 0; k < edIdx.length; k++) {{
+        work[edIdx[k]] += (dRad[k] || 0.0) * scale * 180.0 / Math.PI;
+      }}
+      if (maxAbs * scale < 1e-7) break;
+    }}
+
+    return applyGoniometerAngleChange(work, opts);
+  }}
+
+  function holroydArcballVec(px, py, rectW, rectH) {{
+    const rBall = 0.44 * Math.max(40.0, Math.min(rectW, rectH));
+    const x = (px - 0.5 * rectW) / rBall;
+    const y = (0.5 * rectH - py) / rBall;
+    const d2 = x * x + y * y;
+    // Smooth Holroyd sphere-plus-hyperbolic sheet (C^1 across r = 1/sqrt(2))
+    const z = d2 <= 0.5 ? Math.sqrt(1.0 - d2) : 0.5 / Math.sqrt(d2);
+    return vecUnit([x, y, z]);
+  }}
+
+  function holroydArcballDeltaLab(x0, y0, x1, y1, rectW, rectH) {{
+    const v0 = holroydArcballVec(x0, y0, rectW, rectH);
+    const v1 = holroydArcballVec(x1, y1, rectW, rectH);
+    const axisCam = vecCross(v0, v1);
+    const sinA = vecNorm(axisCam);
+    if (sinA < 1e-8) return [0.0, 0.0, 0.0];
+    const cosA = Math.max(-1.0, Math.min(1.0, vecDot(v0, v1)));
+    const ang = Math.atan2(sinA, cosA) * 1.15;
+    const wCam = [
+      (axisCam[0] / sinA) * ang,
+      (axisCam[1] / sinA) * ang,
+      (axisCam[2] / sinA) * ang,
+    ];
+    const yawRad = (state.wulffYawDeg || 0.0) * Math.PI / 180.0;
+    const pitchRad = (state.wulffPitchDeg || 0.0) * Math.PI / 180.0;
+    const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
+    const cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
+    const Rc = [
+      [cy, 0.0, -sy],
+      [-sp * sy, cp, -sp * cy],
+      [cp * sy, sp, cp * cy],
+    ];
+    return mat3Vec(mat3T(Rc), wCam);
+  }}
+
+  function applyGoniometerAngleChange(nextAnglesDeg, opts = null) {{
+    const kin = getGoniometerKinematics();
+    syncVirtualGonioFromFrame(false);
+    const RgOld = getActiveGoniometerR();
+    const cleaned = kin.axes.map((ax, i) => {{
+      if (ax.editable === false && ax.fixed_angle_deg !== null) return ax.fixed_angle_deg;
+      const v = Number(nextAnglesDeg && nextAnglesDeg[i]);
+      return Number.isFinite(v) ? v : (Number(state.gonioAnglesDeg && state.gonioAnglesDeg[i]) || 0.0);
+    }});
+    state.gonioAnglesDeg = cleaned;
+    const RgNew = getActiveGoniometerR();
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.rebindLabFixedCenter === "function") {{
+      nodalCtrl.rebindLabFixedCenter(RgOld, RgNew);
+    }}
+    const isDragging = Boolean(opts && opts.dragging);
+    repredictPeaksDynamic({{ virtualGonioDrag: isDragging }});
+    _nodalPointsCacheSig = "";
+    _holzCacheSig = "";
+    _dynZolzCacheSig = "";
+    _zoneHolzCountsCacheSig = "";
+    _detLayerCacheKey = "";
+    _wulffPoolCache.sig = "";
+    _wulffLodCache.sig = "";
+    _lastDetRenderSig = "";
+    _lastWulffRenderSig = "";
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.invalidate3D === "function") {{
+      nodalCtrl.invalidate3D();
+    }}
+    updateHUD();
+    renderZoneList();
+    renderDetector();
+    renderStereoInset(true);
+    return true;
+  }}
+
+  function resetVirtualGoniometerToFrame() {{
+    const frameAngles = getFrameGoniometerAnglesDeg();
+    return applyGoniometerAngleChange(frameAngles, {{ dragging: false }});
+  }}
+
+  function sphDegToLabUnit(azDeg, elDeg) {{
+    const az = (Number(azDeg) || 0.0) * Math.PI / 180.0;
+    const el = (Number(elDeg) || 0.0) * Math.PI / 180.0;
+    const cel = Math.cos(el);
+    return [cel * Math.sin(az), Math.sin(el), cel * Math.cos(az)];
+  }}
+
+  // Build stationary Lab-frame polychromatic Ewald "horns" for every physical detector bank
+  function getLabEwaldHorns() {{
+    const ki = getActiveIncidentBeam();
+    const wlMin = Math.max(0.05, Number(state.lamMin) || 0.5);
+    const wlMax = Math.max(wlMin + 0.02, Number(state.lamMax) || 4.5);
+    const dMin = Math.max(0.25, Number(state.dMin) || 1.5);
+    const invDmin = 1.0 / dMin;
+    const detCfgSig = computeDetectorConfigsSignature(DATA.detector_configs);
+    const sig = [
+      PANELS.length,
+      detCfgSig,
+      ki[0].toFixed(5), ki[1].toFixed(5), ki[2].toFixed(5),
+      wlMin.toFixed(4), wlMax.toFixed(4), dMin.toFixed(4),
+    ].join("|");
+    if (_ewaldHornsCacheVal && _ewaldHornsCacheSig === sig) return _ewaldHornsCacheVal;
+
+    const rawLoops = [];
+    if (Array.isArray(PANELS) && PANELS.length > 0) {{
+      for (let pi = 0; pi < PANELS.length; pi++) {{
+        const p = PANELS[pi];
+        if (Array.isArray(p.outline_sph) && p.outline_sph.length >= 4) {{
+          const pts = p.outline_sph;
+          const n = pts.length > 4 && Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1]) < 1e-4
+            ? pts.length - 1
+            : pts.length;
+          const kfLoop = [];
+          for (let k = 0; k < n; k++) kfLoop.push(sphDegToLabUnit(pts[k][0], pts[k][1]));
+          const stepC = Math.max(1, Math.round(n / 4));
+          rawLoops.push({{ bank: p.bank, kfLoop, cornerIdx: [0, stepC % n, (2 * stepC) % n, (3 * stepC) % n] }});
+        }} else if (
+          Number.isFinite(p.az_min) && Number.isFinite(p.az_max) &&
+          Number.isFinite(p.el_min) && Number.isFinite(p.el_max)
+        ) {{
+          const kfLoop = [];
+          const cornerIdx = [];
+          const segSteps = 6;
+          const edges = [
+            [p.az_min, p.el_min, p.az_max, p.el_min],
+            [p.az_max, p.el_min, p.az_max, p.el_max],
+            [p.az_max, p.el_max, p.az_min, p.el_max],
+            [p.az_min, p.el_max, p.az_min, p.el_min],
+          ];
+          for (let ei = 0; ei < 4; ei++) {{
+            cornerIdx.push(kfLoop.length);
+            const [a0, e0, a1, e1] = edges[ei];
+            for (let s = 0; s < segSteps; s++) {{
+              const t = s / segSteps;
+              kfLoop.push(sphDegToLabUnit(a0 + (a1 - a0) * t, e0 + (e1 - e0) * t));
+            }}
+          }}
+          rawLoops.push({{ bank: p.bank, kfLoop, cornerIdx }});
+        }}
+      }}
+    }}
+    if (rawLoops.length === 0) {{
+      const sLab = getActiveSampleOffsetLab();
+      const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
+      for (let pi = 0; pi < fullPanels.length; pi++) {{
+        const fp = fullPanels[pi];
+        const segSteps = 6;
+        const uvEdges = [
+          [0, 0, fp.widthM, 0],
+          [fp.widthM, 0, fp.widthM, fp.heightM],
+          [fp.widthM, fp.heightM, 0, fp.heightM],
+          [0, fp.heightM, 0, 0],
+        ];
+        const kfLoop = [];
+        const cornerIdx = [];
+        for (let ei = 0; ei < 4; ei++) {{
+          cornerIdx.push(kfLoop.length);
+          const [u0, v0, u1, v1] = uvEdges[ei];
+          for (let s = 0; s < segSteps; s++) {{
+            const t = s / segSteps;
+            const u = u0 + (u1 - u0) * t;
+            const v = v0 + (v1 - v0) * t;
+            const dx = fp.oRelX + u * fp.pdx + v * fp.sdx;
+            const dy = fp.oRelY + u * fp.pdy + v * fp.sdy;
+            const dz = fp.oRelZ + u * fp.pdz + v * fp.sdz;
+            kfLoop.push(vecUnit([dx, dy, dz]));
+          }}
+        }}
+        rawLoops.push({{ bank: fp.bid, kfLoop, cornerIdx }});
+      }}
+    }}
+
+    const banks = [];
+    for (let bi = 0; bi < rawLoops.length; bi++) {{
+      const rl = rawLoops[bi];
+      const sHatLoop = [];
+      const innerLoopLab = [];
+      const outerLoopLab = [];
+      let anyValid = false;
+      for (let k = 0; k < rl.kfLoop.length; k++) {{
+        const kf = rl.kfLoop[k];
+        const sx = kf[0] - ki[0];
+        const sy = kf[1] - ki[1];
+        const sz = kf[2] - ki[2];
+        const sNorm = Math.hypot(sx, sy, sz);
+        if (sNorm < 1e-4) continue;
+        const ux = sx / sNorm, uy = sy / sNorm, uz = sz / sNorm;
+        const gMin = sNorm / wlMax;
+        const gMaxRaw = Math.min(sNorm / wlMin, invDmin);
+        if (gMin <= invDmin * 1.001) anyValid = true;
+        const gIn = Math.min(gMin, invDmin);
+        const gOut = Math.max(gIn, gMaxRaw);
+        sHatLoop.push([ux, uy, uz]);
+        innerLoopLab.push([ux * gIn, uy * gIn, uz * gIn]);
+        outerLoopLab.push([ux * gOut, uy * gOut, uz * gOut]);
+      }}
+      if (anyValid && sHatLoop.length >= 4) {{
+        banks.push({{
+          bank: rl.bank,
+          sHatLoop,
+          innerLoopLab,
+          outerLoopLab,
+          cornerIdx: rl.cornerIdx.filter(idx => idx < sHatLoop.length),
+        }});
+      }}
+    }}
+    _ewaldHornsCacheSig = sig;
+    _ewaldHornsCacheVal = {{ banks, kiLab: ki.slice() }};
+    return _ewaldHornsCacheVal;
+  }}
+
+  // Build full-sphere crystal lattice reflection pool during Virtual Goniometer planning so
+  // reflections outside the stationary Ewald horns visibly rotate into and through the horns!
+  function getPlanningCrystalPool() {{
+    const ub = getActiveUbMatrix();
+    if (!ub) return null;
+    const dFloor = getDynamicDminFloor();
+    const dMinEff = Math.max(dFloor, Number(state.dMin) || dFloor);
+    const pool = ensureDynamicHklPool(dMinEff);
+    if (!pool) return null;
+    const nActive = countPoolPrefixForDMin(pool, dMinEff);
+    if (nActive <= 0) return null;
+    const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
+    const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}`;
+    const baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
+    if (_planningPoolCacheSig !== baseSig) {{
+      const maxPoolSpots = 2400;
+      const stride = nActive > maxPoolSpots ? (nActive / maxPoolSpots) : 1.0;
+      const count = Math.min(nActive, maxPoolSpots);
+      const arr = [];
+      const {{
+        hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
+        asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
+      }} = pool;
+      for (let k = 0; k < count; k++) {{
+        const idx = stride > 1.0 ? Math.min(nActive - 1, Math.floor(k * stride)) : k;
+        const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
+        const dVal = dArr[idx];
+        const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
+        const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
+        const qHat = [g0 / gn, g1 / gn, g2 / gn];
+        const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
+        const orbitId = `${{ah}},${{ak}},${{al}}`;
+        const hkStr = `${{h}},${{kk}},${{l}}`;
+        const pObj = {{
+          id: -(idx + 1),
+          hkl: [h, kk, l],
+          asu_hkl: [ah, ak, al],
+          asu_orbit_id: orbitId,
+          asu_friedel: Boolean(asuFrArr[idx]),
+          asu_bijvoet_parity: Number(asuBijArr[idx]),
+          orbit_color_idx: Number(orbColArr[idx]),
+          harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
+          d_spacing: Number(dVal.toFixed(4)),
+          wavelength: 0.5 * ((Number(state.lamMin) || 1.5) + (Number(state.lamMax) || 3.5)),
+          intensity: 1.0,
+          sigma: 1.0,
+          indexed: true,
+          peak_source: "predicted",
+          q_hat: qHat,
+          shape_kind: "circle",
+          _inEwaldHorn: false,
+        }};
+        if (_baselineMeasCache) {{
+          const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
+                       (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
+                       null;
+          if (Array.isArray(fHit) && fHit.length >= 4) {{
+            pObj.mtz_f = Number(fHit[0]);
+            if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
+              pObj.mtz_sigf = Number(fHit[1]);
+            }}
+            pObj.mtz_fsigf = Number(fHit[2]);
+            pObj.mtz_i_norm = Number(fHit[3]);
+          }}
+          const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
+                         (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
+                         null;
+          if (Array.isArray(mtzHit) && mtzHit.length >= 2) {{
+            const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
+            pObj.mtz_i = ivM;
+            pObj.mtz_sigi = Number(mtzHit[1]);
+            pObj.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pObj.mtz_fsigf === "number")
+              ? pObj.mtz_fsigf
+              : Number((ivM / svM).toFixed(3));
+          }}
+        }}
+        arr.push(pObj);
+      }}
+      _planningPoolCacheSig = baseSig;
+      _planningPoolCacheArr = arr;
+    }}
+
+    // Overlay live in-horn PEAKS so active reflections carry exact detector bank/x/y/wavelength and light up!
+    const inHornByHkl = new Map();
+    for (let i = 0; i < PEAKS.length; i++) {{
+      const p = PEAKS[i];
+      if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      p._inEwaldHorn = true;
+      inHornByHkl.set(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`, p);
+    }}
+    const merged = [];
+    const includedHkls = new Set();
+    inHornByHkl.forEach((p, hk) => {{
+      includedHkls.add(hk);
+      merged.push(p);
+    }});
+    for (let i = 0; i < _planningPoolCacheArr.length; i++) {{
+      const gp = _planningPoolCacheArr[i];
+      const hk = `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
+      if (!includedHkls.has(hk)) {{
+        gp._inEwaldHorn = false;
+        merged.push(gp);
+      }}
+    }}
+    return merged;
+  }}
+
+  // Dynamically raycast ZOLZ (n = 0) zone conics onto stationary detector banks when R_virt != R_frame
+  function getDynamicZolzSegmentsForZone(zone, isSph) {{
+    const ub = getActiveUbMatrix();
+    const invUb = ub ? mat3Inv(ub) : null;
+    if (!invUb || !zone || !Array.isArray(zone.uvw) || zone.uvw.length !== 3) return [];
+    const Rg = getActiveGoniometerR();
+    const ki = getActiveIncidentBeam();
+    const sLab = getActiveSampleOffsetLab();
+    const wlMax = Math.max(0.05, Number(state.lamMax) || 4.5);
+    const dMin = Math.max(0.1, Number(state.dMin) || 0.8);
+    const sig = [
+      Rg[0][0].toFixed(5), Rg[0][1].toFixed(5), Rg[0][2].toFixed(5),
+      Rg[1][0].toFixed(5), Rg[1][1].toFixed(5), Rg[1][2].toFixed(5),
+      wlMax.toFixed(4), dMin.toFixed(4), PANELS.length,
+    ].join("|");
+    if (_dynZolzCacheSig !== sig) {{
+      _dynZolzCacheSig = sig;
+      _dynZolzCacheMap = new Map();
+    }}
+    const zKey = `${{zone.zone_id}}|${{isSph ? 1 : 0}}`;
+    if (_dynZolzCacheMap.has(zKey)) return _dynZolzCacheMap.get(zKey);
+
+    const u = zone.uvw[0], v = zone.uvw[1], w = zone.uvw[2];
+    const tc = [
+      invUb[0][0] * u + invUb[1][0] * v + invUb[2][0] * w,
+      invUb[0][1] * u + invUb[1][1] * v + invUb[2][1] * w,
+      invUb[0][2] * u + invUb[1][2] * v + invUb[2][2] * w,
+    ];
+    if (vecNorm(tc) < 1e-6) return [];
+    const tLab = vecUnit(mat3Vec(Rg, tc));
+    const cVal = vecDot(ki, tLab);
+    if (Math.abs(cVal) >= 0.9996) return [];
+    const sVal = Math.sqrt(Math.max(0.0, 1.0 - cVal * cVal));
+    const ref = Math.abs(tLab[0]) < 0.9 ? [1.0, 0.0, 0.0] : [0.0, 1.0, 0.0];
+    const e1 = vecUnit(vecCross(tLab, ref));
+    const e2 = vecUnit(vecCross(tLab, e1));
+    const cos2ThetaMin = 1.0 - (wlMax * wlMax) / (2.0 * dMin * dMin);
+
+    const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
+    const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
+    const rFallback = estimateDetectorRadiusM(fullPanels);
+    const hasPanels = Array.isArray(PANELS) && PANELS.length > 0;
+    const cylSegs = [], sphSegs = [];
+    let curCyl = [], curSph = [];
+    let prevBid = null, prevAz = null;
+    const flushSeg = () => {{
+      if (curCyl.length >= 2) {{
+        cylSegs.push(curCyl);
+        sphSegs.push(curSph);
+      }}
+      curCyl = []; curSph = []; prevBid = null; prevAz = null;
+    }};
+    const nSamples = 240;
+    for (let step = 0; step <= nSamples; step++) {{
+      const ang = (step / nSamples) * Math.PI * 2.0;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const kfx = cVal * tLab[0] + sVal * (ca * e1[0] + sa * e2[0]);
+      const kfy = cVal * tLab[1] + sVal * (ca * e1[1] + sa * e2[1]);
+      const kfz = cVal * tLab[2] + sVal * (ca * e1[2] + sa * e2[2]);
+      const cos2Theta = kfx * ki[0] + kfy * ki[1] + kfz * ki[2];
+      if (cos2Theta > 0.9995 || cos2Theta < cos2ThetaMin) {{
+        flushSeg();
+        continue;
+      }}
+      let azDeg = 0.0, yM = 0.0, elDeg = 0.0, bid = 0;
+      if (fullPanels.length > 0) {{
+        const hit = raycastSingleDirToFullPanels(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels);
+        if (!hit) {{ flushSeg(); continue; }}
+        [azDeg, yM, elDeg] = labToCyl(hit.pt);
+        bid = hit.bid;
+      }} else {{
+        const horiz = Math.hypot(kfx, kfz);
+        if (horiz < 0.08) {{ flushSeg(); continue; }}
+        const tCyl = rFallback / horiz;
+        [azDeg, yM, elDeg] = labToCyl([sx0 + tCyl * kfx, sy0 + tCyl * kfy, sz0 + tCyl * kfz]);
+        if (hasPanels) {{
+          let matchBank = null;
+          for (let pi = 0; pi < PANELS.length; pi++) {{
+            const p = PANELS[pi];
+            if (azDeg >= p.az_min && azDeg <= p.az_max && yM >= p.y_min && yM <= p.y_max) {{
+              matchBank = p.id || (pi + 1);
+              break;
+            }}
+          }}
+          if (matchBank === null) {{ flushSeg(); continue; }}
+          bid = matchBank;
+        }}
+      }}
+      if (prevBid !== null && (bid !== prevBid || Math.abs(azDeg - prevAz) > 90.0)) flushSeg();
+      curCyl.push([azDeg, yM]);
+      curSph.push([azDeg, elDeg]);
+      prevBid = bid;
+      prevAz = azDeg;
+    }}
+    flushSeg();
+    _dynZolzCacheMap.set(`${{zone.zone_id}}|0`, cylSegs);
+    _dynZolzCacheMap.set(`${{zone.zone_id}}|1`, sphSegs);
+    return isSph ? sphSegs : cylSegs;
+  }}
+
   function repredictPeaksDynamic(opts = null) {{
     if (!canRepredictDynamic()) return false;
     const dFloor = getDynamicDminFloor();
@@ -15625,7 +17050,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     PREDICTED_PEAKS = framePeaks;
 
     // Refresh zone peak counts and live per-zone RMS for whichever peak source is active
-    const zoneStatsPeaks = state.peakSource === "integrated"
+    const virtGonioActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    const isVirtDrag = Boolean(opts && opts.virtualGonioDrag);
+    const zoneStatsPeaks = (state.peakSource === "integrated" && !virtGonioActive)
       ? INTEGRATED_PEAKS.filter(isPeakVisible)
       : framePeaks;
     refreshZonesAngularStatsJS(zoneStatsPeaks);
@@ -15645,9 +17072,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       PREDICTED_SAMPLE_PEAKS.length > 0 &&
       PREDICTED_SAMPLE_PEAKS !== PREDICTED_PEAKS
     ) ? PREDICTED_SAMPLE_PEAKS : null;
-    if (nRuns <= 1 || (pool && nActive * nRuns <= 600000 && (state.wulffScope === "all_runs" || state.peakSource === "predicted"))) {{
+    if (isVirtDrag) {{
+      if (!prevMultiRunSample) PREDICTED_SAMPLE_PEAKS = framePeaks;
+    }} else if (nRuns <= 1 || (pool && nActive * nRuns <= 600000 && (state.wulffScope === "all_runs" || state.peakSource === "predicted" || virtGonioActive))) {{
       repredictMultiRunSamplePeaks(pool, nActive, wlMin, wlMax, dMinEff, activeRunIdx, framePeaks);
-    }} else if (state.peakSource === "integrated" || state.wulffScope !== "all_runs") {{
+    }} else if ((state.peakSource === "integrated" && !virtGonioActive) || state.wulffScope !== "all_runs") {{
       // Defer multi-run predicted raycast while viewing Integrated peaks or 1-Frame scope;
       // flush on demand as soon as the user switches to Predicted + All-Runs.
       if (!prevMultiRunSample) PREDICTED_SAMPLE_PEAKS = framePeaks;
@@ -15677,9 +17106,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _dynPredEpoch++;
     // Never auto-switch peakSource when changing d_min or wavelength:
     // - In Integrated ("integrated") mode, filter existing integrated peaks (1-Frame and All-Runs)
-    //   via isPeakVisible without inventing unintegrated peaks.
-    // - In Predicted ("predicted") mode, update PEAKS and SAMPLE_PEAKS across runs.
-    if (state.peakSource === "predicted") {{
+    //   via isPeakVisible without inventing unintegrated peaks — EXCEPT while Virtual Goniometer
+    //   planning is active (unlocked or offset from R_frame), where virtual predicted reflections
+    //   must be displayed on the virtual detector!
+    if (state.peakSource === "predicted" || virtGonioActive) {{
       if (
         opts && opts.userAdjusted &&
         (
@@ -15941,6 +17371,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     wulffPitchDeg: 0.0,
     wulffZoom: 1.0,
     recip3dZoom: 1.0,
+    goniometerLocked: true,        // Locked by default; unlock to project 3D/Wulff drags & angle edits onto motor DOFs
+    gonioAnglesDeg: null,          // Active virtual goniometer motor angles [deg] per kinematic stage
     stereoViewMode: "wulff",       // "wulff" | "recip3d"
     showNodalSurfacesRe: true,     // Cyan Re(Z)=0 nodal surface in 3D Reciprocal Space
     showNodalSurfacesIm: true,     // Coral-Rose Im(Z)=0 nodal surface in 3D Reciprocal Space
@@ -20092,17 +21524,193 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const elZones = document.getElementById("val-zones");
     if (elZones) elZones.textContent = zonesText;
     const elGonio = document.getElementById("val-gonio");
+    const gonioPill = document.getElementById("hud-gonio-pill");
+    const btnGonioLock = document.getElementById("btn-gonio-lock");
+    const btnGonioReset = document.getElementById("btn-gonio-reset");
+    const isUnlocked = state.goniometerLocked === false;
+    const isOffset = typeof isVirtualGonioMatrixOffset === "function" ? isVirtualGonioMatrixOffset() : false;
+    const fmtVirtGonio = () => (typeof formatVirtualGonioSummary === "function" ? formatVirtualGonioSummary() : "—");
+    if (gonioPill && gonioPill.classList && typeof gonioPill.classList.toggle === "function") {{
+      gonioPill.classList.toggle("unlocked", isUnlocked);
+    }}
+    if (btnGonioLock) {{
+      if (btnGonioLock.classList && typeof btnGonioLock.classList.toggle === "function") {{
+        btnGonioLock.classList.toggle("unlocked", isUnlocked);
+      }}
+      if (typeof btnGonioLock.setAttribute === "function") {{
+        btnGonioLock.setAttribute("aria-pressed", isUnlocked ? "false" : "true");
+      }}
+      btnGonioLock.textContent = isUnlocked ? "🔓" : "🔒";
+      setElementTooltip(
+        btnGonioLock,
+        isUnlocked
+          ? "Goniometer UNLOCKED (Experiment Planning Mode): Dragging 3D Reciprocal Space or Wulff Sphere projects onto goniometer motor DOFs while Ewald horns stay stationary. Click to lock."
+          : "Goniometer LOCKED to frame orientation: Click to unlock virtual goniometer planning & direct motor angle controls."
+      );
+    }}
+    if (btnGonioReset && btnGonioReset.style) {{
+      btnGonioReset.style.display = (isUnlocked || isOffset) ? "inline-flex" : "none";
+      btnGonioReset.disabled = !isOffset;
+      btnGonioReset.style.opacity = isOffset ? "1" : "0.42";
+    }}
     let gonioText = "—";
     if (elGonio) {{
       const frames = DATA.frames || [];
       const fIdx = typeof DATA.frame_index === "number" ? DATA.frame_index : 0;
       const curF = frames[fIdx];
-      gonioText = (curF && curF.motor_summary) || DATA.goniometer_summary || "—";
-      elGonio.textContent = gonioText;
+      const baseSummary = (curF && curF.motor_summary) || DATA.goniometer_summary || fmtVirtGonio();
+      if (!isUnlocked && !isOffset) {{
+        gonioText = baseSummary || "—";
+        elGonio.textContent = gonioText;
+      }} else if (!isUnlocked && isOffset) {{
+        gonioText = `${{fmtVirtGonio()}} (plan)`;
+        elGonio.textContent = gonioText;
+      }} else {{
+        gonioText = fmtVirtGonio();
+        const activeFocused = typeof document !== "undefined" ? document.activeElement : null;
+        const editingInside = Boolean(activeFocused && elGonio.contains && elGonio.contains(activeFocused) && activeFocused.tagName === "INPUT");
+        if (!editingInside && typeof renderUnlockedGonioDofChips === "function") {{
+          renderUnlockedGonioDofChips(elGonio);
+        }}
+      }}
     }}
     syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText }});
     drawHistogram(visiblePeaks);
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
+  }}
+
+  function renderUnlockedGonioDofChips(container) {{
+    if (!container || typeof document === "undefined") return;
+    const kin = getGoniometerKinematics();
+    const angs = syncVirtualGonioFromFrame(false);
+    container.innerHTML = "";
+    const wrap = document.createElement("span");
+    wrap.className = "gonio-dof-list";
+    const stepForEvent = (ev) => (ev && ev.shiftKey ? 5.0 : (ev && ev.altKey ? 0.1 : 1.0));
+    const stepAxis = (axisIndex, deltaDeg) => {{
+      const cur = syncVirtualGonioFromFrame(false).slice();
+      cur[axisIndex] = (Number(cur[axisIndex]) || 0.0) + deltaDeg;
+      applyGoniometerAngleChange(cur, {{ dragging: false }});
+    }};
+    for (let i = 0; i < kin.axes.length; i++) {{
+      const ax = kin.axes[i];
+      if (ax.editable === false) continue;
+      const chip = document.createElement("span");
+      chip.className = "gonio-dof-chip";
+      chip.dataset.axisIndex = String(i);
+      chip.dataset.axisName = ax.name;
+      setElementTooltip(
+        chip,
+        `${{ax.name}} (${{ax.short_label}}): Click angle to enter degrees, ▲/▼ or scroll wheel to step (±1°, Shift ±5°, Alt ±0.1°). Unrestricted 360° range.`
+      );
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "gonio-dof-name";
+      nameEl.textContent = ax.short_label;
+      chip.appendChild(nameEl);
+
+      const valBtn = document.createElement("span");
+      valBtn.className = "gonio-dof-val";
+      valBtn.tabIndex = 0;
+      valBtn.textContent = `${{(Number(angs[i]) || 0.0).toFixed(1)}}°`;
+
+      const openInlineEditor = () => {{
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.inputMode = "decimal";
+        inp.className = "gonio-dof-input";
+        inp.value = (Number(syncVirtualGonioFromFrame(false)[i]) || 0.0).toFixed(2);
+        let finished = false;
+        const commit = (applyVal) => {{
+          if (finished) return;
+          finished = true;
+          if (applyVal) {{
+            const parsed = parseFloat(String(inp.value).replace(/°/g, "").trim());
+            if (Number.isFinite(parsed)) {{
+              const next = syncVirtualGonioFromFrame(false).slice();
+              next[i] = parsed;
+              applyGoniometerAngleChange(next, {{ dragging: false }});
+              return;
+            }}
+          }}
+          updateHUD();
+        }};
+        inp.addEventListener("keydown", (kev) => {{
+          kev.stopPropagation();
+          if (kev.key === "Enter") {{
+            kev.preventDefault();
+            commit(true);
+          }} else if (kev.key === "Escape") {{
+            kev.preventDefault();
+            commit(false);
+          }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
+            kev.preventDefault();
+            const sgn = kev.key === "ArrowUp" ? 1.0 : -1.0;
+            const step = stepForEvent(kev) * sgn;
+            const curVal = parseFloat(String(inp.value).replace(/°/g, "").trim());
+            const baseV = Number.isFinite(curVal) ? curVal : (Number(syncVirtualGonioFromFrame(false)[i]) || 0.0);
+            const nextV = baseV + step;
+            inp.value = nextV.toFixed(2);
+            const nextArr = syncVirtualGonioFromFrame(false).slice();
+            nextArr[i] = nextV;
+            applyGoniometerAngleChange(nextArr, {{ dragging: false }});
+          }}
+        }});
+        inp.addEventListener("blur", () => commit(true));
+        valBtn.replaceWith(inp);
+        inp.focus();
+        if (typeof inp.select === "function") inp.select();
+      }};
+
+      valBtn.addEventListener("click", (cev) => {{
+        cev.stopPropagation();
+        openInlineEditor();
+      }});
+      valBtn.addEventListener("keydown", (kev) => {{
+        if (kev.key === "Enter" || kev.key === " ") {{
+          kev.preventDefault();
+          kev.stopPropagation();
+          openInlineEditor();
+        }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
+          kev.preventDefault();
+          kev.stopPropagation();
+          stepAxis(i, (kev.key === "ArrowUp" ? 1.0 : -1.0) * stepForEvent(kev));
+        }}
+      }});
+      chip.appendChild(valBtn);
+
+      const stepCol = document.createElement("span");
+      stepCol.className = "gonio-step-col";
+      const btnUp = document.createElement("button");
+      btnUp.type = "button";
+      btnUp.className = "gonio-step-btn gonio-step-up";
+      btnUp.textContent = "▲";
+      btnUp.addEventListener("click", (uev) => {{
+        uev.stopPropagation();
+        stepAxis(i, stepForEvent(uev));
+      }});
+      const btnDown = document.createElement("button");
+      btnDown.type = "button";
+      btnDown.className = "gonio-step-btn gonio-step-down";
+      btnDown.textContent = "▼";
+      btnDown.addEventListener("click", (dev) => {{
+        dev.stopPropagation();
+        stepAxis(i, -stepForEvent(dev));
+      }});
+      stepCol.appendChild(btnUp);
+      stepCol.appendChild(btnDown);
+      chip.appendChild(stepCol);
+
+      chip.addEventListener("wheel", (wev) => {{
+        wev.preventDefault();
+        wev.stopPropagation();
+        const dir = wev.deltaY < 0 ? 1.0 : -1.0;
+        stepAxis(i, dir * stepForEvent(wev));
+      }}, {{ passive: false }});
+
+      wrap.appendChild(chip);
+    }}
+    container.appendChild(wrap);
   }}
 
   let _lastBarViewportW = 0;
@@ -20204,7 +21812,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       ctrlPill.style.display = frames.length > 0 ? "flex" : "none";
     }}
     if (gonioPill) {{
-      const hasGonio = frames.length > 0 || (DATA.goniometer_summary && DATA.goniometer_summary !== "—");
+      const hasGonio = (
+        frames.length > 0 ||
+        Boolean(DATA.ub_matrix) ||
+        Boolean(DATA.goniometer_kinematics) ||
+        (DATA.goniometer_summary && DATA.goniometer_summary !== "—")
+      );
       gonioPill.style.display = hasGonio ? "flex" : "none";
     }}
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
@@ -22080,6 +23693,96 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return wc;
   }}
 
+  // Compute rotated screen mesh for a recorded detector panel under virtual goniometer offset
+  // deltaR = R_virt * R_frame^T so recorded diffraction image content rotates relative to
+  // the stationary physical detector geometry and overlaps cleanly near R_virt == R_frame.
+  function buildWarpedPanelScreenGrid(panel, isSph, shiftAz, deltaR, ki, rFallback, w, h) {{
+    let meshSph = Array.isArray(panel.mesh_sph) && panel.mesh_sph.length >= 2 ? panel.mesh_sph : null;
+    let meshCyl = Array.isArray(panel.mesh) && panel.mesh.length >= 2 ? panel.mesh : null;
+    if (!meshSph) {{
+      if (
+        !Number.isFinite(panel.az_min) || !Number.isFinite(panel.az_max) ||
+        (!Number.isFinite(panel.el_min) && !Number.isFinite(panel.y_min))
+      ) {{
+        return null;
+      }}
+      const nSub = 8;
+      meshSph = [];
+      meshCyl = [];
+      const elMin = Number.isFinite(panel.el_min) ? panel.el_min : (Math.atan2(panel.y_min || -0.2, rFallback) * 180.0 / Math.PI);
+      const elMax = Number.isFinite(panel.el_max) ? panel.el_max : (Math.atan2(panel.y_max || 0.2, rFallback) * 180.0 / Math.PI);
+      const yMin = Number.isFinite(panel.y_min) ? panel.y_min : (rFallback * Math.tan(elMin * Math.PI / 180.0));
+      const yMax = Number.isFinite(panel.y_max) ? panel.y_max : (rFallback * Math.tan(elMax * Math.PI / 180.0));
+      for (let ir = 0; ir <= nSub; ir++) {{
+        const tv = ir / nSub;
+        const elRow = elMax + (elMin - elMax) * tv;
+        const yRow = yMax + (yMin - yMax) * tv;
+        const rowS = [], rowC = [];
+        for (let ic = 0; ic <= nSub; ic++) {{
+          const tu = ic / nSub;
+          const azCol = panel.az_min + (panel.az_max - panel.az_min) * tu;
+          rowS.push([azCol, elRow]);
+          rowC.push([azCol, yRow]);
+        }}
+        meshSph.push(rowS);
+        meshCyl.push(rowC);
+      }}
+    }}
+    const nR = meshSph.length;
+    const nC = meshSph[0].length;
+    const outGrid = new Array(nR);
+    let azRef = null;
+    let validCount = 0;
+    for (let ir = 0; ir < nR; ir++) {{
+      const rowOut = new Array(nC).fill(null);
+      for (let ic = 0; ic < nC; ic++) {{
+        const ptSph = meshSph[ir][ic];
+        if (!ptSph) continue;
+        const azObs = Number(ptSph[0]) || 0.0;
+        const elObs = Number(ptSph[1]) || 0.0;
+        const kfObs = sphDegToLabUnit(azObs, elObs);
+        const sx = kfObs[0] - ki[0];
+        const sy = kfObs[1] - ki[1];
+        const sz = kfObs[2] - ki[2];
+        const sNorm = Math.hypot(sx, sy, sz);
+        if (sNorm < 1e-4) continue;
+        const qObs = [sx / sNorm, sy / sNorm, sz / sNorm];
+        const qVirt = mat3Vec(deltaR, qObs);
+        const kiDotQ = vecDot(ki, qVirt);
+        // Physical outgoing reflection condition: ki . q_hat < 0 (sin theta > 0)
+        if (kiDotQ >= -0.025) continue;
+        const kfVirt = vecUnit([
+          ki[0] - 2.0 * kiDotQ * qVirt[0],
+          ki[1] - 2.0 * kiDotQ * qVirt[1],
+          ki[2] - 2.0 * kiDotQ * qVirt[2],
+        ]);
+        const horiz = Math.hypot(kfVirt[0], kfVirt[2]);
+        if (!isSph && horiz < 0.09) continue;
+        let azVirt = Math.atan2(kfVirt[0], kfVirt[2]) * 180.0 / Math.PI;
+        if (azRef === null) {{
+          azRef = azVirt;
+        }} else {{
+          azVirt = azRef + ((((azVirt - azRef) + 540.0) % 360.0) - 180.0);
+        }}
+        let vertVirt;
+        if (isSph) {{
+          vertVirt = Math.asin(Math.max(-1.0, Math.min(1.0, kfVirt[1]))) * 180.0 / Math.PI;
+        }} else {{
+          const yObs = (meshCyl && meshCyl[ir] && meshCyl[ir][ic]) ? Number(meshCyl[ir][ic][1]) : (rFallback * Math.tan(elObs * Math.PI / 180.0));
+          const yOff = yObs - rFallback * Math.tan(elObs * Math.PI / 180.0);
+          vertVirt = yOff + rFallback * (kfVirt[1] / Math.max(0.09, horiz));
+        }}
+        const scr = detToScreen(azVirt + shiftAz, vertVirt, w, h, 0.0);
+        if (Number.isFinite(scr[0]) && Number.isFinite(scr[1])) {{
+          rowOut[ic] = scr;
+          validCount++;
+        }}
+      }}
+      outGrid[ir] = rowOut;
+    }}
+    return validCount >= 4 ? outGrid : null;
+  }}
+
   // Render a detector bank's native (u, v) pixel canvas directly onto screen coordinates
   // without quantizing through an intermediate screen-aligned (az, el) raster.
   function drawPanelTextureDirect(
@@ -22102,7 +23805,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ph,
     outlineScreenPts,
     alpha,
-    crispTexels
+    crispTexels,
+    warpedSGrid = null,
+    maxQuadSpanPx = Infinity
   ) {{
     if (!texCanvas || alpha <= 0.005) return;
     const W0 = Math.max(1, texCanvas.width);
@@ -22112,7 +23817,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const cornersPts = isSph && panel.corners_sph ? panel.corners_sph : panel.corners;
     const meshPts = isSph && panel.mesh_sph ? panel.mesh_sph : panel.mesh;
     const hasMesh = Array.isArray(meshPts) && meshPts.length >= 2 && Array.isArray(meshPts[0]) && meshPts[0].length >= 2;
-    const SGrid = hasMesh ? meshPts.map(row => row.map(toBase)) : null;
+    const SGrid = warpedSGrid || (hasMesh ? meshPts.map(row => row.map(toBase)) : null);
 
     let C0 = null, C1 = null, C2 = null, C3 = null;
     if (SGrid) {{
@@ -22144,8 +23849,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const W = Math.max(1, srcCanvas.width);
     const H = Math.max(1, srcCanvas.height);
 
-    let useCurvedMesh = false;
-    if (SGrid) {{
+    let useCurvedMesh = Boolean(warpedSGrid);
+    if (!useCurvedMesh && SGrid && C0 && C1 && C2 && C3) {{
       const nRows = SGrid.length - 1;
       const nCols = SGrid[0].length - 1;
       const nonPara = Math.hypot((C3[0] + C1[0] - C2[0]) - C0[0], (C3[1] + C1[1] - C2[1]) - C0[1]);
@@ -22190,11 +23895,24 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
     // Curvilinear mesh: composite into device-aligned scratch bbox with "copy" so
     // semi-transparent dark texels never double-alpha along mesh triangle seams.
-    let bx0 = Math.min(x0, x0 + pw) - 2;
-    let bx1 = Math.max(x0, x0 + pw) + 2;
-    let by0 = Math.min(y0, y0 + ph) - 2;
-    let by1 = Math.max(y0, y0 + ph) + 2;
-    if (outlineScreenPts && outlineScreenPts.length >= 4) {{
+    let bx0 = warpedSGrid ? Infinity : (Math.min(x0, x0 + pw) - 2);
+    let bx1 = warpedSGrid ? -Infinity : (Math.max(x0, x0 + pw) + 2);
+    let by0 = warpedSGrid ? Infinity : (Math.min(y0, y0 + ph) - 2);
+    let by1 = warpedSGrid ? -Infinity : (Math.max(y0, y0 + ph) + 2);
+    if (warpedSGrid) {{
+      for (let ir = 0; ir < SGrid.length; ir++) {{
+        const row = SGrid[ir];
+        for (let ic = 0; ic < row.length; ic++) {{
+          const pt = row[ic];
+          if (!pt) continue;
+          if (pt[0] - 2 < bx0) bx0 = pt[0] - 2;
+          if (pt[0] + 2 > bx1) bx1 = pt[0] + 2;
+          if (pt[1] - 2 < by0) by0 = pt[1] - 2;
+          if (pt[1] + 2 > by1) by1 = pt[1] + 2;
+        }}
+      }}
+      if (!Number.isFinite(bx0) || !Number.isFinite(by0)) return;
+    }} else if (outlineScreenPts && outlineScreenPts.length >= 4) {{
       for (let i = 0; i < outlineScreenPts.length; i++) {{
         const ox = outlineScreenPts[i][0], oy = outlineScreenPts[i][1];
         if (ox - 2 < bx0) bx0 = ox - 2;
@@ -22241,10 +23959,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const P01 = SGrid[ir][ic + 1];
         const P11 = SGrid[ir + 1][ic + 1];
         const P10 = SGrid[ir + 1][ic];
+        if (!P00 || !P01 || !P11 || !P10) continue;
         const qMinX = Math.min(P00[0], P01[0], P11[0], P10[0]);
         const qMaxX = Math.max(P00[0], P01[0], P11[0], P10[0]);
         const qMinY = Math.min(P00[1], P01[1], P11[1], P10[1]);
         const qMaxY = Math.max(P00[1], P01[1], P11[1], P10[1]);
+        if ((qMaxX - qMinX) > maxQuadSpanPx || (qMaxY - qMinY) > maxQuadSpanPx) continue;
         if (qMaxX < visX0 - 2 || qMinX > visX1 + 2 || qMaxY < visY0 - 2 || qMinY > visY1 + 2) {{
           continue;
         }}
@@ -23106,7 +24826,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.activeOrbitId || "",
       DATA.mtz_overlay_name || "",
       typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0,
-      RgDet[0][0].toFixed(5), RgDet[0][2].toFixed(5), RgDet[2][2].toFixed(5),
+      state.goniometerLocked === false ? 0 : 1,
+      RgDet[0][0].toFixed(5), RgDet[0][1].toFixed(5), RgDet[0][2].toFixed(5),
+      RgDet[1][0].toFixed(5), RgDet[1][1].toFixed(5), RgDet[1][2].toFixed(5),
+      RgDet[2][0].toFixed(5), RgDet[2][1].toFixed(5), RgDet[2][2].toFixed(5),
     ].join("|");
     if (
       !forceRedraw &&
@@ -23168,6 +24891,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     // intermediate grids and parallax hover blits in O(1).
     const marginDev = Math.round(Math.ceil(Math.max(28, 0.35 * 54.0 * (state.parallaxStrength || 1.0) + 8)) * dpr);
     const marginCss = marginDev / dpr;
+    const RframeDet = getFrameTrueGoniometerR();
+    const isWarpedImage = mat3FrobDiff(RgDet, RframeDet) > 1e-4;
+    const gonioLayerSig = isWarpedImage
+      ? [
+          RgDet[0][0].toFixed(4), RgDet[0][1].toFixed(4), RgDet[0][2].toFixed(4),
+          RgDet[1][0].toFixed(4), RgDet[1][1].toFixed(4), RgDet[1][2].toFixed(4),
+          RgDet[2][0].toFixed(4), RgDet[2][1].toFixed(4), RgDet[2][2].toFixed(4),
+        ].join(",")
+      : "locked";
     const layerW = targetW + 2 * marginDev;
     const layerH = targetH + 2 * marginDev;
     const layerKey = [
@@ -23189,6 +24921,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showPixelMask ? getActiveRelBorderWidth().toFixed(4) : "0",
       _panelTexEpoch,
       PANELS.length,
+      gonioLayerSig,
     ].join("|");
 
     if (!_detLayerCacheCanvas) {{
@@ -23211,6 +24944,84 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const viewMaxY = h + marginCss;
       const resTag = state.hiResTextures ? "hi" : "lo";
 
+      const deltaRImg = isWarpedImage ? mat3Mul(RgDet, mat3T(RframeDet)) : null;
+      const kiImg = isWarpedImage ? getActiveIncidentBeam() : null;
+      const rFallbackImg = isWarpedImage ? estimateDetectorRadiusM(buildFullFaceDetectorRaycastPanels(getActiveSampleOffsetLab())) : 0.4;
+      const span180Px = Math.abs(detToScreen(180.0, 0.0, w, h, 0.0)[0] - detToScreen(0.0, 0.0, w, h, 0.0)[0]);
+      const maxWarpedQuadPx = Math.max(120.0, span180Px * 0.72);
+
+      // When deltaRImg != I, first draw stationary physical detector bank slates, then rotated image content,
+      // then stationary detector bank outlines & labels so bank geometry stays fixed while image content rotates!
+      if (isWarpedImage) {{
+        azShifts.forEach(shiftAz => {{
+          PANELS.forEach(panel => {{
+            const [vMin, vMax] = getPanelVertRange(panel);
+            const [x0, y0] = detToScreen(panel.az_min + shiftAz, vMax, w, h, 0.0);
+            const [x1, y1] = detToScreen(panel.az_max + shiftAz, vMin, w, h, 0.0);
+            if (
+              Math.max(x0, x1) < viewMinX - 80 ||
+              Math.min(x0, x1) > viewMaxX + 80 ||
+              Math.max(y0, y1) < viewMinY - 80 ||
+              Math.min(y0, y1) > viewMaxY + 80
+            ) return;
+            const outlinePts = isSph && panel.outline_sph ? panel.outline_sph : panel.outline;
+            const outlineScreenPts = (outlinePts && outlinePts.length >= 4)
+              ? outlinePts.map(pt => detToScreen(pt[0] + shiftAz, pt[1], w, h, 0.0))
+              : null;
+            if (outlineScreenPts) {{
+              lctx.beginPath();
+              outlineScreenPts.forEach((pt, idx) => {{
+                if (idx === 0) lctx.moveTo(pt[0], pt[1]);
+                else lctx.lineTo(pt[0], pt[1]);
+              }});
+              lctx.closePath();
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fill();
+            }} else {{
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+            }}
+          }});
+        }});
+        if (state.detAlpha > 0.01) {{
+          azShifts.forEach(shiftAz => {{
+            PANELS.forEach(panel => {{
+              const texCanvas = bankCanvases.get(panel.bank);
+              if (!texCanvas) return;
+              const warpedGrid = buildWarpedPanelScreenGrid(panel, isSph, shiftAz, deltaRImg, kiImg, rFallbackImg, w, h);
+              if (!warpedGrid) return;
+              const [vMin, vMax] = getPanelVertRange(panel);
+              const [x0, y0] = detToScreen(panel.az_min + shiftAz, vMax, w, h, 0.0);
+              const [x1, y1] = detToScreen(panel.az_max + shiftAz, vMin, w, h, 0.0);
+              drawPanelTextureDirect(
+                lctx,
+                texCanvas,
+                `tex_${{panel.bank}}_${{state.heatmapStyle}}_${{resTag}}`,
+                panel,
+                isSph,
+                shiftAz,
+                w,
+                h,
+                dpr,
+                viewMinX,
+                viewMinY,
+                viewMaxX,
+                viewMaxY,
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                null,
+                state.detAlpha * 0.86,
+                Boolean(state.hiResTextures),
+                warpedGrid,
+                maxWarpedQuadPx
+              );
+            }});
+          }});
+        }}
+      }}
+
       azShifts.forEach(shiftAz => {{
         PANELS.forEach(panel => {{
           const [vMin, vMax] = getPanelVertRange(panel);
@@ -23232,46 +25043,50 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
             : null;
 
           const texCanvas = bankCanvases.get(panel.bank);
-          lctx.strokeStyle = texCanvas ? "rgba(56, 189, 248, 0.38)" : "rgba(148, 163, 184, 0.18)";
-          lctx.lineWidth = texCanvas ? 1.1 : 0.7;
+          lctx.strokeStyle = isWarpedImage
+            ? "rgba(251, 191, 36, 0.52)"
+            : (texCanvas ? "rgba(56, 189, 248, 0.38)" : "rgba(148, 163, 184, 0.18)");
+          lctx.lineWidth = texCanvas || isWarpedImage ? 1.15 : 0.7;
 
-          if (outlineScreenPts) {{
-            lctx.beginPath();
-            outlineScreenPts.forEach((pt, idx) => {{
-              if (idx === 0) lctx.moveTo(pt[0], pt[1]);
-              else lctx.lineTo(pt[0], pt[1]);
-            }});
-            lctx.closePath();
-            lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-            lctx.fill();
-          }} else {{
-            lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-            lctx.fillRect(x0, y0, pw, ph);
-          }}
+          if (!isWarpedImage) {{
+            if (outlineScreenPts) {{
+              lctx.beginPath();
+              outlineScreenPts.forEach((pt, idx) => {{
+                if (idx === 0) lctx.moveTo(pt[0], pt[1]);
+                else lctx.lineTo(pt[0], pt[1]);
+              }});
+              lctx.closePath();
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fill();
+            }} else {{
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fillRect(x0, y0, pw, ph);
+            }}
 
-          if (texCanvas && state.detAlpha > 0.01) {{
-            drawPanelTextureDirect(
-              lctx,
-              texCanvas,
-              `tex_${{panel.bank}}_${{state.heatmapStyle}}_${{resTag}}`,
-              panel,
-              isSph,
-              shiftAz,
-              w,
-              h,
-              dpr,
-              viewMinX,
-              viewMinY,
-              viewMaxX,
-              viewMaxY,
-              x0,
-              y0,
-              pw,
-              ph,
-              outlineScreenPts,
-              state.detAlpha,
-              Boolean(state.hiResTextures)
-            );
+            if (texCanvas && state.detAlpha > 0.01) {{
+              drawPanelTextureDirect(
+                lctx,
+                texCanvas,
+                `tex_${{panel.bank}}_${{state.heatmapStyle}}_${{resTag}}`,
+                panel,
+                isSph,
+                shiftAz,
+                w,
+                h,
+                dpr,
+                viewMinX,
+                viewMinY,
+                viewMaxX,
+                viewMaxY,
+                x0,
+                y0,
+                pw,
+                ph,
+                outlineScreenPts,
+                state.detAlpha,
+                Boolean(state.hiResTextures)
+              );
+            }}
           }}
 
           if (state.showPixelMask) {{
@@ -23380,15 +25195,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     // 3. LAYER 1 (FOREGROUND OVERLAY): Single-Arc Laue Zone Conics [uvw] + HOLZ (±1, ±2) clipped to detector panels
     if (state.showZoneArcs) {{
       const hasPanels = Array.isArray(PANELS) && PANELS.length > 0;
+      const dynZolzActive = isWarpedImage;
       azShifts.forEach(shiftAz => {{
         ZONES.forEach(zone => {{
           if (!state.activeZones.has(zone.zone_id)) return;
           const contSegs = isSph
             ? (zone.continuous_segments_sph || [])
             : (zone.continuous_segments || []);
-          const panelSegs = isSph
-            ? (hasPanels ? (zone.detector_segments_sph || []) : (zone.detector_segments_sph || contSegs))
-            : (hasPanels ? (zone.detector_segments || []) : (zone.detector_segments || contSegs));
+          const panelSegs = dynZolzActive
+            ? getDynamicZolzSegmentsForZone(zone, isSph)
+            : (isSph
+              ? (hasPanels ? (zone.detector_segments_sph || []) : (zone.detector_segments_sph || contSegs))
+              : (hasPanels ? (zone.detector_segments || []) : (zone.detector_segments || contSegs)));
           panelSegs.forEach((seg, sIdx) => {{
             const screenPts = seg.map(pt => detToScreen(pt[0] + shiftAz, pt[1], w, h, OVERLAY_PARALLAX_LAYER));
             drawSingleZoneArc(ctx, screenPts, zone, false, null);
@@ -23856,23 +25674,67 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getActiveGoniometerR() {{
+    const fallbackFrameR = () => {{
+      if (typeof getFrameTrueGoniometerR === "function") return getFrameTrueGoniometerR();
+      if (
+        typeof state !== "undefined" &&
+        typeof state.selectedFrameIndex === "number" &&
+        typeof DATA.frame_index === "number" &&
+        state.selectedFrameIndex !== DATA.frame_index &&
+        DATA.goniometer_R_per_run &&
+        typeof DATA.goniometer_R_per_run === "object"
+      ) {{
+        const Rrun = DATA.goniometer_R_per_run[String(state.selectedFrameIndex)];
+        if (Array.isArray(Rrun) && Rrun.length === 3 && Array.isArray(Rrun[0]) && Rrun[0].length === 3) {{
+          return Rrun;
+        }}
+      }}
+      const R = DATA.goniometer_R;
+      if (Array.isArray(R) && R.length === 3 && Array.isArray(R[0]) && R[0].length === 3) return R;
+      return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    }};
     if (
-      typeof state.selectedFrameIndex === "number" &&
-      typeof DATA.frame_index === "number" &&
-      state.selectedFrameIndex !== DATA.frame_index &&
-      DATA.goniometer_R_per_run &&
-      typeof DATA.goniometer_R_per_run === "object"
+      typeof state !== "undefined" &&
+      typeof syncVirtualGonioFromFrame === "function" &&
+      typeof evalVirtualGoniometerR === "function" &&
+      (state.goniometerLocked === false || Array.isArray(state.gonioAnglesDeg))
     ) {{
-      const Rrun = DATA.goniometer_R_per_run[String(state.selectedFrameIndex)];
-      if (Array.isArray(Rrun) && Rrun.length === 3 && Array.isArray(Rrun[0]) && Rrun[0].length === 3) {{
-        return Rrun;
+      syncVirtualGonioFromFrame(false);
+      if (Array.isArray(state.gonioAnglesDeg) && state.gonioAnglesDeg.length > 0) {{
+        const Rvirt = evalVirtualGoniometerR(state.gonioAnglesDeg);
+        const Rframe = fallbackFrameR();
+        if (state.goniometerLocked === false || mat3FrobDiff(Rvirt, Rframe) > 1e-4) {{
+          return Rvirt;
+        }}
       }}
     }}
-    const R = DATA.goniometer_R;
-    if (Array.isArray(R) && R.length === 3 && Array.isArray(R[0]) && R[0].length === 3) {{
-      return R;
-    }}
-    return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    return fallbackFrameR();
+  }}
+
+  // Project a Lab-frame unit vector directly onto the 2D Wulff sphere using camera yaw/pitch ONLY
+  // (independent of R_gonio, keeping Lab Ewald horns stationary while crystal poles rotate through them).
+  function projectLabUnitToWulff(vLab, cx, cy, R) {{
+    if (!Array.isArray(vLab) || vLab.length < 3) return [cx, cy, 1, 0.0, 1.0];
+    const yawRad = (state.wulffYawDeg || 0.0) * Math.PI / 180.0;
+    const pitchRad = (state.wulffPitchDeg || 0.0) * Math.PI / 180.0;
+    const cyaw = Math.cos(yawRad), syaw = Math.sin(yawRad);
+    const cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
+    const vn = Math.hypot(vLab[0], vLab[1], vLab[2]) || 1.0;
+    const vx = vLab[0] / vn, vy = vLab[1] / vn, vz = vLab[2] / vn;
+    const x1 = vx * cyaw - vz * syaw;
+    const y1 = vy;
+    const z1 = vx * syaw + vz * cyaw;
+    const xCam = x1;
+    const yCam = y1 * cp - z1 * sp;
+    const zCam = y1 * sp + z1 * cp;
+    const D = 2.6;
+    const kD = Math.sqrt(D * D - 1.0);
+    const dist = Math.max(0.5, D - zCam);
+    const persp = kD / dist;
+    const dotScale = (D - 0.2) / dist;
+    const hemi = zCam >= 0 ? 1 : -1;
+    const scale = R * (state.wulffZoom || 1.0);
+    return [cx + xCam * persp * scale, cy - yCam * persp * scale, hemi, zCam, dotScale];
   }}
 
   // Rotate 3D Sample-frame unit vector g=[gx, gy, gz] by right-handed lab camera azimuth wulffYawDeg (around lab +Y)
@@ -23964,15 +25826,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getWulffPoolCache() {{
-    const useAllRuns = state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0;
-    const src = useAllRuns ? SAMPLE_PEAKS : PEAKS;
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    const planningPool = (planningActive && typeof getPlanningCrystalPool === "function") ? getPlanningCrystalPool() : null;
+    const useAllRuns = !planningPool && state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0;
+    const src = planningPool || (useAllRuns ? SAMPLE_PEAKS : PEAKS);
     const firstRef = src.length > 0 ? src[0] : null;
     const lastRef = src.length > 0 ? src[src.length - 1] : null;
     const activeFrameIdx = typeof state.selectedFrameIndex === "number"
       ? state.selectedFrameIndex
       : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
     const dynEp = typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0;
-    const sig = `${{dynEp}}|${{useAllRuns ? "all" : "1f"}}|${{src.length}}|${{state.peakSource}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{state.wulffColorMode}}|${{activeFrameIdx}}`;
+    const sig = `${{dynEp}}|${{planningPool ? "plan" : (useAllRuns ? "all" : "1f")}}|${{PEAKS.length}}|${{src.length}}|${{state.peakSource}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{state.wulffColorMode}}|${{activeFrameIdx}}`;
     if (
       _wulffPoolCache.sig === sig &&
       _wulffPoolCache.firstRef === firstRef &&
@@ -23981,7 +25845,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       return _wulffPoolCache;
     }}
 
-    const rawPeaks = getActiveWulffPeaks();
+    if (!planningPool) {{
+      for (let i = 0; i < PEAKS.length; i++) {{
+        if (PEAKS[i] && PEAKS[i]._inEwaldHorn === false) PEAKS[i]._inEwaldHorn = undefined;
+      }}
+    }}
+    const rawPeaks = planningPool ? planningPool : getActiveWulffPeaks();
     const observedHklSet = new Set();
     let uniquePeaks = rawPeaks;
     if (useAllRuns && rawPeaks.length > 0) {{
@@ -24475,6 +26344,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         projectToWulff,
         getColorCrossover,
         getActiveZoneObjects: () => getActiveZoneObjectsCached(),
+        getLabEwaldHorns,
         getRecip3DPeakPool: () => getWulffPoolCache().uniquePeaks,
         getWulffVisiblePool: () => getWulffLodState(Boolean(state.wulffExpanded)),
         getWulffPeakColor: (p) => peakStrokeColor(p, 0.92),
@@ -24919,7 +26789,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       srcArr.length,
       ZONES.length,
       typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0,
-      Rg[0][0].toFixed(5), Rg[0][2].toFixed(5), Rg[1][1].toFixed(5), Rg[2][0].toFixed(5), Rg[2][2].toFixed(5),
+      state.goniometerLocked === false ? 0 : 1,
+      Rg[0][0].toFixed(5), Rg[0][1].toFixed(5), Rg[0][2].toFixed(5),
+      Rg[1][0].toFixed(5), Rg[1][1].toFixed(5), Rg[1][2].toFixed(5),
+      Rg[2][0].toFixed(5), Rg[2][1].toFixed(5), Rg[2][2].toFixed(5),
     ].join("|");
     if (
       !forceRedraw &&
@@ -25005,6 +26878,50 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       );
     }});
     ctx.restore();
+
+    // Stationary Lab-frame detector Ewald "horn" angular footprints on the 2D Wulff sphere
+    // (projected with camera yaw/pitch ONLY so detector footprints stay stationary as crystal peaks rotate through!)
+    const hornWulff = typeof getLabEwaldHorns === "function" ? getLabEwaldHorns() : null;
+    if (hornWulff && Array.isArray(hornWulff.banks) && hornWulff.banks.length > 0) {{
+      const unlockedW = state.goniometerLocked === false;
+      const manyBanksW = hornWulff.banks.length > 14;
+      ctx.save();
+      for (let bi = 0; bi < hornWulff.banks.length; bi++) {{
+        const sLoop = hornWulff.banks[bi].sHatLoop;
+        if (!Array.isArray(sLoop) || sLoop.length < 4) continue;
+        const pts = sLoop.map(u => projectLabUnitToWulff(u, cx, cy, R));
+        let frontCnt = 0;
+        for (let k = 0; k < pts.length; k++) {{
+          if (pts[k][2] >= 0) frontCnt++;
+        }}
+        const mostlyFront = frontCnt * 2 >= pts.length;
+        if (unlockedW && mostlyFront && !manyBanksW) {{
+          ctx.beginPath();
+          for (let k = 0; k < pts.length; k++) {{
+            if (k === 0) ctx.moveTo(pts[k][0], pts[k][1]);
+            else ctx.lineTo(pts[k][0], pts[k][1]);
+          }}
+          ctx.closePath();
+          ctx.fillStyle = "rgba(251, 191, 36, 0.075)";
+          ctx.fill();
+        }}
+        ctx.strokeStyle = unlockedW
+          ? (mostlyFront ? "rgba(251, 191, 36, 0.72)" : "rgba(251, 191, 36, 0.28)")
+          : (mostlyFront ? "rgba(56, 189, 248, 0.24)" : "rgba(56, 189, 248, 0.10)");
+        ctx.lineWidth = unlockedW ? (isExp ? 1.35 : 1.05) : 0.8;
+        if (!mostlyFront) ctx.setLineDash([2, 3]);
+        else ctx.setLineDash([]);
+        ctx.beginPath();
+        for (let k = 0; k < pts.length; k++) {{
+          if (k === 0) ctx.moveTo(pts[k][0], pts[k][1]);
+          else ctx.lineTo(pts[k][0], pts[k][1]);
+        }}
+        ctx.closePath();
+        ctx.stroke();
+      }}
+      ctx.setLineDash([]);
+      ctx.restore();
+    }}
 
     // Draw zone great-circle conics (+ optional HOLZ small circles) directly from 3D Sample-frame zone axis normal
     if (state.showZoneArcs) {{
@@ -25175,14 +27092,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (isOrbitMate) orbitMates.push({{ sx, sy, p, dotScale, isFriedelGhost, friedelParity, displayHkl }});
       if (isHovered && !isFriedelGhost) hoveredTargets.push([sx, sy, p, dotScale, hemi]);
 
-      const baseDot = (isExp ? (captured ? 3.8 : 2.6) : (captured ? 2.5 : 1.75)) * dotScale;
+      const outOfHornW = p && p._inEwaldHorn === false;
+      const baseDotRaw = (isExp ? (captured ? 3.8 : 2.6) : (captured ? 2.5 : 1.75)) * dotScale;
+      const baseDot = outOfHornW ? baseDotRaw * 0.72 : baseDotRaw;
       const rDot = isHovered ? baseDot + (isFriedelGhost ? 2.2 : 2.8) : (isOrbitMate ? baseDot + 1.5 : baseDot);
       const isIsigiModeW = typeof isQuantileSnrColorMode === "function"
         ? isQuantileSnrColorMode(state.wulffColorMode)
         : (state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi");
-      const alphaBase = isFriedelGhost
+      const alphaRaw = isFriedelGhost
         ? (hemi >= 0 ? (captured ? 0.78 : 0.42) : (captured ? 0.38 : 0.20))
         : (hemi >= 0 ? (captured ? (isIsigiModeW ? 1.0 : 0.94) : 0.52) : (captured ? 0.58 : 0.28));
+      const alphaBase = outOfHornW ? alphaRaw * 0.30 : alphaRaw;
       const col = isHovered
         ? (isFriedelGhost ? "#e879f9" : "#f43f85")
         : peakStrokeColor(p, alphaBase);
@@ -25566,10 +27486,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     state.targetParallaxX = 0.0;
     state.targetParallaxY = 0.0;
   }});
+  let _wasDraggingVirtGonio = false;
   window.addEventListener("mouseup", (ev) => {{
     isPanningDet = false;
+    const finishVirtDrag = _wasDraggingVirtGonio;
+    _wasDraggingVirtGonio = false;
     isDraggingWulff = false;
     isPanning3DRecip = false;
+    if (finishVirtDrag && isVirtualGonioPlanningActive()) {{
+      repredictPeaksDynamic({{ virtualGonioDrag: false }});
+      updateHUD();
+      renderZoneList();
+      renderDetector();
+      renderStereoInset(true);
+    }}
     if (!isParallaxTriggerActive(ev)) {{
       state.targetParallaxX = 0.0;
       state.targetParallaxY = 0.0;
@@ -25834,6 +27764,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           _lastWulffRenderSig = "";
           renderStereoInset(true);
           renderDetector();
+          return;
+        }}
+        // When Goniometer is UNLOCKED (and Alt is not held to orbit the camera),
+        // project pointer arcball rotation onto the goniometer motor degrees of freedom
+        // while keeping camera yaw/pitch & Ewald horns stationary!
+        if (state.goniometerLocked === false && !ev.altKey) {{
+          const prevX = wulffLastClient[0] - rect.left;
+          const prevY = wulffLastClient[1] - rect.top;
+          wulffLastClient = [ev.clientX, ev.clientY];
+          const dPsiLab = holroydArcballDeltaLab(prevX, prevY, mx, my, rect.width, rect.height);
+          if (vecNorm(dPsiLab) > 1e-8) {{
+            _wasDraggingVirtGonio = true;
+            stepVirtualGoniometerByLabRotVec(dPsiLab, {{ dragging: true }});
+          }}
           return;
         }}
         wulffLastClient = [ev.clientX, ev.clientY];
@@ -27655,6 +29599,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (newPayload.goniometer_summary) DATA.goniometer_summary = newPayload.goniometer_summary;
     if (Array.isArray(newPayload.goniometer_R)) DATA.goniometer_R = newPayload.goniometer_R;
     if (newPayload.goniometer_R_per_run && typeof newPayload.goniometer_R_per_run === "object") DATA.goniometer_R_per_run = newPayload.goniometer_R_per_run;
+    if (newPayload.goniometer_kinematics !== undefined) {{
+      DATA.goniometer_kinematics = newPayload.goniometer_kinematics || null;
+    }} else if (!isFrameSwitch) {{
+      DATA.goniometer_kinematics = null;
+    }}
+    _virtGonioKinCache = null;
+    _virtGonioKinSig = "";
+    _ewaldHornsCacheSig = "";
+    _planningPoolCacheSig = "";
+    _dynZolzCacheSig = "";
+    syncVirtualGonioFromFrame(true);
     if (Array.isArray(newPayload.sample_offset_lab)) DATA.sample_offset_lab = newPayload.sample_offset_lab;
     if (newPayload.sample_offset_lab_per_run && typeof newPayload.sample_offset_lab_per_run === "object") DATA.sample_offset_lab_per_run = newPayload.sample_offset_lab_per_run;
     if (newPayload.u_matrix) DATA.u_matrix = newPayload.u_matrix;
@@ -32637,6 +34592,50 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? state.selectedFrameIndex
         : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
       selectFrame(cur + 1);
+    }});
+  }}
+
+  const btnGonioLockEl = document.getElementById("btn-gonio-lock");
+  if (btnGonioLockEl) {{
+    btnGonioLockEl.addEventListener("click", (ev) => {{
+      ev.stopPropagation();
+      syncVirtualGonioFromFrame(false);
+      state.goniometerLocked = !state.goniometerLocked;
+      repredictPeaksDynamic({{ virtualGonioDrag: false }});
+      _wulffPoolCache.sig = "";
+      _wulffLodCache.sig = "";
+      _lastWulffRenderSig = "";
+      _lastDetRenderSig = "";
+      if (nodalCtrl && typeof nodalCtrl.invalidate3D === "function") nodalCtrl.invalidate3D();
+      updateHUD();
+      renderZoneList();
+      renderDetector();
+      renderStereoInset(true);
+      if (!state.goniometerLocked) {{
+        setStatusLine(
+          "[GONIO PLANNING UNLOCKED]",
+          `Drag 3D Reciprocal Space / Wulff Sphere or step/click angles (${{formatVirtualGonioSummary()}}) • Ewald horns stay stationary; Hold <strong>Alt+Drag</strong> to orbit camera`
+        );
+      }} else {{
+        setStatusLine(
+          "[GONIO LOCKED]",
+          isVirtualGonioMatrixOffset()
+            ? `Locked at planned orientation <strong>${{formatVirtualGonioSummary()}}</strong> (click ↺ to reset to frame)`
+            : `Locked to frame orientation <strong>${{formatVirtualGonioSummary()}}</strong>`
+        );
+      }}
+    }});
+  }}
+
+  const btnGonioResetEl = document.getElementById("btn-gonio-reset");
+  if (btnGonioResetEl) {{
+    btnGonioResetEl.addEventListener("click", (ev) => {{
+      ev.stopPropagation();
+      resetVirtualGoniometerToFrame();
+      setStatusLine(
+        "[GONIO RESET]",
+        `Restored frame goniometer angles: <strong>${{formatVirtualGonioSummary()}}</strong>`
+      );
     }});
   }}
 

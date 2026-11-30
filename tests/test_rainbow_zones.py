@@ -14052,3 +14052,96 @@ console.log(JSON.stringify({
     assert out["zoomSplitErrY"] < 1e-6
     assert abs(out["zoomSplitChi"] - 72.0) < 1e-6
     assert abs(out["zoomSplitYaw"] - 126.0) < 1e-6
+
+
+def test_goniometer_kinematics_payload_and_instrument_specs(tmp_path):
+    """Verify Python goniometer kinematics decomposition, coupled # stages, and HDF5 extraction."""
+    import h5py
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from subhkl.viz.rainbow_zones import (
+        _build_goniometer_kinematics_payload,
+        _build_instrument_goniometers_json,
+        build_rainbow_zone_payload,
+    )
+
+    inst_gonios = json.loads(_build_instrument_goniometers_json())
+    assert "MANDI" in inst_gonios
+    assert "CG4D" in inst_gonios
+    assert "SNAP" in inst_gonios
+
+    # CG4D has 5 stages: omega (editable), alpha#tilt (fixed 45°), kappa (editable), alpha#antitilt (fixed 45°), phi (editable)
+    cg4d_spec = inst_gonios["CG4D"]
+    assert len(cg4d_spec["names"]) == 5
+    assert cg4d_spec["editable"] == [True, False, True, False, True]
+    assert np.isclose(cg4d_spec["default_angles_deg"][1], 45.0)
+    assert np.isclose(cg4d_spec["default_angles_deg"][3], 45.0)
+
+    # SNAP has 1 editable stage (omega) -> decomposing R_frame = R_omega(38°) @ R_mount recovers omega ≈ 38° cleanly!
+    R_mount = Rotation.from_euler("xz", [7.5, -4.2], degrees=True).as_matrix()
+    R_snap_true = (
+        Rotation.from_rotvec(np.deg2rad(38.0) * np.array([0.0, 1.0, 0.0])).as_matrix()
+        @ R_mount
+    )
+    snap_kin = _build_goniometer_kinematics_payload(
+        instrument="SNAP",
+        gonio_axes=None,
+        decoded_gonio_names=[],
+        gonio_zero_offs=np.zeros(0, dtype=float),
+        angles_per_run_raw={},
+        R_single=R_snap_true,
+        R_per_run_all={0: R_snap_true},
+        active_frame=0,
+    )
+    assert snap_kin["editable"] == [True]
+    assert abs(snap_kin["base_angles_deg"][0] - 38.0) < 1.5
+
+    # End-to-end HDF5 payload extraction with explicit goniometer/axes + angles across 2 runs
+    h5_path = tmp_path / "mandi_gonio_2runs.h5"
+    ang_r0 = [25.0, 32.0, -48.0]
+    ang_r1 = [-60.0, 18.0, 115.0]
+
+    def _euler_mandi(om, ch, ph):
+        r0 = Rotation.from_rotvec(
+            np.deg2rad(om) * np.array([0.0, 1.0, 0.0])
+        ).as_matrix()
+        r1 = Rotation.from_rotvec(
+            np.deg2rad(ch) * np.array([0.0, 0.0, 1.0])
+        ).as_matrix()
+        r2 = Rotation.from_rotvec(
+            np.deg2rad(ph) * np.array([0.0, 1.0, 0.0])
+        ).as_matrix()
+        return r0 @ r1 @ r2
+
+    R_stack = np.stack([_euler_mandi(*ang_r0), _euler_mandi(*ang_r1)], axis=0)
+    with h5py.File(h5_path, "w") as hf:
+        hf.attrs["instrument"] = "MANDI"
+        hf.create_dataset(
+            "files", data=np.array(["run0.nxs.h5", "run1.nxs.h5"], dtype="S16")
+        )
+        hf.create_dataset("file_offsets", data=np.array([0, 1], dtype=np.int32))
+        hf.create_dataset("bank_ids", data=np.array([32, 32], dtype=np.int32))
+        hf.create_dataset("images", data=np.zeros((2, 16, 16), dtype=np.float32))
+        gg = hf.create_group("goniometer")
+        gg.create_dataset("R", data=R_stack)
+        gg.create_dataset(
+            "axes",
+            data=np.array(
+                [[0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+                dtype=float,
+            ),
+        )
+        gg.create_dataset("names", data=np.array(["omega", "chi", "phi"], dtype="S12"))
+        gg.create_dataset("angles", data=np.array([ang_r0, ang_r1], dtype=float))
+        smp = hf.create_group("sample")
+        smp.create_dataset("U", data=np.eye(3))
+        smp.create_dataset("B", data=np.diag([0.05, 0.05, 0.05]))
+        smp.create_dataset("space_group", data=b"P 1")
+
+    pl = build_rainbow_zone_payload(replay_h5=str(h5_path), frame_index=1)
+    gk = pl["goniometer_kinematics"]
+    assert gk["names"] == ["omega", "chi", "phi"]
+    assert np.allclose(gk["base_angles_deg"], ang_r1, atol=1e-4)
+    assert np.allclose(gk["angles_per_run"]["0"], ang_r0, atol=1e-4)
+    assert np.allclose(gk["angles_per_run"]["1"], ang_r1, atol=1e-4)

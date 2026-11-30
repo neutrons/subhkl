@@ -2540,3 +2540,658 @@ console.log(JSON.stringify({
     # Clicking off-detector peak #33 in 3D focuses 3D on [0, 0.10, 0] without moving detector pan!
     assert np.allclose(out["boundsPeak33"], [0.0, 0.10, 0.0], atol=1e-4)
     assert np.allclose(out["panSnapAfterOffDet"], out["panSnapBeforeOffDet"], atol=1e-6)
+
+
+def test_virtual_goniometer_planning_gimbal_lock_horns_and_image_warp(tmp_path: Path):
+    """Verify lock button (locked by default), direct DOF angle controls, continuous Euler & Kappa gimbal-lock breaking, stationary 3D & Wulff Ewald horns, virtual peak reprediction, and detector image warping."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    from subhkl.config import beamlines
+    from subhkl.instrument.detector import Detector
+    from subhkl.viz.rainbow_zones import _encode_panel_textures
+
+    # Build a synthetic MANDI payload with 2 banks (bank 19 and bank 32), crystal UB, and recorded panel geometry
+    det_cfgs = {}
+    detectors = {}
+    for bid in (19, 32):
+        raw = dict(beamlines["MANDI"][str(bid)])
+        det = Detector(raw)
+        detectors[bid] = det
+        det_cfgs[str(bid)] = {
+            "panel_type": raw.get("panel", "flat"),
+            "m": int(det.m),
+            "n": int(det.n),
+            "width": float(det.width),
+            "height": float(det.height),
+            "center": [float(x) for x in det.center],
+            "uhat": [float(x) for x in det.uhat],
+            "vhat": [float(x) for x in det.vhat],
+        }
+    panels, _ = _encode_panel_textures(
+        detectors, None, None, None, None, None, encode_images=False
+    )
+
+    payload = build_rainbow_zone_payload()
+    ub = np.diag([0.08, 0.08, 0.08]).tolist()
+    payload.update(
+        {
+            "artifact_kind": "solve",
+            "instrument": "MANDI",
+            "ki": [0.0, 0.0, 1.0],
+            "wavelength_range": [1.8, 4.5],
+            "d_min": 2.2,
+            "frame_index": 0,
+            "frames": [
+                {
+                    "index": 0,
+                    "label": "Run 0",
+                    "motor_summary": "ω=15.0° χ=25.0° φ=-10.0°",
+                }
+            ],
+            "ub_matrix": ub,
+            "u_matrix": np.eye(3).tolist(),
+            "b_matrix": ub,
+            "detector_configs": det_cfgs,
+            "panels": panels,
+            "zones": [
+                {
+                    "zone_id": 0,
+                    "uvw": [0, 1, 0],
+                    "label": "[0 1 0]",
+                    "color": "#ff477e",
+                    "order": 1,
+                    "n_peaks": 4,
+                    "angular_rms_deg": 0.0,
+                    "detector_segments": [],
+                }
+            ],
+            "goniometer_kinematics": {
+                "instrument": "MANDI",
+                "axes": [
+                    {
+                        "name": "omega",
+                        "axis": [0.0, 1.0, 0.0],
+                        "sense": 1.0,
+                        "editable": True,
+                        "fixed_angle_deg": None,
+                    },
+                    {
+                        "name": "chi",
+                        "axis": [0.0, 0.0, 1.0],
+                        "sense": 1.0,
+                        "editable": True,
+                        "fixed_angle_deg": None,
+                    },
+                    {
+                        "name": "phi",
+                        "axis": [0.0, 1.0, 0.0],
+                        "sense": 1.0,
+                        "editable": True,
+                        "fixed_angle_deg": None,
+                    },
+                ],
+                "angles_deg": [15.0, 25.0, -10.0],
+                "angles_per_run": {"0": [15.0, 25.0, -10.0]},
+                "residual_R": np.eye(3).tolist(),
+                "residual_R_per_run": {"0": np.eye(3).tolist()},
+            },
+        }
+    )
+    html = render_rainbow_html(payload)
+    assert 'id="btn-gonio-lock"' in html
+    assert 'id="btn-gonio-reset"' in html
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html)[-1]
+    idx_close = inline_js.rfind("})();")
+    assert idx_close > 0
+    instrumented_js = (
+        inline_js[:idx_close]
+        + """
+globalThis.__rzGonio = {
+  DATA, PANELS, PEAKS, bankCanvases, state, nodalCtrl,
+  getActiveGoniometerR, getFrameTrueGoniometerR, evalVirtualGoniometerR,
+  applyGoniometerAngleChange, stepVirtualGoniometerByLabRotVec,
+  resetVirtualGoniometerToFrame, syncVirtualGonioFromFrame,
+  getLabEwaldHorns, buildWarpedPanelScreenGrid, detToScreen,
+  projectLabUnitToWulff, renderDetectorCanvas, renderStereoInset,
+  syncWulffUI, syncNodalUI, updateHUD, mat3Mul, mat3T, mat3Vec,
+  rodriguesMat3, so3LogVec,
+};
+"""
+        + inline_js[idx_close:]
+    )
+
+    vm_js = (
+        r"""
+const elems = new Map();
+let activeElement = null;
+const detDrawCalls = [];
+const stereoStrokePolys = [];
+let curPath = [];
+
+function makeCtx(kind) {
+  return {
+    save() {}, restore() {},
+    beginPath() { curPath = []; },
+    closePath() {},
+    moveTo(x, y) { curPath.push([x, y]); },
+    lineTo(x, y) { curPath.push([x, y]); },
+    arc(x, y, r) {},
+    ellipse() {},
+    quadraticCurveTo(cx, cy, x, y) { curPath.push([x, y]); },
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y) { curPath.push([x, y]); },
+    rect() {}, roundRect() {},
+    stroke() {
+      if (kind === "stereo" && curPath.length >= 2) {
+        stereoStrokePolys.push({ strokeStyle: String(this.strokeStyle || ""), pts: curPath.map(p => [p[0], p[1]]) });
+      }
+    },
+    fill() {}, clip() { if (kind !== "stereo") detDrawCalls.push({ op: "clip" }); },
+    fillRect() {}, strokeRect() {}, clearRect() {},
+    fillText() {}, strokeText() {}, setLineDash() {},
+    setTransform(a, b, c, d, e, f) {
+      if (kind !== "stereo") this._xf = [a, b, c, d, e, f];
+    },
+    transform(a, b, c, d, e, f) {
+      if (kind !== "stereo") this._xf = [a, b, c, d, e, f];
+    },
+    scale() {}, translate() {}, rotate() {},
+    drawImage(...args) {
+      if (kind !== "stereo") detDrawCalls.push({ op: "drawImage", argc: args.length });
+    },
+    measureText(s) { return { width: String(s || "").length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    createPattern() { return {}; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(w * h * 4) }; },
+    putImageData() {},
+  };
+}
+
+function makeEl(idOrTag) {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id: idOrTag,
+    tagName: String(idOrTag || "DIV").toUpperCase(),
+    type: "text",
+    value: "", min: "0.05", max: "0.95", step: "0.01",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(idOrTag === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() { activeElement = el; },
+    blur() { if (activeElement === el) activeElement = null; el.dispatchEvent({ type: "blur", target: el }); },
+    select() {}, remove() {},
+    replaceWith(newEl) {
+      const p = el.parentElement;
+      if (p && Array.isArray(p.children)) {
+        const idx = p.children.indexOf(el);
+        if (idx >= 0) {
+          p.children[idx] = newEl;
+          newEl.parentElement = p;
+        }
+      }
+    },
+    appendChild(ch) { this.children.push(ch); ch.parentElement = el; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    getBoundingClientRect() {
+      if (idOrTag === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(idOrTag === "canvas-stereo" ? "stereo" : (idOrTag === "canvas-detector" ? "det" : "other"));
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  let _txt = "";
+  let _html = "";
+  Object.defineProperty(el, "textContent", {
+    get() { return _txt; },
+    set(v) {
+      _txt = String(v ?? "");
+      if (_txt === "") el.children = [];
+    }
+  });
+  Object.defineProperty(el, "innerHTML", {
+    get() { return _html; },
+    set(v) {
+      _html = String(v ?? "");
+      if (_html === "") el.children = [];
+    }
+  });
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let rafQueue = [];
+let nextRafId = 1;
+globalThis.requestAnimationFrame = (fn) => { const id = nextRafId++; rafQueue.push({ id, fn }); return id; };
+globalThis.cancelAnimationFrame = (id) => { rafQueue = rafQueue.filter(it => it.id !== id); };
+function drainRaf(maxFrames = 60) {
+  let frames = 0;
+  while (rafQueue.length > 0 && frames < maxFrames) {
+    const batch = rafQueue.slice();
+    rafQueue = [];
+    for (const item of batch) item.fn();
+    frames++;
+  }
+  return frames;
+}
+globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  get activeElement() { return activeElement; },
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + r"""
+const G = globalThis.__rzGonio;
+const {
+  DATA, PANELS, PEAKS, bankCanvases, state, nodalCtrl,
+  getActiveGoniometerR, getFrameTrueGoniometerR, evalVirtualGoniometerR,
+  applyGoniometerAngleChange, stepVirtualGoniometerByLabRotVec,
+  resetVirtualGoniometerToFrame, syncVirtualGonioFromFrame,
+  getLabEwaldHorns, buildWarpedPanelScreenGrid, detToScreen,
+  projectLabUnitToWulff, renderDetectorCanvas, renderStereoInset,
+  syncWulffUI, syncNodalUI, updateHUD, mat3Mul, mat3T, mat3Vec,
+  rodriguesMat3, so3LogVec,
+} = G;
+
+// Attach mock loaded textures to panels so detector texture rendering & warping execute
+for (const pn of PANELS) {
+  const tc = makeEl("canvas");
+  tc.width = 32;
+  tc.height = 32;
+  bankCanvases.set(pn.bank, tc);
+}
+// Align R_frame with initial kinematics [15, 25, -10]
+syncVirtualGonioFromFrame(true);
+const R_init = evalVirtualGoniometerR([15.0, 25.0, -10.0]);
+DATA.goniometer_R = R_init;
+DATA.goniometer_R_per_run = { "0": R_init };
+resetVirtualGoniometerToFrame();
+drainRaf();
+
+// 1. Default state: LOCKED (active by default)
+const defaultLocked = state.goniometerLocked === true;
+const lockBtn = getEl("btn-gonio-lock");
+const gonioPill = getEl("hud-gonio-pill");
+const valGonio = getEl("val-gonio");
+const defaultLockIcon = lockBtn.textContent;
+const defaultAriaPressed = lockBtn.getAttribute("aria-pressed");
+
+// Unlock via lock button click!
+lockBtn.click();
+drainRaf();
+const unlockedState = state.goniometerLocked === false;
+const unlockedIcon = lockBtn.textContent;
+const pillUnlockedClass = gonioPill.classList.contains("unlocked");
+const dofList1 = valGonio.children[0];
+const dofChipCount = dofList1 ? dofList1.children.length : 0;
+
+// 2. Direct motor angle controls: up/down stepper + click-to-type unrestricted >360 deg angle!
+const omegaChip = dofList1.children[0]; // [nameEl, valBtn, stepCol]
+const omegaStepUp = omegaChip.children[2].children[0];
+omegaStepUp.click();
+drainRaf();
+const omegaAfterStepUp = state.gonioAnglesDeg[0]; // 15.0 + 1.0 = 16.0
+
+// Click-to-type exact unrestricted angle (e.g. 405.5 deg > 2*pi, no axis limits!)
+const dofList2 = valGonio.children[0];
+const chiChip = dofList2.children[1];
+const chiValSpan = chiChip.children[1];
+chiValSpan.click();
+const chiInput = chiChip.children.find(c => c.tagName === "INPUT");
+chiInput.value = "405.5";
+chiInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {}, stopPropagation() {} });
+drainRaf();
+const chiAfterDirectEntry = state.gonioAnglesDeg[1];
+
+// Reset button restores frame angles [15, 25, -10]
+getEl("btn-gonio-reset").click();
+drainRaf();
+const anglesAfterReset = state.gonioAnglesDeg.slice();
+
+// 3. Stationary Ewald "horns" in BOTH 3D Reciprocal Space & 2D Wulff Sphere while crystal peaks rotate through
+state.showStereo = true;
+state.wulffExpanded = true;
+state.stereoViewMode = "recip3d";
+state.wulffYawDeg = 22.0;
+state.wulffPitchDeg = -16.0;
+syncWulffUI();
+syncNodalUI();
+
+// Also pan 3D view off-origin first to verify rebindLabFixedCenter keeps horns stationary even off-origin!
+renderStereoInset(true);
+nodalCtrl.panByScreenDelta(30.0, -20.0, 600.0, 600.0);
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+// Capture 3D Ewald horn amber polylines ("rgba(251, 191, 36, ...)") BEFORE virtual rotation
+const horn3DBefore = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+const yawBefore = state.wulffYawDeg;
+const pitchBefore = state.wulffPitchDeg;
+const predHklBefore = G.PEAKS.slice(0, 8).map(p => `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+
+// Rotate virtual goniometer via 3D canvas mouse drag while UNLOCKED!
+const stereoCanvas = getEl("canvas-stereo");
+const sRect = stereoCanvas.getBoundingClientRect();
+stereoCanvas.dispatchEvent({ type: "mousedown", button: 0, buttons: 1, clientX: sRect.left + 260, clientY: sRect.top + 300, preventDefault() {} });
+for (let step = 1; step <= 6; step++) {
+  stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 1, clientX: sRect.left + 260 + step * 14, clientY: sRect.top + 300 - step * 8, preventDefault() {} });
+}
+drainRaf();
+
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+const horn3DAfter = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+const yawAfter3DDrag = state.wulffYawDeg;
+const pitchAfter3DDrag = state.wulffPitchDeg;
+const predHklAfter = G.PEAKS.slice(0, 8).map(p => `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+
+// Measure max screen-pixel drift of 3D Ewald horns before vs after rotating crystal!
+let maxHorn3DDriftPx = 0.0;
+for (let i = 0; i < horn3DBefore.length; i++) {
+  for (let j = 0; j < horn3DBefore[i].length; j++) {
+    const dx = horn3DBefore[i][j][0] - horn3DAfter[i][j][0];
+    const dy = horn3DBefore[i][j][1] - horn3DAfter[i][j][1];
+    maxHorn3DDriftPx = Math.max(maxHorn3DDriftPx, Math.hypot(dx, dy));
+  }
+}
+
+// Now switch to 2D Wulff view and verify Wulff Ewald horns stay stationary under unlocked Wulff mouse drag!
+state.stereoViewMode = "wulff2d";
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+const hornWulffBefore = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+stereoCanvas.dispatchEvent({ type: "mousedown", button: 0, buttons: 1, clientX: sRect.left + 300, clientY: sRect.top + 300, preventDefault() {} });
+for (let step = 1; step <= 5; step++) {
+  stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 1, clientX: sRect.left + 300 - step * 12, clientY: sRect.top + 300 + step * 9, preventDefault() {} });
+}
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+const hornWulffAfter = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+let maxHornWulffDriftPx = 0.0;
+for (let i = 0; i < hornWulffBefore.length; i++) {
+  for (let j = 0; j < hornWulffBefore[i].length; j++) {
+    maxHornWulffDriftPx = Math.max(
+      maxHornWulffDriftPx,
+      Math.hypot(hornWulffBefore[i][j][0] - hornWulffAfter[i][j][0], hornWulffBefore[i][j][1] - hornWulffAfter[i][j][1])
+    );
+  }
+}
+
+// 4. Detector image warping: overlaps at R_virt === R_frame (DeltaR = I), rotates smoothly when R_virt != R_frame!
+state.detAlpha = 0.85;
+detDrawCalls.length = 0;
+resetVirtualGoniometerToFrame();
+drainRaf();
+const unwarpedClipCalls = detDrawCalls.filter(c => c.op === "clip").length;
+const unwarpedDrawCalls = detDrawCalls.filter(c => c.op === "drawImage").length;
+
+// Check exact pixel identity of buildWarpedPanelScreenGrid at DeltaR = I
+const kiVec = [0, 0, 1];
+const gridIdentity = buildWarpedPanelScreenGrid(PANELS[0], false, 0.0, [[1,0,0],[0,1,0],[0,0,1]], kiVec, 0.4, 600, 600);
+const [exactX0, exactY0] = detToScreen(PANELS[0].mesh[0][0][0], PANELS[0].mesh[0][0][1], 600, 600, 0.0);
+const identityOverlapErrPx = Math.hypot(gridIdentity[0][0][0] - exactX0, gridIdentity[0][0][1] - exactY0);
+
+// Now rotate omega by +12 deg -> DeltaR != I -> detector image content rotates via warped triangle mesh!
+const shiftedAngles = state.gonioAnglesDeg.slice();
+shiftedAngles[0] += 12.0;
+detDrawCalls.length = 0;
+applyGoniometerAngleChange(shiftedAngles, { dragging: false });
+drainRaf();
+const RvirtShift = getActiveGoniometerR();
+const RframeTrue = getFrameTrueGoniometerR();
+const DeltaR = mat3Mul(RvirtShift, mat3T(RframeTrue));
+const gridShifted = buildWarpedPanelScreenGrid(PANELS[0], false, 0.0, DeltaR, kiVec, 0.4, 600, 600);
+const warpedClipCalls = detDrawCalls.filter(c => c.op === "clip").length;
+const warpedDrawCalls = detDrawCalls.filter(c => c.op === "drawImage").length;
+detDrawCalls.length = 0;
+renderDetectorCanvas(true);
+const cachedWarpedBlitCalls = detDrawCalls.filter(c => c.op === "drawImage").length;
+
+// Verify warped image spot shifts in screen space relative to stationary panel outline!
+let xId = 0, yId = 0, xShifted = 0, yShifted = 0;
+for (let r = 0; r < gridIdentity.length; r++) {
+  let found = false;
+  for (let c = 0; c < gridIdentity[r].length; c++) {
+    if (gridIdentity[r][c] && gridShifted[r][c]) {
+      [xId, yId] = gridIdentity[r][c];
+      [xShifted, yShifted] = gridShifted[r][c];
+      found = true;
+      break;
+    }
+  }
+  if (found) break;
+}
+
+// 5. CONTINUOUS GIMBAL-LOCK BREAKING!
+// (A) Euler 3-circle (omega=Y, chi=Z, phi=Y) starting at EXACT gimbal lock [0, 0, 0]:
+//     At chi=0, j_omega=(0,1,0) and j_phi=(0,1,0) are 100% collinear, and Lab +X (1,0,0) = j_omega x j_chi is completely singular!
+DATA.goniometer_R = [[1,0,0],[0,1,0],[0,0,1]];
+DATA.goniometer_R_per_run = { "0": [[1,0,0],[0,1,0],[0,0,1]] };
+DATA.goniometer_kinematics.angles_deg = [0.0, 0.0, 0.0];
+DATA.goniometer_kinematics.angles_per_run = { "0": [0.0, 0.0, 0.0] };
+DATA.goniometer_kinematics = Object.assign({}, DATA.goniometer_kinematics);
+syncVirtualGonioFromFrame(true);
+let R_target_euler = evalVirtualGoniometerR([0.0, 0.0, 0.0]);
+const eulerMaxMotorJump = [0.0];
+for (let k = 0; k < 25; k++) {
+  const prevAng = state.gonioAnglesDeg.slice();
+  const dPsi = [0.02, 0.0, 0.0]; // Pure singular direction Lab +X (~1.15 deg per step, ~28.6 deg total)
+  R_target_euler = mat3Mul(rodriguesMat3([1, 0, 0], 0.02), R_target_euler);
+  stepVirtualGoniometerByLabRotVec(dPsi);
+  const stepJump = Math.max(
+    Math.abs(state.gonioAnglesDeg[0] - prevAng[0]),
+    Math.abs(state.gonioAnglesDeg[1] - prevAng[1]),
+    Math.abs(state.gonioAnglesDeg[2] - prevAng[2])
+  );
+  eulerMaxMotorJump[0] = Math.max(eulerMaxMotorJump[0], stepJump);
+}
+const R_achieved_euler = evalVirtualGoniometerR(state.gonioAnglesDeg);
+const eulerFinalChiDeg = state.gonioAnglesDeg[1];
+const eulerRotErrVec = so3LogVec(mat3Mul(R_target_euler, mat3T(R_achieved_euler)));
+const eulerTrackErrDeg = Math.hypot(eulerRotErrVec[0], eulerRotErrVec[1], eulerRotErrVec[2]) * 180.0 / Math.PI;
+
+// (B) CG4D Kappa 5-stage goniometer (omega, alpha#tilt=45, kappa, alpha#antitilt=45, phi) at EXACT gimbal lock kappa=0!
+DATA.instrument = "CG4D";
+DATA.goniometer_R = [[1,0,0],[0,1,0],[0,0,1]];
+DATA.goniometer_R_per_run = { "0": [[1,0,0],[0,1,0],[0,0,1]] };
+DATA.goniometer_kinematics = {
+  instrument: "CG4D",
+  axes: [
+    { name: "omega", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null },
+    { name: "alpha#tilt", axis: [0, 0, 1], sense: 1, editable: false, fixed_angle_deg: 45.0 },
+    { name: "kappa", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null },
+    { name: "alpha#antitilt", axis: [0, 0, 1], sense: -1, editable: false, fixed_angle_deg: 45.0 },
+    { name: "phi", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null },
+  ],
+  angles_deg: [0.0, 45.0, 0.0, 45.0, 0.0],
+  angles_per_run: { "0": [0.0, 45.0, 0.0, 45.0, 0.0] },
+};
+syncVirtualGonioFromFrame(true);
+// At [0, 45, 0, 45, 0], j_omega=(0,1,0), j_kappa=(-sin45, cos45, 0), j_phi=(0,1,0) -> singular direction is j_omega x j_kappa = (0, 0, 1) (Lab +Z)!
+let R_target_kappa = evalVirtualGoniometerR(state.gonioAnglesDeg);
+let kappaMaxMotorJump = 0.0;
+for (let k = 0; k < 25; k++) {
+  const prevAng = state.gonioAnglesDeg.slice();
+  const dPsi = [0.0, 0.0, 0.02]; // Pure singular direction Lab +Z!
+  R_target_kappa = mat3Mul(rodriguesMat3([0, 0, 1], 0.02), R_target_kappa);
+  stepVirtualGoniometerByLabRotVec(dPsi);
+  for (const idx of [0, 2, 4]) {
+    kappaMaxMotorJump = Math.max(kappaMaxMotorJump, Math.abs(state.gonioAnglesDeg[idx] - prevAng[idx]));
+  }
+}
+const R_achieved_kappa = evalVirtualGoniometerR(state.gonioAnglesDeg);
+const kappaRotErrVec = so3LogVec(mat3Mul(R_target_kappa, mat3T(R_achieved_kappa)));
+const kappaTrackErrDeg = Math.hypot(kappaRotErrVec[0], kappaRotErrVec[1], kappaRotErrVec[2]) * 180.0 / Math.PI;
+const cg4dFixedBracketsPreserved = (
+  Math.abs(state.gonioAnglesDeg[1] - 45.0) < 1e-9 &&
+  Math.abs(state.gonioAnglesDeg[3] - 45.0) < 1e-9
+);
+const kappaOpenedDeg = state.gonioAnglesDeg[2];
+
+// (C) 1-DOF SNAP goniometer (omega around +Y only): arbitrary 3D drag projects strictly onto Lab +Y!
+DATA.instrument = "SNAP";
+const R_snap_init = rodriguesMat3([0, 1, 0], 10.0 * Math.PI / 180.0);
+DATA.goniometer_R = R_snap_init;
+DATA.goniometer_R_per_run = { "0": R_snap_init };
+DATA.goniometer_kinematics = {
+  instrument: "SNAP",
+  axes: [{ name: "omega", axis: [0, 1, 0], sense: 1, editable: true, fixed_angle_deg: null }],
+  angles_deg: [10.0],
+  angles_per_run: { "0": [10.0] },
+};
+syncVirtualGonioFromFrame(true);
+const R_snap0 = evalVirtualGoniometerR(state.gonioAnglesDeg);
+stepVirtualGoniometerByLabRotVec([0.15, 0.25, -0.18]);
+const R_snap1 = evalVirtualGoniometerR(state.gonioAnglesDeg);
+const snapRelVec = so3LogVec(mat3Mul(R_snap1, mat3T(R_snap0)));
+
+console.log(JSON.stringify({
+  defaultLocked,
+  defaultLockIcon,
+  defaultAriaPressed,
+  unlockedState,
+  unlockedIcon,
+  pillUnlockedClass,
+  dofChipCount,
+  omegaAfterStepUp,
+  chiAfterDirectEntry,
+  anglesAfterReset,
+  horn3DCount: horn3DBefore.length,
+  maxHorn3DDriftPx,
+  yawUnchanged: Math.abs(yawAfter3DDrag - yawBefore) < 1e-9 && Math.abs(pitchAfter3DDrag - pitchBefore) < 1e-9,
+  peaksRotatedThroughHorns: JSON.stringify(predHklBefore) !== JSON.stringify(predHklAfter) && G.PEAKS.length > 0,
+  hornWulffCount: hornWulffBefore.length,
+  maxHornWulffDriftPx,
+  unwarpedClipCalls,
+  unwarpedDrawCalls,
+  warpedClipCalls,
+  warpedDrawCalls,
+  cachedWarpedBlitCalls,
+  identityOverlapErrPx,
+  imageShiftedPx: Math.hypot(xShifted - xId, yShifted - yId),
+  eulerFinalChiDeg,
+  eulerTrackErrDeg,
+  eulerMaxMotorJump: eulerMaxMotorJump[0],
+  cg4dFixedBracketsPreserved,
+  kappaOpenedDeg,
+  kappaTrackErrDeg,
+  kappaMaxMotorJump,
+  snapOffAxisNorm: Math.hypot(snapRelVec[0], snapRelVec[2]),
+  snapOmegaDeltaDeg: snapRelVec[1] * 180.0 / Math.PI,
+}));
+"""
+    )
+    js_path = tmp_path / "virtual_goniometer_e2e.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1. Lock button defaults to locked (🔒), unlocks cleanly (🔓) with 3 interactive DOF chips
+    assert out["defaultLocked"] is True
+    assert out["defaultLockIcon"] == "🔒"
+    assert out["defaultAriaPressed"] == "true"
+    assert out["unlockedState"] is True
+    assert out["unlockedIcon"] == "🔓"
+    assert out["pillUnlockedClass"] is True
+    assert out["dofChipCount"] == 3
+
+    # 2. Direct motor angle up/down & unrestricted >2pi angle entry + reset
+    assert np.isclose(out["omegaAfterStepUp"], 16.0, atol=1e-6)
+    assert np.isclose(out["chiAfterDirectEntry"], 405.5, atol=1e-6)
+    assert np.allclose(out["anglesAfterReset"], [15.0, 25.0, -10.0], atol=1e-6)
+
+    # 3. Stationary Ewald horns in 3D & Wulff while crystal peaks rotate through and repredict
+    assert out["horn3DCount"] >= 2
+    assert out["maxHorn3DDriftPx"] < 1e-9
+    assert out["yawUnchanged"] is True
+    assert out["peaksRotatedThroughHorns"] is True
+    assert out["hornWulffCount"] == 2
+    assert out["maxHornWulffDriftPx"] < 1e-9
+
+    # 4. Detector image content overlaps at frame R (DeltaR = I) and rotates smoothly under virtual R (with O(1) layer cache)
+    assert out["identityOverlapErrPx"] < 1e-4
+    assert out["warpedClipCalls"] > 10
+    assert out["warpedDrawCalls"] > 10
+    assert out["cachedWarpedBlitCalls"] == 1
+    assert out["imageShiftedPx"] > 8.0
+
+    # 5. Continuous Lie-bracket gimbal-lock breaking for BOTH Euler (chi=0) and Kappa (kappa=0) + 1-DOF projection
+    assert abs(out["eulerFinalChiDeg"]) > 20.0
+    assert out["eulerTrackErrDeg"] < 2.2
+    assert out["eulerMaxMotorJump"] < 30.0  # smooth continuous path, no 180° flip!
+    assert out["cg4dFixedBracketsPreserved"] is True
+    assert abs(out["kappaOpenedDeg"]) > 25.0
+    assert out["kappaTrackErrDeg"] < 2.5
+    assert out["kappaMaxMotorJump"] < 30.0
+    assert out["snapOffAxisNorm"] < 1e-9
+    assert np.isclose(out["snapOmegaDeltaDeg"], np.rad2deg(0.25), atol=0.15)

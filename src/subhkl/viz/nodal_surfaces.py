@@ -4357,7 +4357,10 @@ def get_nodal_surfaces_js() -> str:
         dataSeq,
         mtzOverlaySig,
         decodedCacheSig,
-        Rg[0][0].toFixed(5), Rg[0][2].toFixed(5), Rg[1][1].toFixed(5), Rg[2][0].toFixed(5), Rg[2][2].toFixed(5),
+        st.goniometerLocked === false ? 0 : 1,
+        Rg[0][0].toFixed(5), Rg[0][1].toFixed(5), Rg[0][2].toFixed(5),
+        Rg[1][0].toFixed(5), Rg[1][1].toFixed(5), Rg[1][2].toFixed(5),
+        Rg[2][0].toFixed(5), Rg[2][1].toFixed(5), Rg[2][2].toFixed(5),
       ].join("|");
 
       if (!forceRedraw && sig === last3DRenderSig && stereoCanvas.width === targetW && stereoCanvas.height === targetH) {
@@ -4453,6 +4456,127 @@ def get_nodal_surfaces_js() -> str:
           ctx.moveTo(pC[0] - 5, pC[1]); ctx.lineTo(pC[0] + 5, pC[1]);
           ctx.moveTo(pC[0], pC[1] - 5); ctx.lineTo(pC[0], pC[1] + 5);
           ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 1b. Stationary Lab-frame polychromatic Ewald "horns" (detector active scattering volume)
+      // Since Rtot = Rc * Rg, transforming a Lab vector gLab by Rg^T gives Rtot*(Rg^T*gLab - center) = Rc*(gLab - Rg*center),
+      // keeping the Ewald horns stationary in Lab/camera space as the crystal reciprocal lattice rotates through them!
+      if (typeof deps.getLabEwaldHorns === "function") {
+        const hornGeom = deps.getLabEwaldHorns();
+        if (hornGeom && Array.isArray(hornGeom.banks) && hornGeom.banks.length > 0) {
+          const RgT = [
+            [Rg[0][0], Rg[1][0], Rg[2][0]],
+            [Rg[0][1], Rg[1][1], Rg[2][1]],
+            [Rg[0][2], Rg[1][2], Rg[2][2]],
+          ];
+          const projectLab3D = (gLab) => {
+            const gS = [
+              RgT[0][0] * gLab[0] + RgT[0][1] * gLab[1] + RgT[0][2] * gLab[2],
+              RgT[1][0] * gLab[0] + RgT[1][1] * gLab[1] + RgT[1][2] * gLab[2],
+              RgT[2][0] * gLab[0] + RgT[2][1] * gLab[1] + RgT[2][2] * gLab[2],
+            ];
+            return projectPoint3D(gS, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+          };
+          const unlocked = st.goniometerLocked === false;
+          const manyBanks = hornGeom.banks.length > 14;
+          ctx.save();
+          // Incident beam axis indicator at origin when unlocked
+          if (unlocked && Array.isArray(hornGeom.kiLab) && hornGeom.kiLab.length === 3) {
+            const beamLen = sceneR * 0.34;
+            const p0 = projectLab3D([
+              -hornGeom.kiLab[0] * beamLen,
+              -hornGeom.kiLab[1] * beamLen,
+              -hornGeom.kiLab[2] * beamLen,
+            ]);
+            const p1 = projectLab3D([
+              hornGeom.kiLab[0] * beamLen * 0.55,
+              hornGeom.kiLab[1] * beamLen * 0.55,
+              hornGeom.kiLab[2] * beamLen * 0.55,
+            ]);
+            if (p0[4] && p1[4]) {
+              ctx.strokeStyle = "rgba(251, 191, 36, 0.50)";
+              ctx.lineWidth = isExp ? 1.3 : 1.0;
+              ctx.setLineDash([3, 3]);
+              ctx.beginPath();
+              ctx.moveTo(p0[0], p0[1]);
+              ctx.lineTo(p1[0], p1[1]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+          for (let bi = 0; bi < hornGeom.banks.length; bi++) {
+            const bk = hornGeom.banks[bi];
+            const inLoop = bk.innerLoopLab;
+            const outLoop = bk.outerLoopLab;
+            if (!Array.isArray(inLoop) || !Array.isArray(outLoop) || inLoop.length < 3 || outLoop.length !== inLoop.length) {
+              continue;
+            }
+            const nPts = inLoop.length;
+            const prIn = new Array(nPts);
+            const prOut = new Array(nPts);
+            for (let k = 0; k < nPts; k++) {
+              prIn[k] = projectLab3D(inLoop[k]);
+              prOut[k] = projectLab3D(outLoop[k]);
+            }
+            // Translucent horn wall quads when unlocked on moderate bank counts
+            if (unlocked && !manyBanks) {
+              ctx.fillStyle = "rgba(251, 191, 36, 0.045)";
+              for (let k = 0; k < nPts; k++) {
+                const kn = (k + 1) % nPts;
+                if (!prIn[k][4] || !prIn[kn][4] || !prOut[k][4] || !prOut[kn][4]) continue;
+                ctx.beginPath();
+                ctx.moveTo(prIn[k][0], prIn[k][1]);
+                ctx.lineTo(prIn[kn][0], prIn[kn][1]);
+                ctx.lineTo(prOut[kn][0], prOut[kn][1]);
+                ctx.lineTo(prOut[k][0], prOut[k][1]);
+                ctx.closePath();
+                ctx.fill();
+              }
+            }
+            // Radial corner ribs connecting inner (lambda_max) to outer (lambda_min / d_min) Ewald shells
+            const corners = Array.isArray(bk.cornerIdx) ? bk.cornerIdx : [0];
+            if (unlocked || !manyBanks) {
+              ctx.strokeStyle = unlocked ? "rgba(251, 191, 36, 0.42)" : "rgba(56, 189, 248, 0.14)";
+              ctx.lineWidth = unlocked ? (isExp ? 1.1 : 0.9) : 0.7;
+              ctx.beginPath();
+              for (let ci = 0; ci < corners.length; ci++) {
+                const idx = corners[ci];
+                if (idx >= 0 && idx < nPts && prIn[idx][4] && prOut[idx][4]) {
+                  ctx.moveTo(prIn[idx][0], prIn[idx][1]);
+                  ctx.lineTo(prOut[idx][0], prOut[idx][1]);
+                }
+              }
+              ctx.stroke();
+            }
+            // Inner Ewald boundary (lambda_max)
+            ctx.strokeStyle = unlocked ? "rgba(45, 212, 191, 0.62)" : "rgba(45, 212, 191, 0.16)";
+            ctx.lineWidth = unlocked ? (isExp ? 1.25 : 1.0) : 0.75;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            let penDown = false;
+            for (let k = 0; k <= nPts; k++) {
+              const pt = prIn[k % nPts];
+              if (!pt[4]) { penDown = false; continue; }
+              if (!penDown) { ctx.moveTo(pt[0], pt[1]); penDown = true; }
+              else ctx.lineTo(pt[0], pt[1]);
+            }
+            ctx.stroke();
+            ctx.setLineDash([]);
+            // Outer Ewald boundary (lambda_min / d_min)
+            ctx.strokeStyle = unlocked ? "rgba(251, 191, 36, 0.76)" : "rgba(56, 189, 248, 0.22)";
+            ctx.lineWidth = unlocked ? (isExp ? 1.45 : 1.15) : 0.85;
+            ctx.beginPath();
+            penDown = false;
+            for (let k = 0; k <= nPts; k++) {
+              const pt = prOut[k % nPts];
+              if (!pt[4]) { penDown = false; continue; }
+              if (!penDown) { ctx.moveTo(pt[0], pt[1]); penDown = true; }
+              else ctx.lineTo(pt[0], pt[1]);
+            }
+            ctx.stroke();
+          }
           ctx.restore();
         }
       }
@@ -4609,8 +4733,11 @@ def get_nodal_surfaces_js() -> str:
         ctx.save();
         for (let i = 0; i < spotBatch.length; i++) {
           const it = spotBatch[i];
+          const outOfHorn = it.p && it.p._inEwaldHorn === false;
           const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
-          const rad = it.isFocus ? rBase + 2.4 : (it.isFriedel ? rBase * 0.78 : rBase);
+          const rad = it.isFocus
+            ? rBase + 2.4
+            : (it.isFriedel ? rBase * 0.78 : (outOfHorn ? rBase * 0.76 : rBase));
           const col = deps.getWulffPeakColor(it.p);
           const mHit = it.mHit;
           if (mHit) {
@@ -4642,14 +4769,17 @@ def get_nodal_surfaces_js() -> str:
             ctx.stroke();
           }
           const depth01 = Math.max(0.0, Math.min(1.0, 0.5 + 0.5 * (it.z / camParams.zSpan)));
-          const normalAlpha = (it.inRoi || mHit) ? 0.90 : (0.50 + 0.34 * depth01);
+          const baseAlpha = (it.inRoi || mHit) ? 0.90 : (0.50 + 0.34 * depth01);
+          const normalAlpha = outOfHorn ? baseAlpha * 0.28 : baseAlpha;
           ctx.beginPath();
           ctx.arc(it.x, it.y, rad, 0, Math.PI * 2);
           ctx.fillStyle = col;
           ctx.globalAlpha = it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha);
           ctx.fill();
-          ctx.lineWidth = it.isFocus ? 1.8 : 0.75;
-          ctx.strokeStyle = it.isFocus ? "#ffffff" : "rgba(7, 9, 19, 0.82)";
+          ctx.lineWidth = it.isFocus ? 1.8 : (outOfHorn ? 0.55 : 0.75);
+          ctx.strokeStyle = it.isFocus
+            ? "#ffffff"
+            : (!outOfHorn && st.goniometerLocked === false ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.82)");
           ctx.stroke();
           if (it.isFocus && Array.isArray(it.p.hkl)) {
             ctx.globalAlpha = 1.0;
@@ -5699,6 +5829,26 @@ def get_nodal_surfaces_js() -> str:
       onLiveRoiChanged();
     }
 
+    // Keep the Lab-space camera look-at point C_lab = Rg * center fixed when rotating the virtual goniometer,
+    // so stationary Lab Ewald horns never drift even when zoomed/panned away from (0,0,0)!
+    function rebindLabFixedCenter(RgOld, RgNew) {
+      if (!Array.isArray(RgOld) || !Array.isArray(RgNew)) return;
+      const rebindVec = (v) => {
+        if (!Array.isArray(v) || Math.hypot(v[0], v[1], v[2]) < 1e-9) return [0.0, 0.0, 0.0];
+        const lx = RgOld[0][0] * v[0] + RgOld[0][1] * v[1] + RgOld[0][2] * v[2];
+        const ly = RgOld[1][0] * v[0] + RgOld[1][1] * v[1] + RgOld[1][2] * v[2];
+        const lz = RgOld[2][0] * v[0] + RgOld[2][1] * v[1] + RgOld[2][2] * v[2];
+        return [
+          RgNew[0][0] * lx + RgNew[1][0] * ly + RgNew[2][0] * lz,
+          RgNew[0][1] * lx + RgNew[1][1] * ly + RgNew[2][1] * lz,
+          RgNew[0][2] * lx + RgNew[1][2] * ly + RgNew[2][2] * lz,
+        ];
+      };
+      panCenterG = rebindVec(panCenterG);
+      animCenterG = rebindVec(animCenterG);
+      last3DRenderSig = "";
+    }
+
     // Instant client-side clear of Ref F₀ + server sync
     async function clearRefMtz() {
       const st = deps.state;
@@ -5828,6 +5978,7 @@ def get_nodal_surfaces_js() -> str:
       panByScreenDelta,
       resetPanToOrigin,
       resetView3D,
+      rebindLabFixedCenter,
       clearRefMtz,
       render3DReciprocalView,
       findNearestPeak3D,
