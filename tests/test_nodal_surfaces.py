@@ -383,8 +383,11 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
     assert 'id="mtz-status-badge"' in html
     assert "Unit Cell..." in html
     assert 'id="sel-nodal-roi"' not in html
-    assert 'id="slider-nodal-roi"' in html
+    assert 'id="slider-nodal-roi"' not in html
+    assert 'id="btn-nodal-peaks"' in html
     assert 'id="btn-nodal-reset"' in html
+    assert 'class="nodal-reset-icon-btn"' in html
+    assert ">Reset 3D<" not in html
     assert "createNodalSurfacesController" in html
 
     if shutil.which("node") is None:
@@ -1501,6 +1504,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
       activeElement: null,
       getElementById: (id) => dom[id] || null,
     }};
+    const window = makeEl();
     const hasPhasedMtz = true;
     const state = {{
       showAntinodes: true,
@@ -1577,10 +1581,19 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     const manualPow = enterText("10^-3");
     const manualQ = enterText("q=0.01");
 
+    // 5. Unpressed mouse cursor movement (buttons: 0) NEVER mutates tau percentile even if pointerup was missed!
+    slAntiPct.dispatch("pointerdown", {{ button: 0, buttons: 1, pointerId: 9, clientX: 205 }});
+    const pctBeforeUnpressedHover = state.antinodePercentile;
+    slAntiPct.dispatch("pointermove", {{ pointerId: 9, buttons: 0, clientX: 263 }});
+    const pctAfterUnpressedHover = state.antinodePercentile;
+    slAntiPct.dispatch("pointermove", {{ pointerId: 9, buttons: 1, clientX: 263 }});
+    const pctAfterCancelledMove = state.antinodePercentile;
+
     console.log(JSON.stringify({{
       initSnap, leftStopSnap, q1e4Snap, top100Snap,
       overSnap1, regrabNoJump, zeroSnap,
       manualLow, manual2e4, manualPow, manualQ,
+      pctBeforeUnpressedHover, pctAfterUnpressedHover, pctAfterCancelledMove,
     }}));
     """
     f_js = tmp_path / "slider_overdrag_test.js"
@@ -1630,6 +1643,11 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     assert res["manualPow"]["lbl"] == "99.9%"
     assert abs(res["manualQ"]["pct"] - 0.99) < 1e-7
     assert res["manualQ"]["lbl"] == "99%"
+
+    # Unpressed cursor movement (buttons: 0) cancels dangling drag without changing tau!
+    assert abs(res["pctBeforeUnpressedHover"] - 0.95) < 1e-7
+    assert abs(res["pctAfterUnpressedHover"] - 0.95) < 1e-7
+    assert abs(res["pctAfterCancelledMove"] - 0.95) < 1e-7
 
 
 def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
@@ -3269,3 +3287,524 @@ console.log(JSON.stringify({
     # Selective φ-only sweep on CG4D leaves locked ω=0, α=45, κ=0 strictly untouched!
     assert np.allclose(out["cg4dPhiOnlyAngles"][:4], [0.0, 45.0, 0.0, 45.0], atol=1e-9)
     assert np.isclose(out["cg4dPhiOnlyAngles"][4], np.rad2deg(0.25), atol=0.15)
+
+
+def test_all_peaks_bragg_visibility_and_interactive_3d_roi_resize(tmp_path: Path):
+    """Verify All-Peaks scope, Peaks visibility switch preserving Morse extrema, crosshairs Reset 3D, removed Wulff color selector, and interactive 3D spherical ROI resizing."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    # Cubic cell a = 10 Å (UB = diag(0.1, 0.1, 0.1)), d_min = 2.0 Å (|hkl| <= 5), lam_range = [1.0, 4.5] Å (2d > 1.0 Å always satisfied for d >= 2.0 Å).
+    # Reflection (2, 0, -2) satisfies Laue diffraction on the detector at R = I, while global Morse extremum at (0, 0, +4) has G_z > 0 (blind zone at R = I!).
+    morse_rows = np.array(
+        [
+            # Global Morse extremum right at blind-zone reflection (0, 0, 4) [d = 2.5 Å >= 2.0 Å, 2d = 5.0 Å > 1.0 Å, outside Ewald horn at R=I!]
+            [
+                0.02,
+                0.0,
+                3.98,
+                85.0,
+                0.0,
+                6.0,
+                6.0,
+                6.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+            ],
+            # Second Morse extremum near detector-visible reflection (2, 0, -2)
+            [
+                1.95,
+                0.0,
+                -2.02,
+                62.0,
+                0.0,
+                6.0,
+                6.0,
+                6.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+            ],
+        ],
+        dtype="<f4",
+    )
+    morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
+    nodal_data = {
+        "has_phases": True,
+        "d_min": 2.0,
+        "roi": {
+            "mode": "origin",
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 0.25,
+            "mean_g_star": 0.10,
+        },
+        "brick": {
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 0.25,
+            "mean_g_star": 0.10,
+        },
+        "antinode_quantiles": [float(i) for i in range(101)],
+        "detector_antinode_quantiles": [float(i) for i in range(101)],
+        "morse_maxima": [
+            {
+                "hkl_cont": [0.02, 0.0, 3.98],
+                "g_vec": [0.002, 0.0, 0.398],
+                "re_val": 85.0,
+                "im_val": 0.0,
+                "abs_val": 85.0,
+                "sign": 1,
+                "prec_h": [6.0, 6.0, 6.0, 0.0, 0.0, 0.0],
+                "axes_g": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "semi_1sigma_g": [0.04, 0.04, 0.04],
+                "axis_g": [0.0, 0.0, 1.0],
+                "aspect": 1.0,
+                "radius_g": 0.04,
+                "half_len_g": 0.0,
+            }
+        ],
+        "detector_morse_count": 2,
+        "detector_morse_b64": morse_b64,
+    }
+    payload = {
+        "instrument": "MANDI",
+        "space_group": "P 1",
+        "unit_cell": [10.0, 10.0, 10.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [1.0, 4.5],
+        "d_min": 2.0,
+        "mtz_has_phases": True,
+        "nodal_data": nodal_data,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [2, 0, -2],
+                "asu_hkl": [2, 0, 2],
+                "det_x": 90.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 3.5355,
+                "wavelength": 3.5355,
+                "intensity": 240.0,
+                "sigma": 6.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+                "q_hat_lab": [0.707107, 0.0, -0.707107],
+            },
+            {
+                "id": 2,
+                "hkl": [1, 1, -2],
+                "asu_hkl": [1, 1, 2],
+                "det_x": 65.0,
+                "det_y": 0.12,
+                "det_el": 7.0,
+                "d_spacing": 4.0825,
+                "wavelength": 3.3333,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.408248, 0.408248, -0.816497],
+                "q_hat_lab": [0.408248, 0.408248, -0.816497],
+            },
+        ],
+        "sample_peaks": [
+            {
+                "id": 1,
+                "run_index": 0,
+                "hkl": [2, 0, -2],
+                "asu_hkl": [2, 0, 2],
+                "d_spacing": 3.5355,
+                "wavelength": 3.5355,
+                "intensity": 240.0,
+                "sigma": 6.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+            },
+            {
+                "id": 2,
+                "run_index": 0,
+                "hkl": [1, 1, -2],
+                "asu_hkl": [1, 1, 2],
+                "d_spacing": 4.0825,
+                "wavelength": 3.3333,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.408248, 0.408248, -0.816497],
+            },
+        ],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    # 1. Verify UI HTML invariants
+    assert "sel-wulff-color" not in html_doc
+    assert 'id="sel-spot-color"' in html_doc
+    assert 'id="slider-nodal-roi"' not in html_doc
+    assert 'id="btn-nodal-peaks"' in html_doc
+    assert (
+        re.search(
+            r'id="btn-nodal-reset"[^>]*class="nodal-reset-icon-btn"[^>]*>\s*<svg\b',
+            html_doc,
+        )
+        is not None
+    )
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzAllPeaks = { state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState, findNearestPeakDetector, findNearestPeakWulff, detToScreen, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const winListeners = {};
+const detArcs = [];
+const stereoArcs = [];
+function makeCtx(kind) {
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {},
+    arc(x, y, r) {
+      if (kind === "det") detArcs.push({ x, y, r });
+      if (kind === "stereo") stereoArcs.push({ x, y, r });
+    },
+    ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {}, stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+    setLineDash() {}, fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0", max: "1000", step: "1",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    setPointerCapture() {}, releasePointerCapture() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      if (id === "slider-antinode-pct") return { left: 200, top: 0, right: 268, bottom: 18, width: 68, height: 18 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo" ? "stereo" : (id === "canvas-detector" ? "det" : "other"));
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchWindowEvent = (evObj) => { (winListeners[evObj.type] || []).forEach(fn => fn(evObj)); };
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  activeElement: null,
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const {
+  state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState,
+  findNearestPeakDetector, detToScreen, getPeakVert, PEAKS,
+  syncWulffUI, syncNodalUI, renderStereoInset, renderDetector,
+} = globalThis.__rzAllPeaks;
+
+state.showStereo = true;
+state.wulffExpanded = true;
+state.stereoViewMode = "recip3d";
+state.showMorseCapsules = true;
+state.antinodePercentile = 0.50;
+state.morseMahalSigma = 1.50;
+syncWulffUI();
+syncNodalUI();
+
+// A. Cycle #btn-wulff-scope: 1-Frame -> All-Runs -> All-Peaks -> 1-Frame
+const btnScope = getEl("btn-wulff-scope");
+const scope0 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
+btnScope.click();
+const scope1 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
+btnScope.click();
+const scope2 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
+// Verify blind-zone reflection (0, 0, 4) [G_z > 0, outside Ewald horn at R=I!] is present in All-Peaks!
+const allPool = getAllReciprocalPeaksPool();
+const blindMorsePeak = allPool.find(p => p.hkl[0] === 0 && p.hkl[1] === 0 && p.hkl[2] === 4);
+btnScope.click();
+const scope3 = { mode: state.wulffScope, lbl: btnScope.textContent };
+
+// Switch back to All-Peaks for global Morse inspection
+state.wulffScope = "all_peaks";
+syncWulffUI();
+
+// B. Peaks visibility switch (#btn-nodal-peaks): ON by default -> toggling OFF hides ordinary peaks while keeping Morse-highlighted peaks!
+const defaultShowPeaks = state.showBraggPeaks === true && getEl("btn-nodal-peaks").classList.contains("active-btn");
+renderStereoInset(true);
+// Count clickable 3D Bragg peaks with Peaks ON vs Peaks OFF
+const count3DPeaks = () => {
+  let n = 0;
+  const seen = new Set();
+  for (const a of stereoArcs) {
+    const h = nodalCtrl.findNearestPeak3D(a.x, a.y);
+    if (h && !seen.has(h.id)) { seen.add(h.id); n++; }
+  }
+  return { count: n, hkls: Array.from(seen).map(id => { const p = allPool.find(x => x.id === id); return p ? p.hkl : null; }) };
+};
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const recipPeaksOn = count3DPeaks();
+
+// Detector hit-test for Morse peak #1 (2,0,-2) vs ordinary non-Morse peak #2 (1,1,-2)
+renderDetector();
+const [p1x, p1y] = detToScreen(PEAKS[0].det_x, getPeakVert(PEAKS[0]), 600, 600, 0.0);
+const [p2x, p2y] = detToScreen(PEAKS[1].det_x, getPeakVert(PEAKS[1]), 600, 600, 0.0);
+const detHitOn1 = findNearestPeakDetector(p1x, p1y);
+const detHitOn2 = findNearestPeakDetector(p2x, p2y);
+
+// Toggle Peaks OFF via #btn-nodal-peaks!
+getEl("btn-nodal-peaks").click();
+const toggledShowPeaks = state.showBraggPeaks;
+const btnPeaksActiveAfterToggle = getEl("btn-nodal-peaks").classList.contains("active-btn");
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const recipPeaksOff = count3DPeaks();
+
+// Also check 2D Wulff view when Peaks is OFF: only Morse-matched reflections survive!
+state.stereoViewMode = "wulff2d";
+const wulffVisOff = getWulffLodState().visiblePeaks.slice();
+renderStereoInset(true);
+const detHitOff1 = findNearestPeakDetector(p1x, p1y); // Morse-matched peak (2,0,-2) MUST remain selectable!
+const detHitOff2 = findNearestPeakDetector(p2x, p2y); // Ordinary peak (1,1,-2) MUST be hidden!
+
+// Turn Peaks back ON and return to 3D Reciprocal Space
+getEl("btn-nodal-peaks").click();
+state.stereoViewMode = "recip3d";
+renderStereoInset(true);
+
+// C. Interactive 3D spherical ROI click + drag + wheel resize (without rescaling lattice scene bounds!)
+const sceneBoundsBeforeResize = nodalCtrl.get3DSceneBounds();
+const roiBefore = nodalCtrl.resolveLiveRoi();
+// Find exact projected screen radius of the 3D ROI silhouette ring:
+// At center=[0,0,0], viewDist = camDist, screenR = radiusG * (camDist / sqrt(camDist^2 - radiusG^2)) * scalePx
+let ringHitX = null;
+for (let xProbe = 310; xProbe < 590; xProbe += 2) {
+  const rh = nodalCtrl.hitTestRoiSphere3D(xProbe, 300.0);
+  if (rh && rh.hitRing) {
+    ringHitX = Math.round(rh.cx + rh.rPx);
+    break;
+  }
+}
+const stereoCanvas = getEl("canvas-stereo");
+const sRect = stereoCanvas.getBoundingClientRect();
+const yawBeforeRoiDrag = state.wulffYawDeg;
+// Click & drag ROI sphere ring outward by +45 px!
+stereoCanvas.dispatchEvent({
+  type: "mousedown",
+  button: 0,
+  buttons: 1,
+  clientX: sRect.left + ringHitX,
+  clientY: sRect.top + 300.0,
+  preventDefault() {},
+});
+const selectedOnDown = nodalCtrl.isRoiResizeSelected();
+stereoCanvas.dispatchEvent({
+  type: "mousemove",
+  buttons: 1,
+  clientX: sRect.left + ringHitX + 45.0,
+  clientY: sRect.top + 300.0,
+  preventDefault() {},
+});
+globalThis.dispatchWindowEvent({ type: "mouseup", clientX: sRect.left + ringHitX + 45.0, clientY: sRect.top + 300.0 });
+const roiAfterDrag = nodalCtrl.resolveLiveRoi();
+const sceneBoundsAfterDrag = nodalCtrl.get3DSceneBounds();
+const yawAfterRoiDrag = state.wulffYawDeg;
+
+// While ROI sphere remains selected, wheel scroll adjusts ROI radius rather than camera zoom!
+const zoomBeforeWheel = state.recip3dZoom;
+stereoCanvas.dispatchEvent({
+  type: "wheel",
+  deltaY: -100,
+  clientX: sRect.left + 300,
+  clientY: sRect.top + 300,
+  preventDefault() {},
+});
+const roiAfterWheel = nodalCtrl.resolveLiveRoi();
+const zoomAfterWheel = state.recip3dZoom;
+
+// Escape deselects ROI sphere resize mode
+globalThis.dispatchWindowEvent({ type: "keydown", key: "Escape" });
+const selectedAfterEsc = nodalCtrl.isRoiResizeSelected();
+
+// D. Full-DOM check that #slider-antinode-pct ignores unpressed mouse movements (buttons: 0)
+const slAnti = getEl("slider-antinode-pct");
+slAnti.dispatchEvent({ type: "pointerdown", button: 0, buttons: 1, pointerId: 3, clientX: 205, preventDefault() {} });
+const tauPctOnDown = state.antinodePercentile;
+slAnti.dispatchEvent({ type: "pointermove", buttons: 0, pointerId: 3, clientX: 263, preventDefault() {} });
+const tauPctAfterHover = state.antinodePercentile;
+
+console.log(JSON.stringify({
+  scope0, scope1, scope2, scope3,
+  blindMorsePeakFound: Boolean(blindMorsePeak),
+  blindMorseOutOfHorn: blindMorsePeak ? blindMorsePeak._inEwaldHorn === false : false,
+  defaultShowPeaks,
+  toggledShowPeaks,
+  btnPeaksActiveAfterToggle,
+  recipPeaksOnCount: recipPeaksOn.count,
+  recipPeaksOffCount: recipPeaksOff.count,
+  recipPeaksOffHkls: recipPeaksOff.hkls,
+  wulffVisOffCount: wulffVisOff.length,
+  detHitOn1Id: detHitOn1 ? detHitOn1.id : null,
+  detHitOn2Id: detHitOn2 ? detHitOn2.id : null,
+  detHitOff1Id: detHitOff1 ? detHitOff1.id : null,
+  detHitOff2Id: detHitOff2 ? detHitOff2.id : null,
+  ringHitX,
+  selectedOnDown,
+  roiBeforeRadiusG: roiBefore.radiusG,
+  roiAfterDragRadiusG: roiAfterDrag.radiusG,
+  roiAfterWheelRadiusG: roiAfterWheel.radiusG,
+  sceneRadiusBefore: sceneBoundsBeforeResize.radius,
+  sceneRadiusAfter: sceneBoundsAfterDrag.radius,
+  yawUnchangedDuringRoiResize: Math.abs(yawAfterRoiDrag - yawBeforeRoiDrag) < 1e-9,
+  zoomUnchangedDuringRoiWheel: Math.abs(zoomAfterWheel - zoomBeforeWheel) < 1e-9,
+  selectedAfterEsc,
+  tauPctOnDown,
+  tauPctAfterHover,
+}));
+"""
+    )
+    js_path = tmp_path / "all_peaks_peaks_switch_roi_resize.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # A. 3-state scope toggle: 1-Frame -> All-Runs -> All-Peaks -> 1-Frame
+    assert out["scope0"]["mode"] == "single_frame" and out["scope0"]["lbl"] == "1-Frame"
+    assert out["scope1"]["mode"] == "all_runs" and out["scope1"]["lbl"] == "All-Runs"
+    assert out["scope2"]["mode"] == "all_peaks" and out["scope2"]["lbl"] == "All-Peaks"
+    assert out["scope2"]["count"] > 200  # full |hkl| <= 5 reciprocal sphere!
+    assert out["scope3"]["mode"] == "single_frame" and out["scope3"]["lbl"] == "1-Frame"
+    assert out["blindMorsePeakFound"] is True
+
+    # B. Peaks visibility switch: ON by default; OFF hides ordinary peaks while keeping Morse-matched peaks!
+    assert out["defaultShowPeaks"] is True
+    assert out["toggledShowPeaks"] is False
+    assert out["btnPeaksActiveAfterToggle"] is False
+    assert out["recipPeaksOnCount"] > 50
+    assert (
+        1 <= out["recipPeaksOffCount"] <= 4
+    )  # ONLY Morse-matched peaks (+ Friedel mates if any) remain!
+    assert any(h == [0, 0, 4] or h == [2, 0, -2] for h in out["recipPeaksOffHkls"])
+    assert out["detHitOn1Id"] == 1 and out["detHitOn2Id"] == 2
+    assert (
+        out["detHitOff1Id"] == 1
+    )  # Morse-highlighted peak stays visible & selectable!
+    assert out["detHitOff2Id"] is None  # Ordinary Bragg peak hidden!
+
+    # C. Interactive 3D spherical ROI click, drag, wheel resize, and Escape deselect
+    assert out["ringHitX"] is not None
+    assert out["selectedOnDown"] is True
+    assert out["roiAfterDragRadiusG"] > out["roiBeforeRadiusG"] * 1.15
+    assert out["roiAfterWheelRadiusG"] > out["roiAfterDragRadiusG"] * 1.03
+    # Scene scale stays anchored to lattice so dragging ROI sphere never rescales the crystal underneath!
+    assert np.isclose(out["sceneRadiusBefore"], out["sceneRadiusAfter"], atol=1e-9)
+    assert out["yawUnchangedDuringRoiResize"] is True
+    assert out["zoomUnchangedDuringRoiWheel"] is True
+    assert out["selectedAfterEsc"] is False
+
+    # D. Tau percentile slider ignores unpressed cursor movement
+    assert np.isclose(out["tauPctOnDown"], 0.50, atol=1e-6)
+    assert np.isclose(out["tauPctAfterHover"], 0.50, atol=1e-6)

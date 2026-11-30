@@ -568,7 +568,8 @@ def test_careless_merge_stamping_and_wulff_symmetry_orbits(tmp_path):
     assert "btn-wulff-scope" in html
     assert "btn-wulff-frame" not in html
     assert "btn-wulff-couple" not in html
-    assert "sel-wulff-color" in html
+    assert "sel-wulff-color" not in html
+    assert 'id="sel-spot-color"' in html
     assert "wulff-merge-bar" in html
     assert "btn-files-toggle" in html
     assert "files-drawer" in html
@@ -10523,7 +10524,7 @@ def test_slider_direct_numerical_input_integ_button_and_stationary_scope_btn(
         )
         is not None
     )
-    assert re.search(r"#btn-wulff-scope\s*\{[^}]*width:\s*54px", html) is not None
+    assert re.search(r"#btn-wulff-scope\s*\{[^}]*width:\s*58px", html) is not None
     assert re.search(r"#stereo-title\s*\{[^}]*flex:\s*1\s+1\s+0", html) is not None
     assert (
         re.search(r"\.stereo-win-controls\s*\{[^}]*margin-left:\s*auto", html)
@@ -10784,6 +10785,12 @@ const expandSplitCaret = els["btn-wulff-expand"]["data-caret"];
 const expandSplitHtml = els["btn-wulff-expand"].innerHTML;
 const expandSplitTip = els["btn-wulff-expand"].title;
 
+state.wulffScope = "all_peaks";
+syncWulffUI();
+const scopeAllPeaksLbl = els["btn-wulff-scope"].textContent;
+const scopeAllPeaksTip = els["btn-wulff-scope"].title;
+const stereoTitleAllPeaks = els["stereo-title"].textContent;
+
 console.log(JSON.stringify({{
   tabOpenedMax,
   afterWl,
@@ -10803,6 +10810,9 @@ console.log(JSON.stringify({{
   scopeAllLbl,
   scopeAllTip,
   stereoTitleAll,
+  scopeAllPeaksLbl,
+  scopeAllPeaksTip,
+  stereoTitleAllPeaks,
   expandCornerCaret,
   expandCornerHtml,
   expandCornerTip,
@@ -10844,6 +10854,9 @@ console.log(JSON.stringify({{
     assert out["scopeAllLbl"] == "All-Runs"
     assert "I/σ ≥ 2.5" in out["scopeAllTip"]
     assert "ALL-RUNS · I/σ ≥ 2.5" in out["stereoTitleAll"]
+    assert out["scopeAllPeaksLbl"] == "All-Peaks"
+    assert "independent of detector & goniometer" in out["scopeAllPeaksTip"]
+    assert "WULFF NET · ALL-PEAKS" in out["stereoTitleAllPeaks"]
 
     assert out["expandCornerCaret"] == "up"
     assert "3.5 10.5 8 6 12.5 10.5" in out["expandCornerHtml"]

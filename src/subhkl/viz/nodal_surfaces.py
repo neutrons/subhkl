@@ -2266,6 +2266,19 @@ def get_nodal_surfaces_js() -> str:
     let screenPeakHits3D = [];
     let screenMorseHits3D = [];
     let screenMorseHitsDet = [];
+    let screenRoiRing3D = {
+      cx: 0.0,
+      cy: 0.0,
+      rPx: 0.0,
+      pxPerG: 1.0,
+      meanGStar: 0.1,
+      mult: 2.5,
+      radiusG: 0.25,
+      visible: false,
+    };
+    let roiRingHovered = false;
+    let roiResizeSelected = false;
+    let roiResizeDragging = false;
     let detectorMorseMap = new Map();
     let detectorMorseRecords = [];
     let detectorMorseHkls = [];
@@ -3871,12 +3884,10 @@ def get_nodal_surfaces_js() -> str:
       const st = deps.state;
       const invDmin = 1.0 / Math.max(0.4, Number(st.dMin) || 1.5);
       const roi = liveRoi || resolveLiveRoi();
-      // Anchor default scene radius to crystal reciprocal lattice scale (~3.5× mean a⋆),
-      // independent of the ROI slider so dragging the slider visibly grows/shrinks the ROI!
+      // Anchor scene radius to the crystal reciprocal lattice scale (~3.5× mean a⋆) independent
+      // of liveRoi.radiusG so interactive ROI sphere resizing never rescales the 3D lattice underneath.
       const latticeScaleR = Math.min(invDmin, Math.max(0.015, roi.meanGStar * 3.5));
-      const radius = nodalData && nodalData.has_phases
-        ? Math.max(latticeScaleR, roi.radiusG * 1.12)
-        : invDmin;
+      const radius = nodalData && nodalData.has_phases ? latticeScaleR : invDmin;
       const cx = Number.isFinite(animCenterG[0]) ? animCenterG[0] : 0.0;
       const cy = Number.isFinite(animCenterG[1]) ? animCenterG[1] : 0.0;
       const cz = Number.isFinite(animCenterG[2]) ? animCenterG[2] : 0.0;
@@ -4338,6 +4349,7 @@ def get_nodal_surfaces_js() -> str:
         deps.getColorCrossover().toFixed(3),
         st.showWulffFriedel ? 1 : 0,
         st.showNodalPoints ? 1 : 0,
+        st.showBraggPeaks === false ? 0 : 1,
         st.showNodalSurfacesRe ? 1 : 0,
         st.showNodalSurfacesIm ? 1 : 0,
         st.showPhaseVortices ? 1 : 0,
@@ -4346,6 +4358,9 @@ def get_nodal_surfaces_js() -> str:
         Number(st.antinodePercentile ?? 0.999).toFixed(6),
         Number(st.morseMahalSigma ?? 1.0).toFixed(3),
         hovMorseKey,
+        roiRingHovered ? 1 : 0,
+        roiResizeSelected ? 1 : 0,
+        roiResizeDragging ? 1 : 0,
         (st.nodalSurfaceAlpha || 0.56).toFixed(2),
         liveRoi.mode,
         liveRoi.radiusG.toFixed(5),
@@ -4417,7 +4432,7 @@ def get_nodal_surfaces_js() -> str:
             c3d[1] + r3d * (ct * uVec[1] + stt * vVec[1]),
             c3d[2] + r3d * (ct * uVec[2] + stt * vVec[2]),
           ];
-          const pr = projectPoint3D(gp, Rtot, center, invScale, cx, cy, Rpx, zoom);
+          const pr = projectPoint3D(gp, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
           if (s === 0) ctx.moveTo(pr[0], pr[1]);
           else ctx.lineTo(pr[0], pr[1]);
         }
@@ -4429,36 +4444,78 @@ def get_nodal_surfaces_js() -> str:
       const camRight = [Rtot[0][0], Rtot[0][1], Rtot[0][2]];
       const camUp = [Rtot[1][0], Rtot[1][1], Rtot[1][2]];
       const camParams = compute3DCamParams(center, invScale);
+      const pRoiCenter = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+      const roiPxPerG = invScale * Rpx * zoom * pRoiCenter[3];
+      const roiScreenR = liveRoi.radiusG * roiPxPerG;
+      screenRoiRing3D = {
+        cx: pRoiCenter[0],
+        cy: pRoiCenter[1],
+        rPx: roiScreenR,
+        pxPerG: roiPxPerG,
+        meanGStar: liveRoi.meanGStar,
+        mult: liveRoi.mult,
+        radiusG: liveRoi.radiusG,
+        visible: Boolean(pRoiCenter[4] && roiScreenR >= 6.0),
+      };
+      const roiActiveVisual = roiResizeSelected || roiResizeDragging;
       if (nodalData && nodalData.has_phases) {
         if (bounds.invDmin > liveRoi.radiusG * 1.15) {
           drawCircle3D([0, 0, 0], bounds.invDmin, camRight, camUp, "rgba(148, 163, 184, 0.16)", 1.0, [2, 4]);
         }
-        drawCircle3D(liveRoi.centerG, liveRoi.radiusG, camRight, camUp, "rgba(56, 189, 248, 0.34)", 1.15, [4, 4]);
-        // Subtle center reticle when ROI is translated away from (0,0,0)
-        if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
-          const pC = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom);
-          ctx.save();
-          ctx.strokeStyle = "rgba(56, 189, 248, 0.72)";
-          ctx.lineWidth = 1.1;
+      } else if (sceneR > liveRoi.radiusG * 1.12) {
+        drawCircle3D([0, 0, 0], sceneR, camRight, camUp, "rgba(56, 189, 248, 0.18)", 1.0, [4, 4]);
+      }
+      drawCircle3D(
+        liveRoi.centerG,
+        liveRoi.radiusG,
+        camRight,
+        camUp,
+        roiActiveVisual
+          ? "rgba(56, 189, 248, 0.95)"
+          : (roiRingHovered ? "rgba(56, 189, 248, 0.78)" : "rgba(56, 189, 248, 0.36)"),
+        roiActiveVisual ? 2.0 : (roiRingHovered ? 1.65 : 1.15),
+        roiActiveVisual ? null : (roiRingHovered ? [5, 3] : [4, 4])
+      );
+      if (screenRoiRing3D.visible && (roiActiveVisual || roiRingHovered)) {
+        ctx.save();
+        const hAngles = [0.0, Math.PI * 0.5, Math.PI, Math.PI * 1.5];
+        for (let hi = 0; hi < hAngles.length; hi++) {
+          const hx = screenRoiRing3D.cx + screenRoiRing3D.rPx * Math.cos(hAngles[hi]);
+          const hy = screenRoiRing3D.cy + screenRoiRing3D.rPx * Math.sin(hAngles[hi]);
           ctx.beginPath();
-          ctx.moveTo(pC[0] - 5, pC[1]); ctx.lineTo(pC[0] + 5, pC[1]);
-          ctx.moveTo(pC[0], pC[1] - 5); ctx.lineTo(pC[0], pC[1] + 5);
-          ctx.stroke();
-          ctx.restore();
-        }
-      } else {
-        drawCircle3D([0, 0, 0], sceneR, camRight, camUp, "rgba(56, 189, 248, 0.24)", 1.0, [4, 4]);
-        if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
-          const pC = projectPoint3D(liveRoi.centerG, Rtot, center, invScale, cx, cy, Rpx, zoom);
-          ctx.save();
-          ctx.strokeStyle = "rgba(56, 189, 248, 0.72)";
+          ctx.arc(hx, hy, roiActiveVisual ? 3.5 : 2.6, 0, Math.PI * 2);
+          ctx.fillStyle = roiActiveVisual ? "#fde047" : "#38bdf8";
+          ctx.fill();
           ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          ctx.moveTo(pC[0] - 5, pC[1]); ctx.lineTo(pC[0] + 5, pC[1]);
-          ctx.moveTo(pC[0], pC[1] - 5); ctx.lineTo(pC[0], pC[1] + 5);
+          ctx.strokeStyle = "rgba(7, 9, 19, 0.92)";
           ctx.stroke();
-          ctx.restore();
         }
+        const badgeTxt = `ROI ${liveRoi.mult.toFixed(2).replace(/0$/, "")}×a⋆ (${liveRoi.radiusG.toFixed(2)} Å⁻¹)`;
+        ctx.font = isExp ? "bold 9.5px monospace" : "bold 8px monospace";
+        const bw = ctx.measureText(badgeTxt).width + 10;
+        const bx = Math.min(w - bw - 6, Math.max(6, screenRoiRing3D.cx + screenRoiRing3D.rPx * 0.707 + 6));
+        const by = Math.max(16, Math.min(h - 8, screenRoiRing3D.cy - screenRoiRing3D.rPx * 0.707 - 4));
+        ctx.fillStyle = "rgba(7, 9, 19, 0.90)";
+        ctx.strokeStyle = roiActiveVisual ? "#fde047" : "rgba(56, 189, 248, 0.80)";
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 10, bw, 14, 3);
+        else ctx.rect(bx, by - 10, bw, 14);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = roiActiveVisual ? "#fde047" : "#bae6fd";
+        ctx.fillText(badgeTxt, bx + 5, by);
+        ctx.restore();
+      }
+      if (Math.hypot(liveRoi.centerG[0], liveRoi.centerG[1], liveRoi.centerG[2]) > 1e-5) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.72)";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(pRoiCenter[0] - 5, pRoiCenter[1]); ctx.lineTo(pRoiCenter[0] + 5, pRoiCenter[1]);
+        ctx.moveTo(pRoiCenter[0], pRoiCenter[1] - 5); ctx.lineTo(pRoiCenter[0], pRoiCenter[1] + 5);
+        ctx.stroke();
+        ctx.restore();
       }
 
       // 1b. Stationary Lab-frame polychromatic Ewald "horns" (detector active scattering volume)
@@ -4689,25 +4746,51 @@ def get_nodal_surfaces_js() -> str:
         const peaks = (typeof deps.getRecip3DPeakPool === "function")
           ? (deps.getRecip3DPeakPool() || [])
           : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
+        const showOrdinaryPeaks = st.showBraggPeaks !== false;
+        const bgStride = (showOrdinaryPeaks && peaks.length > 12000)
+          ? Math.max(1, Math.ceil(peaks.length / 8000))
+          : 1;
         const drawList = [];
         for (let i = 0; i < peaks.length; i++) {
           const p = peaks[i];
           if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+          const mHit = morseThresh3D ? getPeakMorseMatch(p.hkl, morseThresh3D) : null;
+          if (!showOrdinaryPeaks && !mHit) {
+            if (st.showWulffFriedel && morseThresh3D) {
+              const mHitFOnly = getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], morseThresh3D);
+              if (mHitFOnly) {
+                const gxF = -(ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
+                const gyF = -(ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
+                const gzF = -(ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
+                const prFOnly = projectPoint3D([gxF, gyF, gzF], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+                if (prFOnly[4] && prFOnly[0] >= -20 && prFOnly[0] <= w + 20 && prFOnly[1] >= -20 && prFOnly[1] <= h + 20) {
+                  const inRoiFOnly = pointInsideLiveRoi([gxF, gyF, gzF], liveRoi);
+                  drawList.push({ p, x: prFOnly[0], y: prFOnly[1], z: prFOnly[2], sc: prFOnly[3], isFocus: false, isFriedel: true, inRoi: inRoiFOnly, mHit: mHitFOnly });
+                }
+              }
+            }
+            continue;
+          }
           const gx = ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2];
           const gy = ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2];
           const gz = ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2];
           const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
+          const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
+          if (bgStride > 1 && !mHit && !isFocus && !inRoi && p._inEwaldHorn !== true && (i % bgStride) !== 0) {
+            continue;
+          }
           const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
           if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
-            const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
-            const mHit = morseThresh3D ? getPeakMorseMatch(p.hkl, morseThresh3D) : null;
             drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel: false, inRoi, mHit });
           }
           if (st.showWulffFriedel) {
-            const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-            if (prF[4] && prF[0] >= -20 && prF[0] <= w + 20 && prF[1] >= -20 && prF[1] <= h + 20) {
-              const inRoiF = pointInsideLiveRoi([-gx, -gy, -gz], liveRoi);
-              drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true, inRoi: inRoiF, mHit: null });
+            const mHitF = morseThresh3D ? getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], morseThresh3D) : null;
+            if (showOrdinaryPeaks || mHitF) {
+              const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
+              if (prF[4] && prF[0] >= -20 && prF[0] <= w + 20 && prF[1] >= -20 && prF[1] <= h + 20) {
+                const inRoiF = pointInsideLiveRoi([-gx, -gy, -gz], liveRoi);
+                drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true, inRoi: inRoiF, mHit: mHitF });
+              }
             }
           }
         }
@@ -4949,9 +5032,9 @@ def get_nodal_surfaces_js() -> str:
       return true;
     }
 
-    function findNearestPeak3D(mx, my) {
+    function findNearestPeak3D(mx, my, maxPx) {
       let best = null;
-      let bestScore = 14.0;
+      let bestScore = (typeof maxPx === "number" && Number.isFinite(maxPx)) ? maxPx : 14.0;
       for (let i = screenPeakHits3D.length - 1; i >= 0; i--) {
         const h = screenPeakHits3D[i];
         const d = Math.hypot(mx - h.x, my - h.y);
@@ -4985,6 +5068,107 @@ def get_nodal_surfaces_js() -> str:
         return true;
       }
       return false;
+    }
+
+    function radialResizeCursorForDelta(dx, dy) {
+      const ang = ((Math.atan2(dy, dx) * 180.0 / Math.PI) + 180.0) % 180.0;
+      if (ang < 22.5 || ang >= 157.5) return "ew-resize";
+      if (ang < 67.5) return "nwse-resize";
+      if (ang < 112.5) return "ns-resize";
+      return "nesw-resize";
+    }
+
+    function hitTestRoiSphere3D(mx, my) {
+      if (!screenRoiRing3D || !screenRoiRing3D.visible) return null;
+      const cx = screenRoiRing3D.cx;
+      const cy = screenRoiRing3D.cy;
+      const rPx = screenRoiRing3D.rPx;
+      const dx = mx - cx;
+      const dy = my - cy;
+      const dist = Math.hypot(dx, dy);
+      const ringErr = Math.abs(dist - rPx);
+      const handleDist = Math.min(
+        Math.hypot(mx - (cx + rPx), my - cy),
+        Math.hypot(mx - (cx - rPx), my - cy),
+        Math.hypot(mx - cx, my - (cy + rPx)),
+        Math.hypot(mx - cx, my - (cy - rPx))
+      );
+      const hitHandle = handleDist <= 8.5;
+      const tol = roiResizeSelected ? 11.0 : 8.0;
+      return {
+        hitRing: hitHandle || ringErr <= tol,
+        hitHandle,
+        dist,
+        ringErr,
+        cursor: radialResizeCursorForDelta(dx, dy),
+        cx,
+        cy,
+        rPx,
+        selected: roiResizeSelected,
+      };
+    }
+
+    function setRoiRingHovered(on) {
+      const next = Boolean(on);
+      if (roiRingHovered !== next) {
+        roiRingHovered = next;
+        last3DRenderSig = "";
+        return true;
+      }
+      return false;
+    }
+
+    function setRoiResizeSelected(on) {
+      const next = Boolean(on);
+      if (roiResizeSelected !== next) {
+        roiResizeSelected = next;
+        last3DRenderSig = "";
+        return true;
+      }
+      return false;
+    }
+
+    function setRoiResizeDragging(on) {
+      const next = Boolean(on);
+      let changed = false;
+      if (next && !roiResizeSelected) {
+        roiResizeSelected = true;
+        changed = true;
+      }
+      if (roiResizeDragging !== next) {
+        roiResizeDragging = next;
+        changed = true;
+      }
+      if (changed) {
+        last3DRenderSig = "";
+        return true;
+      }
+      return false;
+    }
+
+    function updateRoiRadiusFromScreenPoint(mx, my) {
+      if (!screenRoiRing3D || !screenRoiRing3D.visible) return Number(deps.state.nodalRoiRadiusMult) || 2.5;
+      const distPx = Math.max(4.0, Math.hypot(mx - screenRoiRing3D.cx, my - screenRoiRing3D.cy));
+      const denom = Math.max(1e-6, screenRoiRing3D.pxPerG * Math.max(1e-6, screenRoiRing3D.meanGStar));
+      const rawMult = distPx / denom;
+      const clamped = Math.max(0.6, Math.min(8.0, Math.round(rawMult * 20.0) / 20.0));
+      if (Math.abs((Number(deps.state.nodalRoiRadiusMult) || 2.5) - clamped) > 1e-4) {
+        deps.state.nodalRoiRadiusMult = clamped;
+        last3DRenderSig = "";
+        onLiveRoiChanged();
+      }
+      return clamped;
+    }
+
+    function stepRoiRadiusByFactor(factor) {
+      const cur = Math.max(0.6, Math.min(8.0, Number(deps.state.nodalRoiRadiusMult) || 2.5));
+      const next = Math.max(0.6, Math.min(8.0, Math.round(cur * factor * 20.0) / 20.0));
+      if (Math.abs(next - cur) > 1e-4) {
+        deps.state.nodalRoiRadiusMult = next;
+        last3DRenderSig = "";
+        onLiveRoiChanged();
+      }
+      return next;
     }
 
     // Project 1D phase vortices onto the Convex 3D Wulff Sphere (radial unit-vector projection G / |G|),
@@ -5023,7 +5207,9 @@ def get_nodal_surfaces_js() -> str:
               const gn = Math.hypot(g[0], g[1], g[2]);
               if (!(gn > 1e-6)) { penDown = false; continue; }
               if (1.0 / gn < (Number(st.dMin) || 0.5) * 0.98) { penDown = false; continue; }
-              if (st.wulffScope !== "all_runs") {
+              if (st.wulffScope === "all_peaks") {
+                if (lMin >= lMax || (2.0 / gn) <= lMin) { penDown = false; continue; }
+              } else if (st.wulffScope !== "all_runs") {
                 const gLab = deps.mat3Vec(Rg, g);
                 const sinTh = -(ki[0] * gLab[0] + ki[1] * gLab[1] + ki[2] * gLab[2]) / gn;
                 if (!(sinTh > 1e-4)) { penDown = false; continue; }
@@ -5824,6 +6010,9 @@ def get_nodal_surfaces_js() -> str:
       panCenterG = [0.0, 0.0, 0.0];
       animCenterG = [0.0, 0.0, 0.0];
       hasCustomPanOffset = false;
+      roiRingHovered = false;
+      roiResizeSelected = false;
+      roiResizeDragging = false;
       deps.state.recip3dZoom = 1.0;
       deps.state.nodalRoiMode = "origin";
       last3DRenderSig = "";
@@ -5986,6 +6175,17 @@ def get_nodal_surfaces_js() -> str:
       findNearestMorse3D,
       setHoveredMorse,
       getHoveredMorse: () => hoveredMorseObj,
+      hitTestRoiSphere3D,
+      setRoiRingHovered,
+      isRoiResizeSelected: () => roiResizeSelected,
+      setRoiResizeSelected,
+      setRoiResizeDragging,
+      updateRoiRadiusFromScreenPoint,
+      stepRoiRadiusByFactor,
+      hasAnyMorseCandidate: (hkKey) => {
+        ensureDecodedMeshes();
+        return detectorMorseMap.has(hkKey);
+      },
       resolveAntinodeThreshold,
       resolveDetectorMorseThreshold,
       getPeakMorseMatch,

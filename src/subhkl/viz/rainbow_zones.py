@@ -12225,26 +12225,19 @@ def render_rainbow_html(
   }}
 
   #btn-wulff-scope {{
-    flex: 0 0 54px;
-    width: 54px;
-    min-width: 54px;
+    flex: 0 0 58px;
+    width: 58px;
+    min-width: 58px;
     padding-left: 0;
     padding-right: 0;
     text-align: center;
   }}
 
-  #sel-wulff-color {{
-    flex: 1 1 0;
-    min-width: 0;
-    max-width: 108px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }}
-
-  .stereo-inset.expanded #sel-wulff-color {{
-    flex: 0 0 96px;
-    width: 96px;
-    max-width: 96px;
+  #btn-wulff-scope.scope-all-peaks {{
+    border-color: #f59e0b !important;
+    color: #fde047 !important;
+    background: rgba(245, 158, 11, 0.20) !important;
+    font-weight: 700;
   }}
 
   .stereo-mode-switch {{
@@ -12327,6 +12320,26 @@ def render_rainbow_html(
     border-color: #e879f9;
     color: #f0abfc;
     background: rgba(232, 121, 249, 0.18);
+  }}
+
+  .stereo-nodal-bar button.nodal-peaks-pill.active-btn {{
+    border-color: #34d399;
+    color: #6ee7b7;
+    background: rgba(52, 211, 153, 0.16);
+  }}
+
+  .stereo-nodal-bar button.nodal-reset-icon-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1px 4px;
+    min-width: 19px;
+    line-height: 1;
+  }}
+
+  .stereo-nodal-bar button.nodal-reset-icon-btn:hover {{
+    color: var(--accent-cyan);
+    border-color: var(--accent-cyan);
   }}
 
   .antinode-slider-shell {{
@@ -12523,13 +12536,6 @@ def render_rainbow_html(
     display: none !important;
   }}
 
-  #slider-nodal-roi {{
-    width: 48px;
-    height: 10px;
-    accent-color: var(--accent-cyan);
-    cursor: pointer;
-  }}
-
   .stereo-nodal-bar .hidden {{
     display: none !important;
   }}
@@ -12609,14 +12615,6 @@ def render_rainbow_html(
     flex: 0 1 auto;
     min-width: 0;
     max-width: 158px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }}
-
-  #sel-wulff-color {{
-    min-width: 0;
-    max-width: 138px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -13774,19 +13772,8 @@ def render_rainbow_html(
                 <button id="btn-view-wulff" type="button" class="active-btn" title="Wulff Stereogram (projected plane normals Ĝ &amp; 1D vortices)">Wulff</button>
                 <button id="btn-view-recip3d" type="button" title="3D Reciprocal Space (Bragg lattice G, Laue planes, Re=0 / Im=0 nodal surfaces &amp; 1D vortices)">3D</button>
               </div>
-              <button id="btn-wulff-scope" type="button" title="Toggle between Single Frame (1-Frame) and All Runs Aggregated (All-Runs)">1-Frame</button>
+              <button id="btn-wulff-scope" type="button" title="Cycle scope: Single Frame (1-Frame) → All Runs Aggregated (All-Runs) → All Reciprocal-Space Peaks with d ≥ d_min &amp; λ_min &lt; λ &lt; λ_max (All-Peaks)">1-Frame</button>
               <button id="btn-wulff-friedel" type="button" class="active-btn" title="Show antipodal Friedel mates (-h,-k,-l) on the Wulff sphere (fills the θ vs 2θ hemisphere; violet symmetry links vs gold proper rotations)">±Friedel</button>
-              <select id="sel-wulff-color" title="Color reflections on Wulff Net &amp; Detector by Wavelength, ASU Orbit, I/σ, post-merge |F_obs|², normalized .mtz |F_calc|², ΔI (F−F₀) contrast, post-merge I_pred/σ, or Careless Merge Residual/Scale">
-                <option value="wavelength">Color: λ/Zone</option>
-                <option value="orbit">Color: ASU Orbit</option>
-                <option value="isigi">Color: I/σ</option>
-                <option value="fobs">Color: |F_obs|²</option>
-                <option value="mtz_fcalc">Color: |F_calc|²</option>
-                <option value="mtz_delta_i">Color: ΔI (F−F₀)</option>
-                <option value="ipred_isigi">Color: I_pred/σ</option>
-                <option value="residual">Color: ΔI/σ Residual</option>
-                <option value="scale">Color: Scale</option>
-              </select>
             </div>
             <div class="stereo-win-controls">
               <button id="btn-wulff-expand" type="button" data-caret="up" aria-label="Magnify Wulff Net to side-by-side Split View" title="Magnify Wulff Net to side-by-side Split View"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 10.5 8 6 12.5 10.5"/></svg></button>
@@ -13794,6 +13781,7 @@ def render_rainbow_html(
             </div>
           </div>
           <div class="stereo-nodal-bar hidden" id="stereo-nodal-bar">
+            <button id="btn-nodal-peaks" type="button" class="active-btn nodal-peaks-pill" title="Toggle Bragg peaks visibility (when off, only Morse-highlighted peaks are shown)">Peaks</button>
             <button id="btn-nodal-re" type="button" class="active-btn nodal-re-pill" title="Toggle simulated Re=0 nodal surface in 3D Reciprocal Space">Re=0</button>
             <button id="btn-nodal-im" type="button" class="active-btn nodal-im-pill" title="Toggle simulated Im=0 nodal surface in 3D Reciprocal Space">Im=0</button>
             <button id="btn-nodal-vortices" type="button" class="active-btn nodal-vortex-pill" title="Toggle 1D phase vortices (Re=0 ∩ Im=0) across 3D Reciprocal Space, Wulff Net, and Detector Panels">Vortices</button>
@@ -13805,7 +13793,6 @@ def render_rainbow_html(
             <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.9%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.9, 99.98%) or tail q (e.g. 1e-3, 2e-4), or drag past left stop" />
             <input type="range" id="slider-morse-mahal" min="0.20" max="2.50" step="0.05" value="1.00" title="3D Mahalanobis ellipsoid radius &amp; peak-matching cutoff d_M ≤ σ around ∇Re W = 0 (1.00σ)" />
             <span id="lbl-morse-mahal" class="nodal-mahal-readout" title="Active Mahalanobis ellipsoid radius &amp; detector matching cutoff d_M ≤ σ">1.0σ</span>
-            <input type="range" id="slider-nodal-roi" min="0.8" max="5.5" step="0.1" value="2.5" title="Adjust 3D nodal surface ROI sphere radius (2.5× a⋆)" />
             <button id="btn-load-ref-mtz" type="button" title="Load heterodyne reference F₀ .mtz (with phase, e.g. heavy-atom / reference structure factor) for interference nodal surfaces &amp; vortices">Ref F₀</button>
             <button id="btn-clear-ref-mtz" type="button" class="hidden" title="Clear heterodyne reference F₀ .mtz">×</button>
             <select id="sel-heterodyne-mode" class="hidden" title="Heterodyne interference or difference term with Reference F₀">
@@ -13814,7 +13801,7 @@ def render_rainbow_html(
               <option value="product">F₀*·F</option>
               <option value="single">Single F</option>
             </select>
-            <button id="btn-nodal-reset" type="button" title="Reset 3D Reciprocal Space zoom, camera angle, and ROI center to Origin (or double-click 3D view)">Reset 3D</button>
+            <button id="btn-nodal-reset" type="button" class="nodal-reset-icon-btn" aria-label="Reset 3D Reciprocal Space" title="Reset 3D Reciprocal Space zoom, camera angle, ROI radius, and ROI center to Origin (or double-click 3D view)"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><line x1="8" y1="1.2" x2="8" y2="4.2"/><line x1="8" y1="11.8" x2="8" y2="14.8"/><line x1="1.2" y1="8" x2="4.2" y2="8"/><line x1="11.8" y1="8" x2="14.8" y2="8"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/></svg></button>
             <input type="file" id="inp-ref-mtz-file" accept=".mtz" style="display:none;" />
           </div>
           <canvas id="canvas-stereo" style="flex:1;width:100%;min-height:0;cursor:grab;"></canvas>
@@ -16195,6 +16182,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   let _ewaldHornsCacheVal = null;
   let _planningPoolCacheSig = "";
   let _planningPoolCacheArr = [];
+  let _allPeaksPoolCacheSig = "";
+  let _allPeaksPoolCacheArr = [];
   let _dynZolzCacheSig = "";
   let _dynZolzCacheMap = new Map();
 
@@ -17189,6 +17178,192 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return merged;
   }}
 
+  // Build orientation- and detector-independent reciprocal-space reflection pool ("All-Peaks"):
+  // includes all allowed reflections (h,k,l) != (0,0,0) with d >= d_min that can satisfy Bragg's law
+  // λ = 2 d sin(θ) ∈ (λ_min, λ_max) for some crystal orientation (i.e. 2 d > λ_min, λ_min < λ_max).
+  function getAllReciprocalPeaksPool() {{
+    const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
+    const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
+    if (lamMin >= lamMax - 1e-6) return [];
+
+    const dMinReq = Math.max(0.1, Number(state.dMin) || 0.8);
+    const dLamFloor = 0.5 * lamMin + 1e-5;
+    const dCutReq = Math.max(dMinReq, dLamFloor);
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+
+    const ub = getActiveUbMatrix();
+    const dFloor = getDynamicDminFloor();
+    const dCutEff = Math.max(dFloor, dCutReq);
+    const pool = ub ? ensureDynamicHklPool(dCutEff) : null;
+
+    if (!pool) {{
+      // Fallback when UB / dynamic pool is unavailable (e.g. minimal payloads): deduplicate SAMPLE_PEAKS + PEAKS
+      const fbMap = new Map();
+      const ingestFb = (arr, isInHorn) => {{
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {{
+          const p = arr[i];
+          if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+          const dv = Number(p.d_spacing) || 0.0;
+          if (dv < dCutReq - 1e-5 || 2.0 * dv <= lamMin + 1e-6) continue;
+          const hk = `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+          if (!fbMap.has(hk) || isInHorn) {{
+            p._inEwaldHorn = planningActive ? Boolean(isInHorn) : undefined;
+            fbMap.set(hk, p);
+          }}
+        }}
+      }};
+      ingestFb(SAMPLE_PEAKS, false);
+      ingestFb(PEAKS.filter(isPeakVisible), true);
+      return Array.from(fbMap.values());
+    }}
+
+    const nActive = countPoolPrefixForDMin(pool, dCutEff);
+    if (nActive <= 0) return [];
+    const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
+    const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}|${{DATA.mtz_is_signed_i ? 1 : 0}}`;
+    const nodalSeq = (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.getDataSeq === "function")
+      ? nodalCtrl.getDataSeq()
+      : 0;
+    const baseSig = `${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}|${{nodalSeq}}`;
+    if (_allPeaksPoolCacheSig !== baseSig) {{
+      const maxAllPeaks = 60000;
+      const stride = nActive > maxAllPeaks ? (nActive / maxAllPeaks) : 1.0;
+      const hasMorseLookup = Boolean(
+        typeof nodalCtrl !== "undefined" &&
+        nodalCtrl &&
+        typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
+        nodalCtrl.hasPhases()
+      );
+      const {{
+        hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
+        asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
+      }} = pool;
+
+      const selectedIndices = [];
+      if (stride <= 1.0) {{
+        for (let idx = 0; idx < nActive; idx++) {{
+          if (2.0 * dArr[idx] > lamMin + 1e-6) selectedIndices.push(idx);
+        }}
+      }} else {{
+        const usedIdx = new Uint8Array(nActive);
+        if (hasMorseLookup) {{
+          for (let idx = 0; idx < nActive; idx++) {{
+            if (2.0 * dArr[idx] <= lamMin + 1e-6) continue;
+            const hkStrM = `${{hArr[idx]}},${{kArr[idx]}},${{lArr[idx]}}`;
+            if (nodalCtrl.hasAnyMorseCandidate(hkStrM)) {{
+              usedIdx[idx] = 1;
+              selectedIndices.push(idx);
+            }}
+          }}
+        }}
+        const targetRem = Math.max(0, maxAllPeaks - selectedIndices.length);
+        const remStride = nActive / Math.max(1, targetRem);
+        for (let s = 0; s < targetRem; s++) {{
+          const idx = Math.min(nActive - 1, Math.floor(s * remStride));
+          if (!usedIdx[idx] && 2.0 * dArr[idx] > lamMin + 1e-6) {{
+            usedIdx[idx] = 1;
+            selectedIndices.push(idx);
+          }}
+        }}
+      }}
+
+      const arr = [];
+      for (let m = 0; m < selectedIndices.length; m++) {{
+        const idx = selectedIndices[m];
+        const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
+        const dVal = dArr[idx];
+        const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
+        const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
+        const qHat = [g0 / gn, g1 / gn, g2 / gn];
+        const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
+        const orbitId = `${{ah}},${{ak}},${{al}}`;
+        const hkStr = `${{h}},${{kk}},${{l}}`;
+        const lamUpper = Math.min(lamMax, 2.0 * dVal);
+        const repWl = 0.5 * (lamMin + Math.max(lamMin, lamUpper));
+        const pObj = {{
+          id: -(idx + 1),
+          hkl: [h, kk, l],
+          asu_hkl: [ah, ak, al],
+          asu_orbit_id: orbitId,
+          asu_friedel: Boolean(asuFrArr[idx]),
+          asu_bijvoet_parity: Number(asuBijArr[idx]),
+          orbit_color_idx: Number(orbColArr[idx]),
+          harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
+          d_spacing: Number(dVal.toFixed(4)),
+          wavelength: Number(repWl.toFixed(4)),
+          intensity: 1.0,
+          sigma: 1.0,
+          indexed: true,
+          peak_source: "predicted",
+          q_hat: qHat,
+          shape_kind: "circle",
+        }};
+        if (_baselineMeasCache) {{
+          const measSnap = _baselineMeasCache.byHkl.get(hkStr) || _baselineMeasCache.byOrbit.get(orbitId) || null;
+          if (measSnap) {{
+            Object.assign(pObj, measSnap);
+          }}
+          const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
+                       (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
+                       null;
+          if (Array.isArray(fHit) && fHit.length >= 4) {{
+            pObj.mtz_f = Number(fHit[0]);
+            if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
+              pObj.mtz_sigf = Number(fHit[1]);
+            }}
+            pObj.mtz_fsigf = Number(fHit[2]);
+            pObj.mtz_i_norm = Number(fHit[3]);
+          }}
+          const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
+                         (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
+                         null;
+          if (Array.isArray(mtzHit) && mtzHit.length >= 2) {{
+            const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
+            pObj.mtz_i = ivM;
+            pObj.mtz_sigi = Number(mtzHit[1]);
+            pObj.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pObj.mtz_fsigf === "number")
+              ? pObj.mtz_fsigf
+              : Number((ivM / svM).toFixed(3));
+          }}
+          const refHit = (_baselineMeasCache.refMtzIExactLookup && _baselineMeasCache.refMtzIExactLookup[hkStr]) ||
+                         (_baselineMeasCache.refMtzIAsuLookup && _baselineMeasCache.refMtzIAsuLookup[orbitId]) ||
+                         null;
+          if (refHit !== null && refHit !== undefined) {{
+            const rv = Array.isArray(refHit) ? Number(refHit[0]) : Number(refHit);
+            if (Number.isFinite(rv)) pObj.ref_mtz_i = rv;
+          }}
+        }}
+        arr.push(pObj);
+      }}
+      _allPeaksPoolCacheSig = baseSig;
+      _allPeaksPoolCacheArr = arr;
+    }}
+
+    const inHornByHkl = new Map();
+    for (let i = 0; i < PEAKS.length; i++) {{
+      const p = PEAKS[i];
+      if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      p._inEwaldHorn = planningActive ? true : undefined;
+      inHornByHkl.set(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`, p);
+    }}
+    const merged = [];
+    const includedHkls = new Set();
+    inHornByHkl.forEach((p, hk) => {{
+      includedHkls.add(hk);
+      merged.push(p);
+    }});
+    for (let i = 0; i < _allPeaksPoolCacheArr.length; i++) {{
+      const gp = _allPeaksPoolCacheArr[i];
+      const hk = `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
+      if (!includedHkls.has(hk)) {{
+        gp._inEwaldHorn = planningActive ? false : undefined;
+        merged.push(gp);
+      }}
+    }}
+    return merged;
+  }}
+
   // Dynamically raycast ZOLZ (n = 0) zone conics onto stationary detector banks when R_virt != R_frame
   function getDynamicZolzSegmentsForZone(zone, isSph) {{
     const ub = getActiveUbMatrix();
@@ -17654,7 +17829,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     detAlpha: 0.85,
     showStereo: isMergedInit,
     wulffExpanded: isMergedInit,
-    wulffScope: isMergedInit ? "all_runs" : "single_frame", // "single_frame" (1-Frame) | "all_runs" (All-Runs)
+    wulffScope: isMergedInit ? "all_runs" : "single_frame", // "single_frame" (1-Frame) | "all_runs" (All-Runs) | "all_peaks" (All-Peaks)
     showWulffFriedel: true,       // plot antipodal Friedel mates (-h,-k,-l) on Wulff sphere with distinct link color
     wulffFrame: "sample",         // always project in Sample frame (coupled via goniometer R)
     wulffCoupled: true,           // 360° periodic detector pan <-> Wulff yaw always coupled
@@ -17669,6 +17844,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     gonioAxisLocks: null,          // Per-DOF boolean lock state (all true = locked by default)
     gonioAnglesDeg: null,          // Active virtual goniometer motor angles [deg] per kinematic stage
     stereoViewMode: "wulff",       // "wulff" | "recip3d"
+    showBraggPeaks: true,          // Bragg peaks visibility (when false, only Morse-highlighted peaks are shown)
     showNodalSurfacesRe: true,     // Cyan Re(Z)=0 nodal surface in 3D Reciprocal Space
     showNodalSurfacesIm: true,     // Coral-Rose Im(Z)=0 nodal surface in 3D Reciprocal Space
     showPhaseVortices: true,       // 1D phase vortices (Re=0 ∩ Im=0) on 3D, Wulff & Detector
@@ -20952,7 +21128,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const btnScope = document.getElementById("btn-wulff-scope");
     const btnFriedel = document.getElementById("btn-wulff-friedel");
     const btnExpand = document.getElementById("btn-wulff-expand");
-    const selColor = document.getElementById("sel-wulff-color");
     const selSpotColor = document.getElementById("sel-spot-color");
     const titleEl = document.getElementById("stereo-title");
     const hasIsigi = hasIntegratedIsigi();
@@ -20985,12 +21160,16 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (btnTop) btnTop.classList.toggle("active-btn", Boolean(state.showStereo));
     const snrCutActive = isWulffSnrCutActive();
     if (btnScope) {{
-      const isAll = state.wulffScope === "all_runs";
-      btnScope.textContent = isAll ? "All-Runs" : "1-Frame";
-      btnScope.classList.toggle("active-btn", isAll);
-      btnScope.title = isAll
-        ? `Multi-run Wulff spots${{snrCutActive ? ` filtered to I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}} (uncertain I/σ < ${{WULFF_ALL_RUNS_MIN_ISIGI}} spots dimmed on detector)` : ""}}. Click for 1-Frame`
-        : "Single-frame Wulff spots (all detector spots at full brightness). Click for All-Runs";
+      const isAllRuns = state.wulffScope === "all_runs";
+      const isAllPeaks = state.wulffScope === "all_peaks";
+      btnScope.textContent = isAllPeaks ? "All-Peaks" : (isAllRuns ? "All-Runs" : "1-Frame");
+      btnScope.classList.toggle("active-btn", isAllRuns || isAllPeaks);
+      btnScope.classList.toggle("scope-all-peaks", isAllPeaks);
+      btnScope.title = isAllPeaks
+        ? "All reciprocal-space Bragg peaks with d ≥ d_min & λ_min < λ < λ_max (independent of detector & goniometer). Click for 1-Frame"
+        : (isAllRuns
+          ? `Multi-run Wulff spots${{snrCutActive ? ` filtered to I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}} (uncertain I/σ < ${{WULFF_ALL_RUNS_MIN_ISIGI}} spots dimmed on detector)` : ""}}. Click for All-Peaks`
+          : "Single-frame Wulff spots (all detector spots at full brightness). Click for All-Runs");
     }}
     if (btnFriedel) {{
       btnFriedel.classList.toggle("active-btn", Boolean(state.showWulffFriedel));
@@ -21019,7 +21198,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       : "";
     const refMtzFullName = String((DATA && DATA.ref_mtz_overlay_name) || "");
     const isSignedMtz = Boolean(DATA && DATA.mtz_is_signed_i);
-    [selColor, selSpotColor].forEach(sel => {{
+    [selSpotColor].forEach(sel => {{
       if (!sel) return;
       Array.from(sel.options).forEach(opt => {{
         if (opt.value === "isigi") {{
@@ -21070,9 +21249,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
     }});
     if (titleEl) {{
-      const scopeLbl = state.wulffScope === "all_runs"
-        ? (snrCutActive ? `ALL-RUNS · I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}}` : "ALL-RUNS")
-        : "1-FRAME";
+      const scopeLbl = state.wulffScope === "all_peaks"
+        ? "ALL-PEAKS"
+        : (state.wulffScope === "all_runs"
+          ? (snrCutActive ? `ALL-RUNS · I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}}` : "ALL-RUNS")
+          : "1-FRAME");
       const modeTitle = state.stereoViewMode === "recip3d" ? "3D RECIPROCAL SPACE" : "WULFF NET";
       titleEl.textContent = `${{modeTitle}} · ${{scopeLbl}}`;
     }}
@@ -25187,6 +25368,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.hiResTextures ? 1 : 0,
       state.showPixelMask ? 1 : 0,
       state.showNodalPoints ? 1 : 0,
+      state.showBraggPeaks === false ? 0 : 1,
       state.showPhaseVortices ? 1 : 0,
       state.showAntinodes ? 1 : 0,
       state.showMorseCapsules ? 1 : 0,
@@ -25687,12 +25869,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ctx.save();
     let dashedActive = false;
     const orbitRefPeak = state.activeOrbitId ? getActiveOrbitReferencePeak() : null;
+    const showOrdinaryDetPeaks = state.showBraggPeaks !== false;
+    const detMorseThreshForPeaks = (
+      !showOrdinaryDetPeaks &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showMorseCapsules &&
+      nodalCtrl.hasPhases()
+    ) ? nodalCtrl.resolveDetectorMorseThreshold() : null;
     const shiftList = [0.0, -360.0, 360.0];
     for (let sIdx = 0; sIdx < 3; sIdx++) {{
       const shiftAz = shiftList[sIdx];
       const shiftPxX = affScaleX * shiftAz + affOffsetX;
       for (let pIdx = 0; pIdx < visiblePeaks.length; pIdx++) {{
         const p = visiblePeaks[pIdx];
+        if (!showOrdinaryDetPeaks) {{
+          if (!detMorseThreshForPeaks || !nodalCtrl.getPeakMorseMatch(p.hkl, detMorseThreshForPeaks)) {{
+            continue;
+          }}
+        }}
         const x = affScaleX * p.det_x + shiftPxX;
         if (x < -30 || x > w + 30) continue;
         const py = getPeakVert(p);
@@ -26177,6 +26372,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getActiveWulffPeaks() {{
+    if (state.wulffScope === "all_peaks" && typeof getAllReciprocalPeaksPool === "function") {{
+      return getAllReciprocalPeaksPool();
+    }}
     const src = (state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0) ? SAMPLE_PEAKS : PEAKS;
     return src.filter(isPeakVisible);
   }}
@@ -26218,17 +26416,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getWulffPoolCache() {{
+    const useAllPeaks = state.wulffScope === "all_peaks" && typeof getAllReciprocalPeaksPool === "function";
+    const allPeaksPool = useAllPeaks ? getAllReciprocalPeaksPool() : null;
     const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
-    const planningPool = (planningActive && typeof getPlanningCrystalPool === "function") ? getPlanningCrystalPool() : null;
-    const useAllRuns = !planningPool && state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0;
-    const src = planningPool || (useAllRuns ? SAMPLE_PEAKS : PEAKS);
+    const planningPool = (!useAllPeaks && planningActive && typeof getPlanningCrystalPool === "function") ? getPlanningCrystalPool() : null;
+    const useAllRuns = !useAllPeaks && !planningPool && state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0;
+    const src = allPeaksPool || planningPool || (useAllRuns ? SAMPLE_PEAKS : PEAKS);
     const firstRef = src.length > 0 ? src[0] : null;
     const lastRef = src.length > 0 ? src[src.length - 1] : null;
     const activeFrameIdx = typeof state.selectedFrameIndex === "number"
       ? state.selectedFrameIndex
       : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
     const dynEp = typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0;
-    const sig = `${{dynEp}}|${{planningPool ? "plan" : (useAllRuns ? "all" : "1f")}}|${{PEAKS.length}}|${{src.length}}|${{state.peakSource}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{state.wulffColorMode}}|${{activeFrameIdx}}`;
+    const scopeTag = useAllPeaks ? `allp_${{planningActive ? 1 : 0}}` : (planningPool ? "plan" : (useAllRuns ? "all" : "1f"));
+    const sig = `${{dynEp}}|${{scopeTag}}|${{PEAKS.length}}|${{src.length}}|${{state.peakSource}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{state.wulffColorMode}}|${{activeFrameIdx}}`;
     if (
       _wulffPoolCache.sig === sig &&
       _wulffPoolCache.firstRef === firstRef &&
@@ -26237,12 +26438,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       return _wulffPoolCache;
     }}
 
-    if (!planningPool) {{
+    if (!planningPool && !(useAllPeaks && planningActive)) {{
       for (let i = 0; i < PEAKS.length; i++) {{
         if (PEAKS[i] && PEAKS[i]._inEwaldHorn === false) PEAKS[i]._inEwaldHorn = undefined;
       }}
     }}
-    const rawPeaks = planningPool ? planningPool : getActiveWulffPeaks();
+    const rawPeaks = allPeaksPool ? allPeaksPool : (planningPool ? planningPool : getActiveWulffPeaks());
     const observedHklSet = new Set();
     let uniquePeaks = rawPeaks;
     if (useAllRuns && rawPeaks.length > 0) {{
@@ -26536,10 +26737,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const hovId = state.hoveredPeakObj ? `${{state.hoveredPeakObj.id}}:${{(state.hoveredPeakObj.hkl || []).join(",")}}` : String(state.hoveredPeakId);
     const selId = state.selectedPeakObj ? `${{state.selectedPeakObj.id}}:${{(state.selectedPeakObj.hkl || []).join(",")}}` : String(state.selectedPeakId);
     const firstRef = uniquePeaks.length > 0 ? uniquePeaks[0] : null;
+    const morseLodActive = Boolean(
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showMorseCapsules &&
+      nodalCtrl.hasPhases()
+    );
+    const morseLodSig = morseLodActive
+      ? `${{nodalCtrl.getDataSeq()}}:${{Number(state.antinodePercentile ?? 0.999).toFixed(6)}}:${{Number(state.morseMahalSigma ?? 1.0).toFixed(3)}}`
+      : "0";
+    const showOrdPeaksLod = state.showBraggPeaks !== false;
     const lodSig = [
       pool.sig, zonesKey, isExp ? "exp" : "ins",
       Math.round(R), wZoom.toFixed(4), yawDeg.toFixed(3), pitchDeg.toFixed(3),
-      withFriedel ? 1 : 0, hovId, selId, state.activeOrbitId || "",
+      withFriedel ? 1 : 0, showOrdPeaksLod ? 1 : 0, morseLodSig, hovId, selId, state.activeOrbitId || "",
       Rg[0][0].toFixed(5), Rg[0][2].toFixed(5), Rg[1][1].toFixed(5), Rg[2][0].toFixed(5), Rg[2][2].toFixed(5),
     ].join("|");
     if (_wulffLodCache.sig === lodSig && _wulffLodCache.firstRef === firstRef && _wulffLodCache.value) {{
@@ -26616,62 +26827,84 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     let stoppedAny = false;
     let minKeptD = Infinity;
 
-    while (spIdx > 0) {{
-      const u = stack[--spIdx];
-      if (maxD[u] < activeDmin - 1e-5) continue;
+    if (showOrdPeaksLod) {{
+      while (spIdx > 0) {{
+        const u = stack[--spIdx];
+        if (maxD[u] < activeDmin - 1e-5) continue;
 
-      const zCenter = cxArr[u] * fwdCx + cyArr[u] * fwdCy + czArr[u] * fwdCz;
-      const rc = rChord[u];
-      const zBest = (withFriedel ? Math.abs(zCenter) : zCenter) + rc;
-      if (useCapCull && zBest < zCapMin) continue;
-      const whollyInCap = !useCapCull || ((withFriedel ? Math.abs(zCenter) : zCenter) - rc >= zCapMin);
+        const zCenter = cxArr[u] * fwdCx + cyArr[u] * fwdCy + czArr[u] * fwdCz;
+        const rc = rChord[u];
+        const zBest = (withFriedel ? Math.abs(zCenter) : zCenter) + rc;
+        if (useCapCull && zBest < zCapMin) continue;
+        const whollyInCap = !useCapCull || ((withFriedel ? Math.abs(zCenter) : zCenter) - rc >= zCapMin);
 
-      const L = leftChild[u];
-      if (L < 0) {{
-        const pIdx = repIdx[u];
-        const dv = dArr[pIdx];
-        if (dv < activeDmin - 1e-5) continue;
-        if (useCapCull) {{
-          const zp = qxArr[pIdx] * fwdCx + qyArr[pIdx] * fwdCy + qzArr[pIdx] * fwdCz;
-          if ((withFriedel ? Math.abs(zp) : zp) < zCapMin) continue;
-        }}
-        inCapCount += 1;
-        if (!keptMask[pIdx]) {{
-          keptMask[pIdx] = 1;
-          outIndices.push(pIdx);
-          if (dv < minKeptD) minKeptD = dv;
-        }}
-        continue;
-      }}
-
-      const zNear = Math.min(1.0, zBest);
-      const pxScale = (2.4 * R * wZoom) / Math.max(0.5, 2.6 - zNear);
-      const diamPx = 2.0 * Math.max(rc, canRadius[u]) * pxScale;
-      if (cellPx > 0.0 && whollyInCap && diamPx <= cellPx) {{
-        const pIdx = repIdx[u];
-        inCapCount += subCount[u];
-        if (subCount[u] > 1) stoppedAny = true;
-        if (!keptMask[pIdx]) {{
-          keptMask[pIdx] = 1;
-          outIndices.push(pIdx);
+        const L = leftChild[u];
+        if (L < 0) {{
+          const pIdx = repIdx[u];
           const dv = dArr[pIdx];
-          if (dv < minKeptD) minKeptD = dv;
+          if (dv < activeDmin - 1e-5) continue;
+          if (useCapCull) {{
+            const zp = qxArr[pIdx] * fwdCx + qyArr[pIdx] * fwdCy + qzArr[pIdx] * fwdCz;
+            if ((withFriedel ? Math.abs(zp) : zp) < zCapMin) continue;
+          }}
+          inCapCount += 1;
+          if (!keptMask[pIdx]) {{
+            keptMask[pIdx] = 1;
+            outIndices.push(pIdx);
+            if (dv < minKeptD) minKeptD = dv;
+          }}
+          continue;
         }}
-        continue;
-      }}
 
-      if (spIdx + 2 >= stack.length) {{
-        const bigger = new Int32Array(stack.length * 2);
-        bigger.set(stack);
-        stack = bigger;
-        bvh.stack = bigger;
+        const zNear = Math.min(1.0, zBest);
+        const pxScale = (2.4 * R * wZoom) / Math.max(0.5, 2.6 - zNear);
+        const diamPx = 2.0 * Math.max(rc, canRadius[u]) * pxScale;
+        if (cellPx > 0.0 && whollyInCap && diamPx <= cellPx) {{
+          const pIdx = repIdx[u];
+          inCapCount += subCount[u];
+          if (subCount[u] > 1) stoppedAny = true;
+          if (!keptMask[pIdx]) {{
+            keptMask[pIdx] = 1;
+            outIndices.push(pIdx);
+            const dv = dArr[pIdx];
+            if (dv < minKeptD) minKeptD = dv;
+          }}
+          continue;
+        }}
+
+        if (spIdx + 2 >= stack.length) {{
+          const bigger = new Int32Array(stack.length * 2);
+          bigger.set(stack);
+          stack = bigger;
+          bvh.stack = bigger;
+        }}
+        stack[spIdx++] = rightChild[u];
+        stack[spIdx++] = L;
       }}
-      stack[spIdx++] = rightChild[u];
-      stack[spIdx++] = L;
+    }}
+
+    // Always force-include Morse-highlighted reflections so global Morse extrema are never hidden by BVH LOD
+    // and remain visible when Peaks is toggled off ("only the Morse highlighted peaks are shown")!
+    if (morseLodActive) {{
+      const mThLod = nodalCtrl.resolveDetectorMorseThreshold();
+      for (let i = 0; i < n; i++) {{
+        if (keptMask[i]) continue;
+        const p = uniquePeaks[i];
+        if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+        const directM = nodalCtrl.getPeakMorseMatch(p.hkl, mThLod);
+        const friedelM = (!directM && withFriedel)
+          ? nodalCtrl.getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], mThLod)
+          : null;
+        if (directM || friedelM) {{
+          keptMask[i] = 1;
+          outIndices.push(i);
+          if (dArr[i] < minKeptD) minKeptD = dArr[i];
+        }}
+      }}
     }}
 
     const activeOrb = state.activeOrbitId;
-    if (state.hoveredPeakId !== null || state.selectedPeakId !== null || state.hoveredPeakObj || state.selectedPeakObj || activeOrb) {{
+    if (showOrdPeaksLod && (state.hoveredPeakId !== null || state.selectedPeakId !== null || state.hoveredPeakObj || state.selectedPeakObj || activeOrb)) {{
       for (let i = 0; i < n; i++) {{
         if (keptMask[i]) continue;
         const p = uniquePeaks[i];
@@ -26769,6 +27002,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
             state.heterodyneMode = String(nd.heterodyne_mode);
           }}
           _peakDataAvailabilitySig = "";
+          _allPeaksPoolCacheSig = "";
           // When Ref F₀ is freshly loaded on an intensity-only or signed .mtz, auto-activate ΔI (F−F₀)
           if (
             DATA.ref_mtz_overlay_name &&
@@ -26927,8 +27161,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       (typeof hasExternalMtzOverlay === "function" && hasExternalMtzOverlay()) ||
       (DATA && DATA.mtz_overlay_name)
     );
-    bar.classList.toggle("hidden", !(hasAnyExtMtz || is3D));
+    bar.classList.toggle("hidden", !(hasAnyExtMtz || is3D || state.showBraggPeaks === false));
 
+    const btnPeaks = document.getElementById("btn-nodal-peaks");
     const btnRe = document.getElementById("btn-nodal-re");
     const btnIm = document.getElementById("btn-nodal-im");
     const btnVor = document.getElementById("btn-nodal-vortices");
@@ -26939,10 +27174,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const lblAntiPct = document.getElementById("lbl-antinode-pct");
     const slMorseMahal = document.getElementById("slider-morse-mahal");
     const lblMorseMahal = document.getElementById("lbl-morse-mahal");
-    const slRoi = document.getElementById("slider-nodal-roi");
     const btnRef = document.getElementById("btn-load-ref-mtz");
     const btnClearRef = document.getElementById("btn-clear-ref-mtz");
     const selHet = document.getElementById("sel-heterodyne-mode");
+
+    if (btnPeaks) {{
+      btnPeaks.disabled = false;
+      btnPeaks.classList.toggle("active-btn", state.showBraggPeaks !== false);
+    }}
 
     if (btnRe) {{
       btnRe.disabled = !hasPhasedMtz;
@@ -26984,7 +27223,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       shAntiPct.style.setProperty("--anti-fill", `${{fillFrac.toFixed(1)}}%`);
     }}
     if (slAntiPct) {{
-      slAntiPct.disabled = !hasPhasedMtz;
+      if (slAntiPct.disabled !== !hasPhasedMtz) slAntiPct.disabled = !hasPhasedMtz;
       slAntiPct.value = String(clampedKnob);
       slAntiPct.title = isOutOfRangeLeft
         ? `Global 3D Antinode |Re(W)| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — below 95% log window; drag right or type percentile/q)`
@@ -27010,12 +27249,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (lblMorseMahal) {{
       lblMorseMahal.textContent = `${{mahalFmt}}σ`;
       lblMorseMahal.classList.toggle("active-mahal", hasPhasedMtz && Boolean(state.showMorseCapsules));
-    }}
-    if (slRoi) {{
-      slRoi.disabled = !hasPhasedMtz;
-      const mult = Number(state.nodalRoiRadiusMult) || 2.5;
-      slRoi.value = String(mult);
-      slRoi.title = `Adjust 3D nodal surface ROI sphere radius (${{mult.toFixed(1)}}× a⋆)`;
     }}
     const refName = (nd && nd.ref_name) || (DATA && DATA.ref_mtz_overlay_name) || "";
     const hasRef = Boolean(!_refMtzLoadingState.active && ((nd && nd.ref_has_phases) || refName));
@@ -27146,6 +27379,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       (state.wulffZoom || 1).toFixed(4),
       state.wulffExpanded ? 1 : 0,
       state.stereoViewMode || "wulff",
+      state.showBraggPeaks === false ? 0 : 1,
       state.showNodalSurfacesRe ? 1 : 0,
       state.showNodalSurfacesIm ? 1 : 0,
       state.showPhaseVortices ? 1 : 0,
@@ -27474,11 +27708,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const wulffMorseThresh = (hasNodalCtrl && state.showMorseCapsules && nodalCtrl.hasPhases())
       ? nodalCtrl.resolveDetectorMorseThreshold()
       : null;
+    const showOrdinaryWulffPeaks = state.showBraggPeaks !== false;
 
     ctx.save();
     for (let i = 0; i < projectedPeaks.length; i++) {{
       const {{ p, sx, sy, hemi, dotScale, isFriedelGhost, friedelParity, displayHkl }} = projectedPeaks[i];
-      const captured = isPeakCapturedByActiveZone(p) || state.wulffScope === "all_runs";
+      const mHitW = (wulffMorseThresh && Array.isArray(displayHkl) && displayHkl.length === 3)
+        ? nodalCtrl.getPeakMorseMatch(displayHkl, wulffMorseThresh)
+        : null;
+      if (!showOrdinaryWulffPeaks && !(mHitW && mHitW.morse)) {{
+        continue;
+      }}
+      const captured = isPeakCapturedByActiveZone(p) || state.wulffScope === "all_runs" || state.wulffScope === "all_peaks";
       const isHovered = isPeakHighlightedTarget(p);
       const isOrbitMate = Boolean(state.activeOrbitId && p.asu_orbit_id && p.asu_orbit_id === state.activeOrbitId);
       if (isOrbitMate) orbitMates.push({{ sx, sy, p, dotScale, isFriedelGhost, friedelParity, displayHkl }});
@@ -27533,17 +27774,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         }}
       }}
 
-      if (wulffMorseThresh && Array.isArray(displayHkl) && displayHkl.length === 3) {{
-        const mHitW = nodalCtrl.getPeakMorseMatch(displayHkl, wulffMorseThresh);
-        if (mHitW && mHitW.morse) {{
-          ctx.beginPath();
-          ctx.arc(sx, sy, rDot + (isExp ? 3.2 : 2.5), 0, Math.PI * 2);
-          ctx.strokeStyle = (Number(mHitW.morse.re_val) || 0.0) >= 0.0 ? "#f59e0b" : "#c084fc";
-          ctx.globalAlpha = hemi >= 0 ? 0.94 : 0.42;
-          ctx.lineWidth = isExp ? 1.8 : 1.35;
-          ctx.stroke();
-          ctx.globalAlpha = 1.0;
-        }}
+      if (mHitW && mHitW.morse) {{
+        ctx.beginPath();
+        ctx.arc(sx, sy, rDot + (isExp ? 3.2 : 2.5), 0, Math.PI * 2);
+        ctx.strokeStyle = (Number(mHitW.morse.re_val) || 0.0) >= 0.0 ? "#f59e0b" : "#c084fc";
+        ctx.globalAlpha = hemi >= 0 ? 0.94 : 0.42;
+        ctx.lineWidth = isExp ? 1.8 : 1.35;
+        ctx.stroke();
+        ctx.globalAlpha = 1.0;
       }}
 
       // Harmonic Overlap Bullseye: concentric outer ring when harmonic_multiplicity > 1
@@ -27751,12 +27989,23 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const rect = detCanvas.getBoundingClientRect();
     const detLod = getDetectorLodState(rect.width, rect.height);
     const activePeaks = detLod.visiblePeaks;
+    const showOrdinaryDet = state.showBraggPeaks !== false;
+    const detMorseHitThresh = (
+      !showOrdinaryDet &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showMorseCapsules &&
+      nodalCtrl.hasPhases()
+    ) ? nodalCtrl.resolveDetectorMorseThreshold() : null;
     let best = null;
     let bestDist = 14.0;
     const fgLayer = 0.45;
     const azShifts = [-360.0, 0.0, 360.0];
     for (let i = 0; i < activePeaks.length; i++) {{
       const p = activePeaks[i];
+      if (!showOrdinaryDet) {{
+        if (!detMorseHitThresh || !nodalCtrl.getPeakMorseMatch(p.hkl, detMorseHitThresh)) continue;
+      }}
       const py = getPeakVert(p);
       for (let s = 0; s < azShifts.length; s++) {{
         const shiftAz = azShifts[s];
@@ -27833,17 +28082,33 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   function findNearestPeakWulff(mx, my) {{
     let best = null;
     let bestDist = state.wulffExpanded ? 14.0 : 10.0;
+    const showOrdW = state.showBraggPeaks !== false;
+    const mThW = (
+      !showOrdW &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showMorseCapsules &&
+      nodalCtrl.hasPhases()
+    ) ? nodalCtrl.resolveDetectorMorseThreshold() : null;
     const wPeaks = getWulffLodState(Boolean(state.wulffExpanded)).visiblePeaks;
     for (let i = 0; i < wPeaks.length; i++) {{
       const p = wPeaks[i];
-      if (typeof p._wulff_sx === "number" && typeof p._wulff_sy === "number") {{
+      const directAllowed = showOrdW || Boolean(mThW && Array.isArray(p.hkl) && nodalCtrl.getPeakMorseMatch(p.hkl, mThW));
+      if (directAllowed && typeof p._wulff_sx === "number" && typeof p._wulff_sy === "number") {{
         const d = Math.hypot(mx - p._wulff_sx, my - p._wulff_sy);
         if (d < bestDist) {{
           bestDist = d;
           best = p;
         }}
       }}
+      const friedelAllowed = showOrdW || Boolean(
+        mThW &&
+        Array.isArray(p.hkl) &&
+        p.hkl.length === 3 &&
+        nodalCtrl.getPeakMorseMatch([-p.hkl[0], -p.hkl[1], -p.hkl[2]], mThW)
+      );
       if (
+        friedelAllowed &&
         state.showWulffFriedel &&
         typeof p._wulff_friedel_sx === "number" &&
         typeof p._wulff_friedel_sy === "number"
@@ -27885,6 +28150,13 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _wasDraggingVirtGonio = false;
     isDraggingWulff = false;
     isPanning3DRecip = false;
+    if (isResizingRoi3D) {{
+      isResizingRoi3D = false;
+      if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") {{
+        nodalCtrl.setRoiResizeDragging(false);
+        renderStereoInset(true);
+      }}
+    }}
     if (finishVirtDrag && isVirtualGonioPlanningActive()) {{
       repredictPeaksDynamic({{ virtualGonioDrag: false }});
       updateHUD();
@@ -27898,6 +28170,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }});
   window.addEventListener("keydown", (ev) => {{
+    if (ev.key === "Escape" && nodalCtrl && typeof nodalCtrl.setRoiResizeSelected === "function") {{
+      if (nodalCtrl.setRoiResizeSelected(false)) {{
+        renderStereoInset(true);
+      }}
+    }}
     if (lastPointerNorm && isParallaxTriggerActive(ev)) {{
       state.targetParallaxX = lastPointerNorm[0];
       state.targetParallaxY = lastPointerNorm[1];
@@ -27912,6 +28189,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   window.addEventListener("blur", () => {{
     isPanningDet = false;
     isDraggingWulff = false;
+    if (isResizingRoi3D) {{
+      isResizingRoi3D = false;
+      if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") {{
+        nodalCtrl.setRoiResizeDragging(false);
+      }}
+    }}
     lastPointerNorm = null;
     state.targetParallaxX = 0.0;
     state.targetParallaxY = 0.0;
@@ -28101,9 +28384,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }});
 
-  // Interactive 3D Yaw/Pitch Drag + Shift/Right-Drag 3D Pan + Wheel Zoom + Symmetry Starburst Selection
+  // Interactive 3D Yaw/Pitch Drag + Shift/Right-Drag 3D Pan + Spherical ROI Resize + Wheel Zoom + Symmetry Selection
   let isDraggingWulff = false;
   let isPanning3DRecip = false;
+  let isResizingRoi3D = false;
   let wulffDragMoved = false;
   let wulffDragStart = [0, 0, 0, 0];
   let wulffLastClient = [0, 0];
@@ -28112,14 +28396,41 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (state.stereoViewMode === "recip3d") ev.preventDefault();
     }});
     stereoCanvas.addEventListener("mousedown", (ev) => {{
+      const rect = stereoCanvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      isResizingRoi3D = false;
+      if (
+        ev.button === 0 &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        state.stereoViewMode === "recip3d" &&
+        nodalCtrl &&
+        typeof nodalCtrl.hitTestRoiSphere3D === "function"
+      ) {{
+        const roiCand = nodalCtrl.hitTestRoiSphere3D(mx, my);
+        if (roiCand && roiCand.hitRing) {{
+          const peakCutoff = roiCand.hitHandle ? 0.0 : Math.max(4.5, roiCand.ringErr);
+          const peakUnder = peakCutoff > 0.0 ? nodalCtrl.findNearestPeak3D(mx, my, peakCutoff) : null;
+          const morseUnder = (!roiCand.hitHandle && !peakUnder && state.showMorseCapsules && typeof nodalCtrl.findNearestMorse3D === "function")
+            ? nodalCtrl.findNearestMorse3D(mx, my)
+            : null;
+          if (!peakUnder && !morseUnder) {{
+            isResizingRoi3D = true;
+            nodalCtrl.setRoiResizeDragging(true);
+            stereoCanvas.style.cursor = roiCand.cursor || "nwse-resize";
+          }}
+        }}
+      }}
       isDraggingWulff = true;
       wulffDragMoved = false;
       isPanning3DRecip = Boolean(
+        !isResizingRoi3D &&
         state.stereoViewMode === "recip3d" &&
         nodalCtrl &&
         (ev.shiftKey || ev.button === 1 || ev.button === 2)
       );
-      if (isPanning3DRecip) ev.preventDefault();
+      if (isPanning3DRecip || isResizingRoi3D) ev.preventDefault();
       wulffDragStart = [ev.clientX, ev.clientY, state.wulffYawDeg, state.wulffPitchDeg];
       wulffLastClient = [ev.clientX, ev.clientY];
       state.targetParallaxX = 0.0;
@@ -28142,7 +28453,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (isDraggingWulff) {{
         const dx = ev.clientX - wulffDragStart[0];
         const dy = ev.clientY - wulffDragStart[1];
-        if (dx * dx + dy * dy > 16) wulffDragMoved = true;
+        if (dx * dx + dy * dy > 9) wulffDragMoved = true;
+        if (isResizingRoi3D && state.stereoViewMode === "recip3d" && nodalCtrl) {{
+          if (wulffDragMoved) {{
+            nodalCtrl.setRoiResizeSelected(true);
+            nodalCtrl.updateRoiRadiusFromScreenPoint(mx, my);
+            syncNodalUI();
+            _lastWulffRenderSig = "";
+            renderStereoInset(true);
+            renderDetector();
+          }}
+          return;
+        }}
         if (
           state.stereoViewMode === "recip3d" &&
           nodalCtrl &&
@@ -28181,11 +28503,24 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const hit = (state.stereoViewMode === "recip3d" && nodalCtrl)
         ? nodalCtrl.findNearestPeak3D(mx, my)
         : findNearestPeakWulff(mx, my);
+      let morseHit = null;
       if (state.stereoViewMode === "recip3d" && nodalCtrl && typeof nodalCtrl.findNearestMorse3D === "function") {{
-        const morseHit = (!hit && state.showMorseCapsules) ? nodalCtrl.findNearestMorse3D(mx, my) : null;
+        morseHit = (!hit && state.showMorseCapsules) ? nodalCtrl.findNearestMorse3D(mx, my) : null;
         if (nodalCtrl.setHoveredMorse(morseHit)) {{
           renderStereoInset(true);
         }}
+      }}
+      if (state.stereoViewMode === "recip3d" && nodalCtrl && typeof nodalCtrl.hitTestRoiSphere3D === "function") {{
+        const roiHit = (!hit && !morseHit) ? nodalCtrl.hitTestRoiSphere3D(mx, my) : null;
+        const onRing = Boolean(roiHit && roiHit.hitRing);
+        if (nodalCtrl.setRoiRingHovered(onRing)) {{
+          renderStereoInset(true);
+        }}
+        stereoCanvas.style.cursor = (hit || morseHit)
+          ? "pointer"
+          : (onRing ? (roiHit.cursor || "nwse-resize") : "grab");
+      }} else {{
+        stereoCanvas.style.cursor = hit ? "pointer" : "grab";
       }}
       const hoverChanged = hit !== state.hoveredPeakObj;
       state.hoveredPeakId = hit ? hit.id : null;
@@ -28203,9 +28538,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.targetParallaxY = 0.0;
       state.hoveredPeakId = null;
       state.hoveredPeakObj = null;
+      let dirty3D = false;
       if (nodalCtrl && typeof nodalCtrl.setHoveredMorse === "function" && nodalCtrl.setHoveredMorse(null)) {{
-        renderStereoInset(true);
+        dirty3D = true;
       }}
+      if (nodalCtrl && typeof nodalCtrl.setRoiRingHovered === "function" && nodalCtrl.setRoiRingHovered(false)) {{
+        dirty3D = true;
+      }}
+      if (dirty3D) renderStereoInset(true);
+      stereoCanvas.style.cursor = "grab";
       if (state.selectedPeakId === null) state.activeOrbitId = null;
     }});
     stereoCanvas.addEventListener("wheel", (ev) => {{
@@ -28226,6 +28567,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const maxStep = is3d ? 90.0 : 65.0;
         const clampedDy = Math.max(-maxStep, Math.min(maxStep, rawDy));
         factor = Math.exp(-clampedDy * (is3d ? 0.0016 : 0.0014));
+      }}
+      if (is3d && nodalCtrl && typeof nodalCtrl.isRoiResizeSelected === "function" && nodalCtrl.isRoiResizeSelected()) {{
+        nodalCtrl.stepRoiRadiusByFactor(factor);
+        syncNodalUI();
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
+        return;
       }}
       if (is3d) {{
         const cur3d = Number.isFinite(state.recip3dZoom) && state.recip3dZoom > 0 ? state.recip3dZoom : 1.0;
@@ -28249,6 +28598,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? nodalCtrl.findNearestPeak3D(mx, my)
         : findNearestPeakWulff(mx, my);
       if (hit) {{
+        if (nodalCtrl && typeof nodalCtrl.setRoiResizeSelected === "function") {{
+          nodalCtrl.setRoiResizeSelected(false);
+        }}
         const detMatch = focusDetectorOnPeakIfVisible(hit);
         const selPeak = detMatch || hit;
         state.selectedPeakId = selPeak.id;
@@ -28260,33 +28612,54 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         state.stereoViewMode === "recip3d" &&
         state.showMorseCapsules &&
         nodalCtrl &&
-        typeof nodalCtrl.findNearestMorse3D === "function"
+        typeof nodalCtrl.findNearestMorse3D === "function" &&
+        nodalCtrl.findNearestMorse3D(mx, my)
       ) {{
         const mHit = nodalCtrl.findNearestMorse3D(mx, my);
-        if (mHit) {{
-          const nh = mHit.nearest_hkl || [0, 0, 0];
-          const pool = (state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0) ? SAMPLE_PEAKS : PEAKS;
-          const nearPeak = pool.find(p => Array.isArray(p.hkl) && p.hkl[0] === nh[0] && p.hkl[1] === nh[1] && p.hkl[2] === nh[2]);
-          const reV = Number(mHit.re_val) || 0.0;
-          const imV = Number(mHit.im_val) || 0.0;
-          if (nearPeak) {{
-            const detMatch = focusDetectorOnPeakIfVisible(nearPeak);
-            const selPeak = detMatch || nearPeak;
-            state.selectedPeakId = selPeak.id;
-            state.selectedPeakObj = selPeak;
-            state.activeOrbitId = selPeak.asu_orbit_id || nearPeak.asu_orbit_id || null;
-            updatePeakInspector(selPeak);
-            focusRecip3DOnPeak(selPeak);
+        nodalCtrl.setRoiResizeSelected(false);
+        const nh = mHit.nearest_hkl || [0, 0, 0];
+        const pool = getWulffPoolCache().uniquePeaks;
+        const nearPeak = pool.find(p => Array.isArray(p.hkl) && p.hkl[0] === nh[0] && p.hkl[1] === nh[1] && p.hkl[2] === nh[2]);
+        const reV = Number(mHit.re_val) || 0.0;
+        const imV = Number(mHit.im_val) || 0.0;
+        if (nearPeak) {{
+          const detMatch = focusDetectorOnPeakIfVisible(nearPeak);
+          const selPeak = detMatch || nearPeak;
+          state.selectedPeakId = selPeak.id;
+          state.selectedPeakObj = selPeak;
+          state.activeOrbitId = selPeak.asu_orbit_id || nearPeak.asu_orbit_id || null;
+          updatePeakInspector(selPeak);
+          focusRecip3DOnPeak(selPeak);
+        }}
+        setStatusLine(
+          "[MORSE ∇Re=0]",
+          `<strong>Re(W) = ${{reV >= 0 ? "+" : ""}}${{reV.toPrecision(4)}}</strong> (Im=${{imV.toPrecision(3)}}) at hkl≈(${{(mHit.hkl_cont || nh).join(", ")}}) • Nearest Bragg: <strong>(${{nh.join(", ")}})</strong>${{nearPeak ? " [selected]" : ""}}`
+        );
+      }} else if (
+        state.stereoViewMode === "recip3d" &&
+        nodalCtrl &&
+        typeof nodalCtrl.hitTestRoiSphere3D === "function"
+      ) {{
+        const roiHit = nodalCtrl.hitTestRoiSphere3D(mx, my);
+        if (roiHit && roiHit.hitRing) {{
+          const nextSel = !nodalCtrl.isRoiResizeSelected();
+          nodalCtrl.setRoiResizeSelected(nextSel);
+          renderStereoInset(true);
+          if (nextSel) {{
+            const mult = Number(state.nodalRoiRadiusMult) || 2.5;
+            setStatusLine(
+              "[3D ROI SPHERE]",
+              `ROI resize active (<strong>${{mult.toFixed(2).replace(/0$/, "")}}× a⋆</strong>) — drag the sphere rim or scroll wheel to resize, click away to lock.`
+            );
           }}
-          setStatusLine(
-            "[MORSE ∇Re=0]",
-            `<strong>Re(W) = ${{reV >= 0 ? "+" : ""}}${{reV.toPrecision(4)}}</strong> (Im=${{imV.toPrecision(3)}}) at hkl≈(${{(mHit.hkl_cont || nh).join(", ")}}) • Nearest Bragg: <strong>(${{nh.join(", ")}})</strong>${{nearPeak ? " [selected]" : ""}}`
-          );
+        }} else if (nodalCtrl.setRoiResizeSelected(false)) {{
+          renderStereoInset(true);
         }}
       }}
     }});
     stereoCanvas.addEventListener("dblclick", () => {{
       if (state.stereoViewMode === "recip3d" && nodalCtrl) {{
+        state.nodalRoiRadiusMult = 2.5;
         nodalCtrl.resetView3D();
         syncNodalUI();
         _lastWulffRenderSig = "";
@@ -29021,12 +29394,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   const btnWulffScope = document.getElementById("btn-wulff-scope");
   if (btnWulffScope) {{
     btnWulffScope.addEventListener("click", () => {{
-      state.wulffScope = state.wulffScope === "all_runs" ? "single_frame" : "all_runs";
+      if (state.wulffScope === "single_frame") {{
+        state.wulffScope = "all_runs";
+      }} else if (state.wulffScope === "all_runs") {{
+        state.wulffScope = "all_peaks";
+      }} else {{
+        state.wulffScope = "single_frame";
+      }}
       if (state.wulffScope === "all_runs" && typeof _dynPendingMultiRunFn === "function") {{
         _dynPendingMultiRunFn();
       }}
       syncWulffYawFromDetector();
       syncWulffUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
       renderDetector();
     }});
   }}
@@ -29070,12 +29451,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     renderStereoInset(true);
   }}
 
-  const selWulffColor = document.getElementById("sel-wulff-color");
-  if (selWulffColor) {{
-    selWulffColor.addEventListener("change", () => {{
-      applySpotColorMode(selWulffColor.value || "wavelength");
-    }});
-  }}
   const selSpotColor = document.getElementById("sel-spot-color");
   if (selSpotColor) {{
     selSpotColor.addEventListener("change", () => {{
@@ -29124,6 +29499,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }});
   }}
 
+  const btnNodalPeaks = document.getElementById("btn-nodal-peaks");
+  if (btnNodalPeaks) {{
+    btnNodalPeaks.addEventListener("click", () => {{
+      state.showBraggPeaks = state.showBraggPeaks === false;
+      syncNodalUI();
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
+    }});
+  }}
   const btnNodalRe = document.getElementById("btn-nodal-re");
   if (btnNodalRe) {{
     btnNodalRe.addEventListener("click", () => {{
@@ -29193,12 +29579,47 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const mSum = typeof nodalCtrl.getLastDetectorMorseSummary === "function"
       ? nodalCtrl.getLastDetectorMorseSummary()
       : null;
+    let poolNote = "";
+    if ((state.wulffScope === "all_peaks" || state.wulffScope === "all_runs") && typeof nodalCtrl.computeMorseMatchThreshold === "function") {{
+      const mThresh = nodalCtrl.computeMorseMatchThreshold(state.antinodePercentile, state.morseMahalSigma);
+      if (mThresh) {{
+        const poolPks = getWulffPoolCache().uniquePeaks || [];
+        let nGlobal = 0;
+        let bestGlobal = null;
+        let bestGlobalPk = null;
+        for (let i = 0; i < poolPks.length; i++) {{
+          const pk = poolPks[i];
+          if (!pk || !Array.isArray(pk.hkl) || pk.hkl.length !== 3) continue;
+          let mh = nodalCtrl.getPeakMorseMatch(pk.hkl, mThresh);
+          let dispHkl = pk.hkl;
+          if (!mh && state.showWulffFriedel) {{
+            const fHkl = [-pk.hkl[0], -pk.hkl[1], -pk.hkl[2]];
+            mh = nodalCtrl.getPeakMorseMatch(fHkl, mThresh);
+            if (mh) dispHkl = fHkl;
+          }}
+          if (mh && mh.morse) {{
+            nGlobal++;
+            if (!bestGlobal || mh.dMahal < bestGlobal.dMahal) {{
+              bestGlobal = mh;
+              bestGlobalPk = dispHkl;
+            }}
+          }}
+        }}
+        const scopeLbl = state.wulffScope === "all_peaks" ? "All-Peaks" : "All-Runs";
+        if (nGlobal > 0 && bestGlobal && bestGlobalPk) {{
+          const gCol = (Number(bestGlobal.morse.re_val) || 0.0) >= 0.0 ? "#f59e0b" : "#c084fc";
+          poolNote = ` • <strong>${{nGlobal}}</strong> in ${{scopeLbl}} (closest <strong style="color:${{gCol}};">(${{bestGlobalPk.join(", ")}})</strong> d_M=<strong>${{bestGlobal.dMahal.toFixed(2)}}σ</strong>)`;
+        }} else {{
+          poolNote = ` • <strong>0</strong> in ${{scopeLbl}}`;
+        }}
+      }}
+    }}
     if (!mSum) return;
     if (mSum.totalMatched === 0) {{
       const pDisp = formatAntinodePctNumber(mSum.pct);
       setStatusLine(
         "[MORSE ∇Re=0]",
-        `0 detector peaks within <strong>d_M ≤ ${{mSum.maxMahal.toFixed(2)}}σ</strong> at <strong>${{pDisp}}%</strong> global antinode cutoff`
+        `0 detector peaks within <strong>d_M ≤ ${{mSum.maxMahal.toFixed(2)}}σ</strong> at <strong>${{pDisp}}%</strong> global antinode cutoff${{poolNote}}`
       );
       return;
     }}
@@ -29212,7 +29633,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       : "";
     setStatusLine(
       "[MORSE ∇Re=0]",
-      `<strong>${{mSum.totalMatched}}</strong> detector peak${{mSum.totalMatched === 1 ? "" : "s"}} ≤ <strong>${{mSum.maxMahal.toFixed(2)}}σ</strong>${{viewNote}} • closest <strong style="color:${{bestCol}};">${{hklTxt}}</strong> d_M=<strong>${{bm.dMahal.toFixed(2)}}σ</strong> [${{bankTxt}}]`
+      `<strong>${{mSum.totalMatched}}</strong> detector peak${{mSum.totalMatched === 1 ? "" : "s"}} ≤ <strong>${{mSum.maxMahal.toFixed(2)}}σ</strong>${{viewNote}} • closest <strong style="color:${{bestCol}};">${{hklTxt}}</strong> d_M=<strong>${{bm.dMahal.toFixed(2)}}σ</strong> [${{bankTxt}}]${{poolNote}}`
     );
   }}
 
@@ -29306,18 +29727,35 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
     slAntinodePct.addEventListener("pointermove", (e) => {{
       if (!antiDragActive || e.pointerId !== antiDragPointerId) return;
+      const primaryDown = typeof e.buttons === "number"
+        ? (e.buttons & 1) !== 0
+        : (e.pointerType !== "mouse");
+      if (!primaryDown) {{
+        endAntiDrag(e);
+        return;
+      }}
       e.preventDefault();
       updateAntiFromPointerX(e.clientX);
     }});
 
     const endAntiDrag = (e) => {{
-      if (!antiDragActive || (e && e.pointerId !== undefined && e.pointerId !== antiDragPointerId)) return;
+      if (!antiDragActive) return;
+      if (e && e.type !== "blur" && e.pointerId !== undefined && antiDragPointerId !== null && e.pointerId !== antiDragPointerId) {{
+        return;
+      }}
+      const pid = antiDragPointerId;
       antiDragActive = false;
-      try {{ slAntinodePct.releasePointerCapture(antiDragPointerId); }} catch (_err) {{}}
       antiDragPointerId = null;
+      if (pid !== null) {{
+        try {{ slAntinodePct.releasePointerCapture(pid); }} catch (_err) {{}}
+      }}
     }};
     slAntinodePct.addEventListener("pointerup", endAntiDrag);
     slAntinodePct.addEventListener("pointercancel", endAntiDrag);
+    slAntinodePct.addEventListener("lostpointercapture", endAntiDrag);
+    window.addEventListener("pointerup", endAntiDrag);
+    window.addEventListener("pointercancel", endAntiDrag);
+    window.addEventListener("blur", endAntiDrag);
 
     slAntinodePct.addEventListener("keydown", (e) => {{
       if (slAntinodePct.disabled) return;
@@ -29408,18 +29846,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       renderStereoInset(true);
       renderDetector();
       announceDetectorMorseSummary();
-    }});
-  }}
-  const slNodalRoi = document.getElementById("slider-nodal-roi");
-  if (slNodalRoi) {{
-    slNodalRoi.addEventListener("input", () => {{
-      const v = parseFloat(slNodalRoi.value);
-      if (Number.isFinite(v)) state.nodalRoiRadiusMult = v;
-      syncNodalUI();
-      if (nodalCtrl) nodalCtrl.onLiveRoiChanged();
-      _lastWulffRenderSig = "";
-      renderStereoInset(true);
-      renderDetector();
     }});
   }}
 
@@ -30000,6 +30426,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _virtGonioKinSig = "";
     _ewaldHornsCacheSig = "";
     _planningPoolCacheSig = "";
+    _allPeaksPoolCacheSig = "";
     _dynZolzCacheSig = "";
     syncVirtualGonioFromFrame(true);
     if (Array.isArray(newPayload.sample_offset_lab)) DATA.sample_offset_lab = newPayload.sample_offset_lab;
