@@ -4367,19 +4367,21 @@ console.log(JSON.stringify({
 
 
 def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
-    """Verify zero-pop rotation/zoom in All-Peaks (2D Wulff & 3D) and 3-tier Morse peak accessibility highlights."""
+    """Verify full-extent 3D spatial octree LOD, zero-pop rotation/zoom, and bright yellow/purple in-view Morse color highlights."""
     if shutil.which("node") is None:
         pytest.skip("node not available")
 
     import re
 
-    # Cubic cell a = 20 Å -> a* = 0.05 Å^-1, d_min = 2.0 Å -> > 4,000 reflections in All-Peaks.
+    # Cubic cell a = 20 Å -> a* = 0.05 Å^-1. At d_min = 1.25 Å (g_max = 0.80 Å^-1), All-Peaks has ~17,000 reflections
+    # while sceneBounds.radius = 3.5 * a* = 0.175 Å^-1 (4.57× smaller than g_max!), reproducing the exact zoomed-out
+    # detector-wireframe vs inner-sphere regime.
     a_star = 0.05
     # Four Morse extrema:
-    # A: (6, 0, -6)  -> d = 2.357 Å >= 2.0, at Rg=I diffracts at λ = 3.333 Å ∈ [1, 4] right onto +x Bank 1 -> Tier 2 (in_view)
-    # B: (0, 6, -6)  -> d = 2.357 Å >= 2.0, 90° away around z, rotatable onto +x Bank 1 -> Tier 1 (reachable)
-    # C: (0, 8, 0)   -> d = 2.500 Å >= 2.0, along +y: Tier 1 under 3-axis goniometer, Tier 0 in y-spindle blind cone!
-    # D: (9, 0, -9)  -> d = 1.571 Å < d_min = 2.0 -> Tier 0 (out_of_limits), kept visible in All-Peaks via Morse stub!
+    # A: (6, 0, -6)    -> Re = +96.0 (>0), d = 2.357 Å >= 1.25, at Rg=I hits +x Bank 1 -> inView=true (bright yellow #fde047)
+    # B: (0, 6, -6)    -> Re = -92.0 (<0), d = 2.357 Å >= 1.25, 90° away around z -> inView=false at Rg=I, becomes inView=true (bright purple #e879f9) at φ=-90°!
+    # C: (0, 8, 0)     -> Re = +88.0 (>0), d = 2.500 Å >= 1.25, off detector -> inView=false
+    # D: (14, 0, -14)  -> d = 1.010 Å < d_min = 1.25 -> excluded by resolution filter (no out-of-limits stub)
     morse_rows = np.array(
         [
             [
@@ -4403,7 +4405,7 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
                 0.0,
                 6.02,
                 -5.98,
-                92.0,
+                -92.0,
                 0.0,
                 9.0,
                 9.0,
@@ -4434,9 +4436,9 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
                 1.2,
             ],
             [
-                9.02,
+                14.02,
                 0.0,
-                -8.98,
+                -13.98,
                 85.0,
                 0.0,
                 9.0,
@@ -4456,16 +4458,16 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
     morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
     nodal_data = {
         "has_phases": True,
-        "d_min": 1.4,
+        "d_min": 0.9,
         "roi": {
             "mode": "origin",
             "center_g": [0.0, 0.0, 0.0],
-            "radius_g": 15.0 * a_star,
+            "radius_g": 3.5 * a_star,
             "mean_g_star": a_star,
         },
         "brick": {
             "center_g": [0.0, 0.0, 0.0],
-            "radius_g": 15.0 * a_star,
+            "radius_g": 3.5 * a_star,
             "mean_g_star": a_star,
         },
         "antinode_quantiles": [float(i) for i in range(101)],
@@ -4513,7 +4515,7 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
         },
         "incident_beam": [0.0, 0.0, 1.0],
         "wavelength_range": [1.0, 4.0],
-        "d_min": 2.0,
+        "d_min": 1.25,
         "mtz_has_phases": True,
         "nodal_data": nodal_data,
         "detector_configs": {
@@ -4561,13 +4563,14 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
     inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
     instrumented_js = (
         inline_js.rstrip()[: -len("})();")]
-        + "\nglobalThis.__rzPopMorse = { state, nodalCtrl, getWulffLodState, setGonioAxisLocked, applyGoniometerAngleChange, syncWulffUI, syncNodalUI, renderStereoInset };\n})();"
+        + "\nglobalThis.__rzPopMorse = { state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool, setGonioAxisLocked, applyGoniometerAngleChange, syncWulffUI, syncNodalUI, renderStereoInset };\n})();"
     )
     vm_js = (
         """
 const elems = new Map();
 const winListeners = {};
 const stereoStrokes = [];
+const stereoFills = [];
 const stereoTexts = [];
 function makeCtx(kind) {
   let curDash = [];
@@ -4597,7 +4600,16 @@ function makeCtx(kind) {
         });
       }
     },
-    fill() {}, clip() {}, save() {}, restore() {},
+    fill() {
+      if (kind === "stereo") {
+        stereoFills.push({
+          fillStyle: String(this.fillStyle),
+          alpha: Number(this.globalAlpha),
+          ops: curOps.slice(),
+        });
+      }
+    },
+    clip() {}, save() {}, restore() {},
     fillText(txt) { if (kind === "stereo") stereoTexts.push(String(txt)); },
     strokeText() {}, drawImage() {},
     measureText(t) { return { width: String(t).length * 6 }; },
@@ -4702,7 +4714,8 @@ globalThis.document = {
         + instrumented_js
         + """
 const {
-  state, nodalCtrl, getWulffLodState, setGonioAxisLocked, applyGoniometerAngleChange,
+  state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool,
+  setGonioAxisLocked, applyGoniometerAngleChange,
   syncWulffUI, syncNodalUI, renderStereoInset,
 } = globalThis.__rzPopMorse;
 
@@ -4712,11 +4725,13 @@ state.wulffScope = "all_peaks";
 state.showMorseCapsules = true;
 state.antinodePercentile = 0.20;
 state.morseMahalSigma = 1.0;
-state.dMin = 2.0;
+state.dMin = 1.25;
 state.lamMin = 1.0;
 state.lamMax = 4.0;
 syncWulffUI();
 syncNodalUI();
+
+const poolSize125 = getAllReciprocalPeaksPool().length;
 
 // 1. 2D Wulff All-Peaks: ZERO rotation popping across 10 orientation steps & ZERO zoom-in disappearance!
 state.stereoViewMode = "wulff2d";
@@ -4747,124 +4762,175 @@ for (const z of zoomSteps) {
   prevZoomSet = curSet;
 }
 
-// 2. 3D Reciprocal View: ZERO rotation popping at zoom = 0.50 (entire sphere stays inside 600x600 viewport)
+// 2. 3D Reciprocal View zoomed far out (zoom = 0.14 so the ENTIRE 1/d_min sphere & blue detector wireframe
+//    fit inside 600x600 despite sceneBounds.radius = 3.5*a* = 0.175 << g_max = 0.80!):
+//    Verify full radial extent matching the blue detector wireframe AND zero rotation popping!
 state.stereoViewMode = "recip3d";
 state.showBraggPeaks = true;
 state.showWulffFriedel = false;
-state.recip3dZoom = 0.50;
+state.recip3dZoom = 0.14;
 state.wulffYawDeg = 0.0;
 state.wulffPitchDeg = 0.0;
 stereoStrokes.length = 0;
+stereoFills.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
-// Count rendered Bragg spot outlines (single small arc ops, excluding Ewald horn wireframe lines & large ROI sphere)
-const countRenderedSpots3D = () => stereoStrokes.filter(
-  s => s.ops.length === 1 && s.ops[0][0] === "A" && s.ops[0][3] < 12.0
-).length;
-const strokesYaw0 = countRenderedSpots3D();
+
+const spotFillsYaw0 = stereoFills.filter(
+  f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0
+);
+let maxSpotScreenRad = 0.0;
+for (const f of spotFillsYaw0) {
+  const rScreen = Math.hypot(f.ops[0][1] - 300.0, f.ops[0][2] - 300.0);
+  if (rScreen > maxSpotScreenRad) maxSpotScreenRad = rScreen;
+}
+// Blue detector Ewald horn outer wireframe uses multi-segment "L" strokes in rgba(56, 189, 248, ...)
+let maxHornScreenRad = 0.0;
+for (const s of stereoStrokes) {
+  if (s.strokeStyle.startsWith("rgba(56, 189, 248") && s.ops.length >= 4) {
+    for (const op of s.ops) {
+      if (op[0] === "M" || op[0] === "L") {
+        const rH = Math.hypot(op[1] - 300.0, op[2] - 300.0);
+        if (rH > maxHornScreenRad) maxHornScreenRad = rH;
+      }
+    }
+  }
+}
+
+const spotsCountYaw0 = spotFillsYaw0.length;
 state.wulffYawDeg = 17.5;
 state.wulffPitchDeg = -14.0;
 stereoStrokes.length = 0;
+stereoFills.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
-const strokesYawRot = countRenderedSpots3D();
+const spotsCountYawRot = stereoFills.filter(
+  f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0
+).length;
 
-// 3. 3-Tier Morse Peak Accessibility Highlights in 3D (Peaks OFF to inspect pure Morse highlights cleanly!)
+// Also verify zoom-in increases rendered detail smoothly when sphere stays inside viewport (0.08 -> 0.14 -> 0.20)
+const zoomCounts3D = [];
+for (const z3 of [0.08, 0.14, 0.20]) {
+  state.recip3dZoom = z3;
+  stereoFills.length = 0;
+  nodalCtrl.invalidate3D();
+  renderStereoInset(true);
+  zoomCounts3D.push(
+    stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0).length
+  );
+}
+
+// 3. Simplified Morse Peak Highlights in 3D (Peaks OFF to inspect Morse spots cleanly!):
+//    - No green circle (#4ade80 arc)
+//    - No crosshair ticks (#bbf7d0)
+//    - No 45-deg rotated square (#38bdf8 closed polygon "Z")
+//    - In-view Morse peak (6,0,-6) (Re > 0) filled in bright yellow (#fde047)!
 state.showBraggPeaks = false;
-state.recip3dZoom = 0.30;
+state.recip3dZoom = 0.18;
 state.wulffYawDeg = 18.0;
 state.wulffPitchDeg = 12.0;
 stereoStrokes.length = 0;
+stereoFills.length = 0;
 stereoTexts.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
 const initialSummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
-const hasEmeraldInViewStroke = stereoStrokes.some(s => s.strokeStyle === "#4ade80");
-const hasCrosshairTickStroke = stereoStrokes.some(s => s.strokeStyle === "#bbf7d0" && s.ops.filter(o => o[0] === "L").length === 4);
-const hasCyanDiamondStroke = stereoStrokes.some(s => s.strokeStyle === "#38bdf8" && s.ops.some(o => o[0] === "Z") && s.ops.filter(o => o[0] === "L").length === 3);
-const hasMutedDashedOutStroke = stereoStrokes.some(s => s.dash.length === 2 && Math.abs(s.alpha - 0.50) < 0.05);
-const hudHasMorseTierPill = stereoTexts.some(t => t.includes("Morse Peaks:") && t.includes("in view") && t.includes("rotatable"));
+const hasGreenCircleStroke = stereoStrokes.some(s => s.strokeStyle === "#4ade80" && s.ops.some(o => o[0] === "A"));
+const hasCrosshairTickStroke = stereoStrokes.some(s => s.strokeStyle === "#bbf7d0");
+const hasRotatedSquareStroke = stereoStrokes.some(s => s.strokeStyle === "#38bdf8" && s.ops.some(o => o[0] === "Z"));
+const hasBrightYellowFillInit = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+const hasBrightPurpleFillInit = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+const hudHasCleanMorsePill = stereoTexts.some(t => t.includes("Morse ∇Re=0") && t.includes("1/3 in view"));
 
-// 4. Unlock ONLY ω (y-axis = [0,1,0], dof 0) while χ and φ stay locked:
-//    (0, 8, 0) lies along +y (spindle blind cone!) -> demotes from Tier 1 to Tier 0!
-//    (0, 6, -6) still cannot reach +x bank by y-rotation alone? Let's check: y-rotation of [0, 0.3, -0.3] sweeps [ -0.3 sin ω, 0.3, -0.3 cos ω ], which stays at y = +0.3 (el > 0), also checking φ (dof 2, z-axis)!
-setGonioAxisLocked(0, false); // unlock ω (y-axis) only
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-const yAxisOnlySummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
-
-// Now lock ω back and unlock ONLY φ (z-axis = [0,0,1], dof 2):
-// Rotating around z sweeps (0, 6, -6) = [0, 0.3, -0.3] -> [0.3, 0, -0.3] right onto +x Bank 1! -> Tier 1!
-setGonioAxisLocked(0, true);
+// 4. Unlock φ (dof 2, z-axis) and rotate φ by -90° so (0, 6, -6) (Re = -92 < 0) lands on Bank 1
+//    while (6, 0, -6) rotates off Bank 1 -> bright purple (#e879f9) replaces bright yellow (#fde047)!
 setGonioAxisLocked(2, false);
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-const zAxisOnlySummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
-
-// 5. Rotate φ by -90° so (0, 6, -6) lands dead-center on Bank 1 while (6, 0, -6) rotates off Bank 1!
 applyGoniometerAngleChange([0.0, 0.0, -90.0], { dragging: false });
+stereoStrokes.length = 0;
+stereoFills.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
 const afterPhiMinus90Summary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+const hasBrightYellowFillAfter = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+const hasBrightPurpleFillAfter = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+
+// 5. Verify high-resolution (>2,000,000 lattice points) direct sphere sampler fallback also spans full 1/d_min!
+state.dMin = 0.50;
+const highResPool = getAllReciprocalPeaksPool();
+let minHighResD = 999.0;
+for (let i = 0; i < highResPool.length; i++) {
+  if (highResPool[i].d_spacing < minHighResD) minHighResD = highResPool[i].d_spacing;
+}
 
 console.log(JSON.stringify({
+  poolSize125,
   wulffBaseCount: baseSetWulff.size,
   wulffRotPopTotal,
   wulffZoomDisappeared,
-  strokesYaw0,
-  strokesYawRot,
+  spotsCountYaw0,
+  spotsCountYawRot,
+  maxSpotScreenRad,
+  maxHornScreenRad,
+  zoomCounts3D,
   initialSummary,
-  hasEmeraldInViewStroke,
+  hasGreenCircleStroke,
   hasCrosshairTickStroke,
-  hasCyanDiamondStroke,
-  hasMutedDashedOutStroke,
-  hudHasMorseTierPill,
-  yAxisOnlySummary,
-  zAxisOnlySummary,
+  hasRotatedSquareStroke,
+  hasBrightYellowFillInit,
+  hasBrightPurpleFillInit,
+  hudHasCleanMorsePill,
   afterPhiMinus90Summary,
+  hasBrightYellowFillAfter,
+  hasBrightPurpleFillAfter,
+  highResPoolLen: highResPool.length,
+  minHighResD,
 }));
 """
     )
-    js_path = tmp_path / "pop_free_lod_and_three_tier_morse.js"
+    js_path = tmp_path / "pop_free_lod_and_morse_color.js"
     js_path.write_text(vm_js, encoding="utf-8")
     proc = subprocess.run(
         ["node", str(js_path)], check=True, capture_output=True, text=True
     )
     out = json.loads(proc.stdout.strip().splitlines()[-1])
 
-    # 1. Zero-pop All-Peaks 2D Wulff LOD (rich density, 0 rotation pops, 0 zoom-in disappearances)
+    # 1. Dense All-Peaks pool (~17,000 reflections) + zero-pop 2D Wulff LOD
+    assert out["poolSize125"] > 14000
     assert out["wulffBaseCount"] > 400
     assert out["wulffRotPopTotal"] == 0
     assert out["wulffZoomDisappeared"] == 0
 
-    # 2. Zero-pop 3D All-Peaks LOD under rotation
-    assert out["strokesYaw0"] > 500
-    assert out["strokesYaw0"] == out["strokesYawRot"]
+    # 2. Full radial 3D coverage out to the blue detector wireframe (NOT a small inner sphere!) + zero rotation pop
+    assert out["spotsCountYaw0"] > 900
+    assert out["spotsCountYaw0"] == out["spotsCountYawRot"]
+    assert out["maxHornScreenRad"] > 50.0
+    assert out["maxSpotScreenRad"] >= 0.90 * out["maxHornScreenRad"]
+    assert out["zoomCounts3D"][0] < out["zoomCounts3D"][1] < out["zoomCounts3D"][2]
 
-    # 3. Initial 3-tier Morse peak highlights (all 3 axes locked -> full 3-DOF instrument capability):
-    #    (6,0,-6) = Tier 2 (in view), (0,6,-6) = Tier 1 (reachable), (0,8,0) = Tier 1 (reachable), (9,0,-9) = Tier 0 (d < d_min)
+    # 3. Simplified Morse highlight: only peaks satisfying d >= d_min & lam limits are in summary (total = 3, no (14,0,-14) stub);
+    #    no green circle, no crosshair ticks, no 45° rotated square; in-view (6,0,-6) (Re>0) filled in bright yellow (#fde047)!
     by_k0 = out["initialSummary"]["byKey"]
-    assert by_k0["6,0,-6"] == 2
-    assert by_k0["0,6,-6"] == 1
-    assert by_k0["0,8,0"] == 1
-    assert by_k0["9,0,-9"] == 0
+    assert out["initialSummary"]["total"] == 3
     assert out["initialSummary"]["inView"] == 1
-    assert out["initialSummary"]["reachable"] == 2
-    assert out["initialSummary"]["outOfLimits"] == 1
-    assert out["hasEmeraldInViewStroke"] is True
-    assert out["hasCrosshairTickStroke"] is True
-    assert out["hasCyanDiamondStroke"] is True
-    assert out["hasMutedDashedOutStroke"] is True
-    assert out["hudHasMorseTierPill"] is True
+    assert by_k0["6,0,-6"] is True
+    assert by_k0["0,6,-6"] is False
+    assert by_k0["0,8,0"] is False
+    assert "14,0,-14" not in by_k0
+    assert out["hasGreenCircleStroke"] is False
+    assert out["hasCrosshairTickStroke"] is False
+    assert out["hasRotatedSquareStroke"] is False
+    assert out["hasBrightYellowFillInit"] is True
+    assert out["hasBrightPurpleFillInit"] is False
+    assert out["hudHasCleanMorsePill"] is True
 
-    # 4. Single-axis spindle blind-zone awareness:
-    #    With ONLY y-axis (ω) unlocked, (0,8,0) sits on the y-spindle -> demotes to Tier 0!
-    assert out["yAxisOnlySummary"]["byKey"]["0,8,0"] == 0
-    #    With ONLY z-axis (φ) unlocked, (0,6,-6) can sweep around z onto +x Bank 1 -> Tier 1!
-    assert out["zAxisOnlySummary"]["byKey"]["0,6,-6"] == 1
-
-    # 5. Rotating φ = -90° brings (0,6,-6) into view (Tier 1 -> Tier 2) and rotates (6,0,-6) out of view (Tier 2 -> Tier 1)!
+    # 4. Rotating φ = -90° rotates (0,6,-6) (Re<0) onto Bank 1 -> bright purple (#e879f9) fill, while (6,0,-6) leaves Bank 1!
     by_rot = out["afterPhiMinus90Summary"]["byKey"]
-    assert by_rot["0,6,-6"] == 2
-    assert by_rot["6,0,-6"] == 1
-    assert by_rot["9,0,-9"] == 0
+    assert out["afterPhiMinus90Summary"]["inView"] == 1
+    assert by_rot["0,6,-6"] is True
+    assert by_rot["6,0,-6"] is False
+    assert out["hasBrightYellowFillAfter"] is False
+    assert out["hasBrightPurpleFillAfter"] is True
+
+    # 5. Huge-sphere fallback (> 2,000,000 lattice points at d_min = 0.50 Å) samples right out to d_min = 0.50 Å
+    assert out["highResPoolLen"] > 20000
+    assert out["minHighResD"] <= 0.52

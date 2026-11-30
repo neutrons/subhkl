@@ -2293,8 +2293,7 @@ def get_nodal_surfaces_js() -> str:
     let detectorMorseRecords = [];
     let detectorMorseHkls = [];
     let lastDetectorMorseSummary = null;
-    let lastMorse3DSummary = { inView: 0, reachable: 0, outOfLimits: 0, byKey: {} };
-    const morseStubCache = new Map();
+    let lastMorse3DSummary = { total: 0, inView: 0, byKey: {} };
     let hoveredMorseObj = null;
     let roiQuantileCacheSig = "";
     let roiSortedAbsRe = new Float32Array(0);
@@ -3917,7 +3916,7 @@ def get_nodal_surfaces_js() -> str:
     function get3DZoom() {
       const z = Number(deps.state && deps.state.recip3dZoom);
       if (!Number.isFinite(z) || z <= 0.0) return 1.0;
-      return Math.max(0.05, Math.min(12.0, z));
+      return Math.max(0.01, Math.min(16.0, z));
     }
 
     function get3DSceneBounds(liveRoi) {
@@ -4795,67 +4794,16 @@ def get_nodal_surfaces_js() -> str:
       const activeMorseMap3D = morseThresh3D ? getActiveMorseMatchMap(morseThresh3D) : null;
       const hasActiveMorse3D = Boolean(activeMorseMap3D && activeMorseMap3D.size > 0);
 
-      lastMorse3DSummary = { inView: 0, reachable: 0, outOfLimits: 0, byKey: {} };
-      const morseTierByLookupKey = new Map();
-      const getOrCreateMorseStub = (hkKey) => {
-        let stub = morseStubCache.get(hkKey);
-        if (stub && stub._ub00 === (ub ? ub[0][0] : 0)) return stub;
-        const parts = String(hkKey).split(",");
-        if (parts.length !== 3) return null;
-        const h = parseInt(parts[0], 10), k = parseInt(parts[1], 10), l = parseInt(parts[2], 10);
-        if (!Number.isFinite(h) || !Number.isFinite(k) || !Number.isFinite(l) || (h === 0 && k === 0 && l === 0)) {
-          return null;
-        }
-        const gx = ub ? (ub[0][0] * h + ub[0][1] * k + ub[0][2] * l) : 0.0;
-        const gy = ub ? (ub[1][0] * h + ub[1][1] * k + ub[1][2] * l) : 0.0;
-        const gz = ub ? (ub[2][0] * h + ub[2][1] * k + ub[2][2] * l) : 0.0;
-        const gn = Math.hypot(gx, gy, gz);
-        stub = {
-          id: -(900000 + morseStubCache.size + 1),
-          hkl: [h, k, l],
-          _hklKey: hkKey,
-          _friedelKey: `${-h},${-k},${-l}`,
-          d_spacing: gn > 1e-7 ? Number((1.0 / gn).toFixed(4)) : 1.0,
-          intensity: 1.0,
-          sigma: 1.0,
-          indexed: true,
-          peak_source: "predicted",
-          q_hat: gn > 1e-7 ? [gx / gn, gy / gn, gz / gn] : [0.0, 0.0, 1.0],
-          _inEwaldHorn: false,
-          _isMorseOutStub: true,
-          _ub00: ub ? ub[0][0] : 0,
-        };
-        morseStubCache.set(hkKey, stub);
-        return stub;
-      };
-
-      if (hasActiveMorse3D && ub) {
-        const classifyFn = typeof deps.classifyMorseReflection3D === "function" ? deps.classifyMorseReflection3D : null;
-        activeMorseMap3D.forEach((_mHit, hk) => {
-          const parts = String(hk).split(",");
-          if (parts.length !== 3) return;
-          const h = Number(parts[0]), k = Number(parts[1]), l = Number(parts[2]);
-          if (!Number.isFinite(h) || !Number.isFinite(k) || !Number.isFinite(l)) return;
-          const gx = ub[0][0] * h + ub[0][1] * k + ub[0][2] * l;
-          const gy = ub[1][0] * h + ub[1][1] * k + ub[1][2] * l;
-          const gz = ub[2][0] * h + ub[2][1] * k + ub[2][2] * l;
-          const tier = classifyFn ? classifyFn([gx, gy, gz], hk, false) : 1;
-          morseTierByLookupKey.set(`+:${hk}`, tier);
-          lastMorse3DSummary.byKey[hk] = tier;
-          if (tier === 2) lastMorse3DSummary.inView += 1;
-          else if (tier === 1) lastMorse3DSummary.reachable += 1;
-          else lastMorse3DSummary.outOfLimits += 1;
-        });
-      }
-
-      const evalMorseTier = (gx, gy, gz, hkKey, isFriedel) => {
+      lastMorse3DSummary = { total: 0, inView: 0, byKey: {} };
+      const morseInViewByLookupKey = new Map();
+      const isInViewFn = typeof deps.isMorsePeakInView3D === "function" ? deps.isMorsePeakInView3D : null;
+      const evalMorseInView = (gx, gy, gz, hkKey, isFriedel) => {
         const lk = `${isFriedel ? "-" : "+"}:${hkKey}`;
-        const cached = morseTierByLookupKey.get(lk);
+        const cached = morseInViewByLookupKey.get(lk);
         if (cached !== undefined) return cached;
-        const classifyFn = typeof deps.classifyMorseReflection3D === "function" ? deps.classifyMorseReflection3D : null;
-        const tier = classifyFn ? classifyFn([gx, gy, gz], hkKey, isFriedel) : 1;
-        morseTierByLookupKey.set(lk, tier);
-        return tier;
+        const inV = Boolean(isInViewFn ? isInViewFn([gx, gy, gz], hkKey, isFriedel) : false);
+        morseInViewByLookupKey.set(lk, inV);
+        return inV;
       };
 
       screenPeakHits3D = [];
@@ -4864,6 +4812,7 @@ def get_nodal_surfaces_js() -> str:
       if (ub) {
         const showOrdinaryPeaks = st.showBraggPeaks !== false;
         const drawList = [];
+        const emittedPeakSet = new Set();
         const emittedMorseKeys = new Set();
         const lookupFn = typeof deps.getPeakByHklKey === "function" ? deps.getPeakByHklKey : null;
         let fallbackByHkl = null;
@@ -4882,82 +4831,187 @@ def get_nodal_surfaces_js() -> str:
           return fallbackByHkl.get(hk) || null;
         };
 
+        // Record active Morse summary over reflections valid in the active resolution/wavelength pool
+        if (hasActiveMorse3D) {
+          activeMorseMap3D.forEach((mHit, hk) => {
+            let p = getPeakForKey(hk);
+            let isFr = false;
+            if (!p && st.showWulffFriedel && mHit.friedelKey) {
+              p = getPeakForKey(mHit.friedelKey);
+              isFr = Boolean(p);
+            }
+            if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
+            const sgn = isFr ? -1.0 : 1.0;
+            const gx = sgn * (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
+            const gy = sgn * (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
+            const gz = sgn * (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
+            const inV = evalMorseInView(gx, gy, gz, hk, isFr);
+            lastMorse3DSummary.total += 1;
+            if (inV) lastMorse3DSummary.inView += 1;
+            lastMorse3DSummary.byKey[hk] = inV;
+          });
+        }
+
+        const r00 = Rtot[0][0], r01 = Rtot[0][1], r02 = Rtot[0][2];
+        const r10 = Rtot[1][0], r11 = Rtot[1][1], r12 = Rtot[1][2];
+        const r20 = Rtot[2][0], r21 = Rtot[2][1], r22 = Rtot[2][2];
+        const c0 = center[0], c1 = center[1], c2 = center[2];
+        const camD = camParams.camDist;
+        const camKD = camParams.kD;
+        const projScale = Rpx * zoom;
+        const hasRoi = Boolean(liveRoi);
+        const roiCx = hasRoi ? liveRoi.centerG[0] : 0.0;
+        const roiCy = hasRoi ? liveRoi.centerG[1] : 0.0;
+        const roiCz = hasRoi ? liveRoi.centerG[2] : 0.0;
+        const roiR2 = hasRoi ? (liveRoi.radiusG * liveRoi.radiusG) : 0.0;
+        const roiSlab = Boolean(hasRoi && liveRoi.slabActive);
+        const isInsideRoiFast = (gx, gy, gz) => {
+          if (!hasRoi) return true;
+          const dx = gx - roiCx, dy = gy - roiCy, dz = gz - roiCz;
+          if (dx * dx + dy * dy + dz * dz > roiR2) return false;
+          if (roiSlab) {
+            const d = gx * liveRoi.slabNormal[0] + gy * liveRoi.slabNormal[1] + gz * liveRoi.slabNormal[2] - liveRoi.slabOffset;
+            if (Math.abs(d) > liveRoi.slabHalfThick) return false;
+          }
+          return true;
+        };
+        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, mHit, hkKey) => {
+          const dx = (gx - c0) * invScale;
+          const dy = (gy - c1) * invScale;
+          const dz = (gz - c2) * invScale;
+          const pz = r20 * dx + r21 * dy + r22 * dz;
+          const eyeDist = camD - pz;
+          if (eyeDist < 0.28) return;
+          const persp = camKD / eyeDist;
+          const ps = persp * projScale;
+          const px = r00 * dx + r01 * dy + r02 * dz;
+          const sx = cx + px * ps;
+          if (sx < -20 || sx > w + 20) return;
+          const py = r10 * dx + r11 * dy + r12 * dz;
+          const sy = cy - py * ps;
+          if (sy < -20 || sy > h + 20) return;
+          if (!Number.isFinite(sx) || !Number.isFinite(sy)) return;
+          const morseInView = mHit ? evalMorseInView(gx, gy, gz, hkKey, isFriedel) : false;
+          drawList.push({
+            p,
+            x: sx,
+            y: sy,
+            z: pz,
+            sc: camD / eyeDist,
+            isFocus,
+            isFriedel,
+            inRoi,
+            mHit,
+            morseInView,
+          });
+        };
+
         if (showOrdinaryPeaks) {
           const peaks = (typeof deps.getRecip3DPeakPool === "function")
             ? (deps.getRecip3DPeakPool() || [])
             : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
-          const denseAllPeaks = peaks.length > 3200;
-          // Symmetry-preserving, crystal-frame d-spacing LOD for large All-Peaks clouds:
-          // zero screen-space grid or viewport-dependent counters, so rotating or panning never pops/flickers peaks!
-          let lodBgDcut3D = 0.0;
-          let lodRoiDcut3D = 0.0;
-          if (denseAllPeaks) {
-            let sortedD = (typeof deps.getPoolSortedD === "function") ? deps.getPoolSortedD() : null;
-            if (!Array.isArray(sortedD) || sortedD.length === 0) {
-              const tmpD = [];
-              for (let i = 0; i < peaks.length; i++) {
-                const dv = peaks[i] && peaks[i].d_spacing;
-                if (typeof dv === "number" && dv > 0) tmpD.push(dv);
-              }
-              tmpD.sort((a, b) => b - a);
-              sortedD = tmpD;
-            }
-            if (sortedD.length > 0) {
-              const targetBgCount = Math.round(Math.max(850, (isExp ? 2800 : 1800) * Math.pow(Math.max(0.25, zoom), 1.35)));
-              const targetRoiCount = Math.round(Math.max(2400, (isExp ? 7500 : 5000) * Math.pow(Math.max(0.35, zoom), 1.15)));
-              lodBgDcut3D = targetBgCount < sortedD.length ? sortedD[targetBgCount - 1] : 0.0;
-              lodRoiDcut3D = targetRoiCount < sortedD.length ? sortedD[targetRoiCount - 1] : 0.0;
-            }
-          }
+          const lodInfo = (typeof deps.getRecip3DLodInfo === "function") ? deps.getRecip3DLodInfo() : null;
+          const hasOctree = Boolean(lodInfo && lodInfo.order && lodInfo.order.length === peaks.length);
+          const gMaxPool = (hasOctree && lodInfo.maxGMag > 1e-6)
+            ? lodInfo.maxGMag
+            : (1.0 / Math.max(0.25, Number(st.dMin) || 1.5));
+          // On-screen pixel radius of the full accessible reciprocal sphere (evaluated at origin so
+          // rotating or panning NEVER changes targetBgCount / targetRoiCount -> zero popping!).
+          // Below viewportR (entire sphere visible on screen), scale sub-linearly so the whole sphere
+          // stays airy (~1k–2k spots); above viewportR (zooming into a sub-region), scale ~quadratically
+          // so on-screen density stays rich while off-screen octree nodes are frustum-culled in O(1).
+          const sphereRadPx0 = Rpx * zoom * (gMaxPool * invScale);
+          const viewportR = Math.max(80.0, 0.52 * Math.min(w, h));
+          const radRatio = Math.max(0.18, sphereRadPx0 / viewportR);
+          const friedelDiv = st.showWulffFriedel ? 1.85 : 1.0;
+          const fullSphereBudget = (isExp ? 1900 : 1250) / friedelDiv;
+          const rawBgTarget = radRatio <= 1.0
+            ? fullSphereBudget * Math.pow(radRatio, 0.85)
+            : fullSphereBudget * Math.pow(radRatio, 1.85);
+          const minBgTarget = Math.round((isExp ? 520 : 380) / friedelDiv);
+          const targetBgCount = peaks.length <= 1200
+            ? peaks.length
+            : Math.min(peaks.length, Math.max(minBgTarget, Math.round(rawBgTarget)));
+          const targetRoiCount = peaks.length <= 1200
+            ? peaks.length
+            : Math.min(peaks.length, Math.max(targetBgCount, Math.round(targetBgCount * 1.55)));
 
-          for (let i = 0; i < peaks.length; i++) {
-            const p = peaks[i];
-            if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+          const emitPeakByIdx = (idx, allowOutsideRoi) => {
+            const p = peaks[idx];
+            if (!p || emittedPeakSet.has(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
             const hk = p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`;
             const mHit = hasActiveMorse3D ? (activeMorseMap3D.get(hk) || null) : null;
-            if (mHit) emittedMorseKeys.add(hk);
             const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
             const inHornPriority = p._inEwaldHorn === true && st.goniometerLocked === false;
             const mustKeep = Boolean(mHit || isFocus || inHornPriority);
 
-            const gx = ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2];
-            const gy = ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2];
-            const gz = ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2];
-            const dVal = (typeof p.d_spacing === "number" && p.d_spacing > 0)
-              ? p.d_spacing
-              : (1.0 / Math.max(1e-7, Math.hypot(gx, gy, gz)));
-            const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
-            const keepDirect = mustKeep || (inRoi ? dVal >= lodRoiDcut3D - 1e-6 : dVal >= lodBgDcut3D - 1e-6);
-
+            const gx = hasOctree ? lodInfo.gx[idx] : (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
+            const gy = hasOctree ? lodInfo.gy[idx] : (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
+            const gz = hasOctree ? lodInfo.gz[idx] : (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
+            const inRoi = isInsideRoiFast(gx, gy, gz);
+            const keepDirect = mustKeep || allowOutsideRoi || inRoi;
+            let emittedAny = false;
             if (keepDirect) {
-              const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-              if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
-                const morseTier = mHit ? evalMorseTier(gx, gy, gz, hk, false) : -1;
-                drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel: false, inRoi, mHit, morseTier });
-              }
+              emittedAny = true;
+              if (mHit) emittedMorseKeys.add(hk);
+              tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, mHit, hk);
             }
 
             if (st.showWulffFriedel) {
               const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
               const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
-              if (mHitF) emittedMorseKeys.add(fKey);
-              const inRoiF = pointInsideLiveRoi([-gx, -gy, -gz], liveRoi);
-              const keepFriedel = Boolean(mHitF) || (inRoiF ? dVal >= lodRoiDcut3D - 1e-6 : dVal >= lodBgDcut3D - 1e-6);
-              if (keepFriedel) {
-                const prF = projectPoint3D([-gx, -gy, -gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-                if (prF[4] && prF[0] >= -20 && prF[0] <= w + 20 && prF[1] >= -20 && prF[1] <= h + 20) {
-                  const morseTierF = mHitF ? evalMorseTier(-gx, -gy, -gz, fKey, true) : -1;
-                  drawList.push({ p, x: prF[0], y: prF[1], z: prF[2], sc: prF[3], isFocus: false, isFriedel: true, inRoi: inRoiF, mHit: mHitF, morseTier: morseTierF });
+              const inRoiF = isInsideRoiFast(-gx, -gy, -gz);
+              if (Boolean(mHitF) || allowOutsideRoi || inRoiF) {
+                emittedAny = true;
+                if (mHitF) emittedMorseKeys.add(fKey);
+                tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey);
+              }
+            }
+            if (emittedAny) emittedPeakSet.add(p);
+          };
+
+          if (hasOctree) {
+            const ord = lodInfo.order;
+            for (let r = 0; r < targetRoiCount; r++) {
+              emitPeakByIdx(ord[r], r < targetBgCount);
+            }
+            // Ensure active Ewald-horn peaks (stored at the front of the pool during virtual goniometer planning)
+            // and focused peaks are always included even when targetRoiCount < peaks.length
+            if (targetRoiCount < peaks.length) {
+              if (st.goniometerLocked === false) {
+                for (let i = 0; i < peaks.length; i++) {
+                  const p = peaks[i];
+                  if (!p || p._inEwaldHorn !== true) break;
+                  emitPeakByIdx(i, true);
                 }
               }
+              const focusCandidates = [st.selectedPeakObj, st.hoveredPeakObj];
+              for (let fc = 0; fc < focusCandidates.length; fc++) {
+                const fp = focusCandidates[fc];
+                if (!fp || !Array.isArray(fp.hkl) || fp.hkl.length !== 3) continue;
+                const matchP = getPeakForKey(`${fp.hkl[0]},${fp.hkl[1]},${fp.hkl[2]}`);
+                if (matchP && !emittedPeakSet.has(matchP)) {
+                  emittedPeakSet.add(matchP);
+                  const hk = matchP._hklKey || `${matchP.hkl[0]},${matchP.hkl[1]},${matchP.hkl[2]}`;
+                  const mHit = hasActiveMorse3D ? (activeMorseMap3D.get(hk) || null) : null;
+                  if (mHit) emittedMorseKeys.add(hk);
+                  const gx = ub[0][0] * matchP.hkl[0] + ub[0][1] * matchP.hkl[1] + ub[0][2] * matchP.hkl[2];
+                  const gy = ub[1][0] * matchP.hkl[0] + ub[1][1] * matchP.hkl[1] + ub[1][2] * matchP.hkl[2];
+                  const gz = ub[2][0] * matchP.hkl[0] + ub[2][1] * matchP.hkl[1] + ub[2][2] * matchP.hkl[2];
+                  tryPushSpot(matchP, gx, gy, gz, true, false, isInsideRoiFast(gx, gy, gz), mHit, hk);
+                }
+              }
+            }
+          } else {
+            for (let i = 0; i < peaks.length; i++) {
+              emitPeakByIdx(i, true);
             }
           }
         }
 
-        // O(|activeMorse|) inclusion for Peaks-OFF fast path AND for out-of-limits Morse peaks in All-Peaks
-        // (e.g. d < d_min or 2d <= lam_min) so all 3 Morse accessibility tiers remain visible side-by-side!
-        if (hasActiveMorse3D && (!showOrdinaryPeaks || st.wulffScope === "all_peaks")) {
-          const allowOutStubs = st.wulffScope === "all_peaks";
+        // O(|activeMorse|) inclusion for any active Morse peaks in the valid pool not yet emitted
+        // (covers both Peaks-OFF mode and high-rank Morse peaks when zoomed far out)
+        if (hasActiveMorse3D) {
           activeMorseMap3D.forEach((mHit, hk) => {
             if (emittedMorseKeys.has(hk)) return;
             let p = getPeakForKey(hk);
@@ -4966,27 +5020,19 @@ def get_nodal_surfaces_js() -> str:
               p = getPeakForKey(mHit.friedelKey);
               isFriedel = Boolean(p);
             }
-            if (!p && allowOutStubs) {
-              p = getOrCreateMorseStub(hk);
-              isFriedel = false;
-            }
             if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
             emittedMorseKeys.add(hk);
             const sgn = isFriedel ? -1.0 : 1.0;
             const gx = sgn * (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
             const gy = sgn * (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
             const gz = sgn * (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
-            const pr = projectPoint3D([gx, gy, gz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-            if (pr[4] && pr[0] >= -20 && pr[0] <= w + 20 && pr[1] >= -20 && pr[1] <= h + 20) {
-              const isFocus = !isFriedel && (deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj));
-              const inRoi = pointInsideLiveRoi([gx, gy, gz], liveRoi);
-              const morseTier = evalMorseTier(gx, gy, gz, hk, isFriedel);
-              drawList.push({ p, x: pr[0], y: pr[1], z: pr[2], sc: pr[3], isFocus, isFriedel, inRoi, mHit, morseTier });
-            }
+            const isFocus = !isFriedel && (deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj));
+            tryPushSpot(p, gx, gy, gz, isFocus, isFriedel, isInsideRoiFast(gx, gy, gz), mHit, hk);
           });
         }
+
         drawList.sort((a, b) => a.z - b.z);
-        const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(zoom, 0.32)));
+        const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(Math.max(0.25, zoom), 0.25)));
         for (let i = 0; i < drawList.length; i++) {
           const it = drawList[i];
           if (!it.isFriedel) {
@@ -5005,23 +5051,30 @@ def get_nodal_surfaces_js() -> str:
       const drawOutlineOnNormalSpots = (backSpotList.length + frontSpotList.length) <= 3200;
       function renderSpotBatch(spotBatch) {
         if (spotBatch.length === 0) return;
-        const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(zoom, 0.32)));
+        const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(Math.max(0.25, zoom), 0.25)));
         ctx.save();
         for (let i = 0; i < spotBatch.length; i++) {
           const it = spotBatch[i];
           const mHit = it.mHit;
-          const mTier = mHit ? (typeof it.morseTier === "number" && it.morseTier >= 0 ? it.morseTier : 1) : -1;
-          const outOfHorn = it.p && it.p._inEwaldHorn === false && mTier < 1;
+          const mInView = Boolean(mHit && it.morseInView);
+          const outOfHorn = it.p && it.p._inEwaldHorn === false && !mHit;
           const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
           const rad = it.isFocus
             ? rBase + 2.4
-            : (mTier === 2
-                ? rBase * 1.15
-                : (it.isFriedel ? rBase * 0.78 : (outOfHorn ? rBase * 0.76 : rBase)));
-          const col = deps.getWulffPeakColor(it.p);
+            : (mInView
+                ? rBase * 1.32
+                : (mHit ? rBase * 1.06 : (it.isFriedel ? rBase * 0.78 : (outOfHorn ? rBase * 0.76 : rBase))));
+          const isPosRe = mHit ? (mHit.morse.re_val >= 0.0) : true;
+          // Morse peaks currently on detector panels highlight directly by color:
+          // bright yellow (#fde047) for Re >= 0, bright purple (#e879f9) for Re < 0 (no 45° square, no green circle).
+          const col = mInView
+            ? (isPosRe ? "#fde047" : "#e879f9")
+            : deps.getWulffPeakColor(it.p);
           if (mHit) {
-            const signCol = mHit.morse.re_val >= 0.0 ? "#f59e0b" : "#c084fc";
-            // Cyan/blue 3D tether from true Morse extremum G* to matched Bragg reflection G_hkl
+            const ringCol = mInView
+              ? (isPosRe ? "#fef08a" : "#f0abfc")
+              : (isPosRe ? "#b45309" : "#7c3aed");
+            // 3D tether from true Morse extremum G* to matched Bragg reflection G_hkl
             if (Array.isArray(mHit.morse.hkl_cont) && mHit.morse.hkl_cont.length === 3) {
               const hc = mHit.morse.hkl_cont;
               const gsx = ub[0][0] * hc[0] + ub[0][1] * hc[1] + ub[0][2] * hc[2];
@@ -5032,90 +5085,26 @@ def get_nodal_surfaces_js() -> str:
                 ctx.beginPath();
                 ctx.moveTo(prStar[0], prStar[1]);
                 ctx.lineTo(it.x, it.y);
-                ctx.setLineDash(mTier === 0 ? [2.5, 2.5] : []);
-                ctx.globalAlpha = mTier === 0 ? 0.44 : (mTier === 2 ? 0.96 : 0.86);
+                ctx.globalAlpha = mInView ? 0.96 : 0.78;
                 ctx.strokeStyle = "rgba(7, 9, 19, 0.88)";
-                ctx.lineWidth = isExp ? 2.8 : 2.2;
+                ctx.lineWidth = isExp ? 2.6 : 2.1;
                 ctx.stroke();
-                ctx.strokeStyle = mTier === 2 ? "#4ade80" : "#00e5ff";
-                ctx.lineWidth = isExp ? 1.4 : 1.1;
+                ctx.strokeStyle = mInView ? col : "#00e5ff";
+                ctx.lineWidth = isExp ? 1.35 : 1.05;
                 ctx.stroke();
-                ctx.setLineDash([]);
               }
             }
 
-            if (mTier === 2) {
-              // Tier 2 (CURRENTLY IN VIEW on detector): glowing Emerald-Lime bullseye + cardinal lock crosshair ticks ⊕
-              const rLock = rad + (isExp ? 5.2 : 4.2);
-              const tickLen = isExp ? 3.2 : 2.4;
-              ctx.beginPath();
-              ctx.arc(it.x, it.y, rLock, 0, Math.PI * 2);
-              ctx.fillStyle = "rgba(74, 222, 128, 0.18)";
-              ctx.globalAlpha = 1.0;
-              ctx.fill();
-              ctx.strokeStyle = "rgba(7, 9, 19, 0.92)";
-              ctx.lineWidth = isExp ? 3.4 : 2.8;
-              ctx.stroke();
-              ctx.strokeStyle = "#4ade80";
-              ctx.lineWidth = isExp ? 1.85 : 1.5;
-              ctx.stroke();
-
-              ctx.beginPath();
-              ctx.moveTo(it.x, it.y - rLock - tickLen); ctx.lineTo(it.x, it.y - rLock + 0.6);
-              ctx.moveTo(it.x, it.y + rLock - 0.6); ctx.lineTo(it.x, it.y + rLock + tickLen);
-              ctx.moveTo(it.x - rLock - tickLen, it.y); ctx.lineTo(it.x - rLock + 0.6, it.y);
-              ctx.moveTo(it.x + rLock - 0.6, it.y); ctx.lineTo(it.x + rLock + tickLen, it.y);
-              ctx.strokeStyle = "rgba(7, 9, 19, 0.92)";
-              ctx.lineWidth = isExp ? 2.8 : 2.2;
-              ctx.stroke();
-              ctx.strokeStyle = "#bbf7d0";
-              ctx.lineWidth = isExp ? 1.4 : 1.15;
-              ctx.stroke();
-
-              ctx.beginPath();
-              ctx.arc(it.x, it.y, rad + 2.0, 0, Math.PI * 2);
-              ctx.strokeStyle = signCol;
-              ctx.globalAlpha = 0.98;
-              ctx.lineWidth = isExp ? 1.7 : 1.35;
-              ctx.stroke();
-            } else if (mTier === 1) {
-              // Tier 1 (REACHABLE via goniometer rotation within λ & d_min): crisp Sky-Cyan diamond reticle ◇ + solid sign ring
-              const rDia = rad + (isExp ? 6.0 : 4.8);
-              ctx.beginPath();
-              ctx.moveTo(it.x, it.y - rDia);
-              ctx.lineTo(it.x + rDia, it.y);
-              ctx.lineTo(it.x, it.y + rDia);
-              ctx.lineTo(it.x - rDia, it.y);
-              ctx.closePath();
-              ctx.globalAlpha = 0.95;
-              ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-              ctx.lineWidth = isExp ? 3.1 : 2.5;
-              ctx.stroke();
-              ctx.strokeStyle = "#38bdf8";
-              ctx.lineWidth = isExp ? 1.6 : 1.3;
-              ctx.stroke();
-
-              ctx.beginPath();
-              ctx.arc(it.x, it.y, rad + 2.1, 0, Math.PI * 2);
-              ctx.strokeStyle = signCol;
-              ctx.globalAlpha = 0.92;
-              ctx.lineWidth = isExp ? 1.65 : 1.3;
-              ctx.stroke();
-            } else {
-              // Tier 0 (OUTSIDE λ / d_min limits or goniometer blind zone): muted dashed Gold/Violet base ring
-              ctx.beginPath();
-              ctx.arc(it.x, it.y, rad + 2.4, 0, Math.PI * 2);
-              ctx.setLineDash([2.5, 2.5]);
-              ctx.strokeStyle = signCol;
-              ctx.globalAlpha = 0.50;
-              ctx.lineWidth = isExp ? 1.5 : 1.2;
-              ctx.stroke();
-              ctx.setLineDash([]);
-            }
+            ctx.beginPath();
+            ctx.arc(it.x, it.y, rad + (mInView ? 1.8 : 1.9), 0, Math.PI * 2);
+            ctx.strokeStyle = ringCol;
+            ctx.globalAlpha = mInView ? 0.98 : 0.76;
+            ctx.lineWidth = isExp ? (mInView ? 1.8 : 1.35) : (mInView ? 1.45 : 1.1);
+            ctx.stroke();
           }
           const depth01 = Math.max(0.0, Math.min(1.0, 0.5 + 0.5 * (it.z / camParams.zSpan)));
           const baseAlpha = mHit
-            ? (mTier === 2 ? 1.0 : (mTier === 1 ? 0.90 : 0.45))
+            ? (mInView ? 1.0 : 0.84)
             : (it.inRoi ? 0.90 : (0.50 + 0.34 * depth01));
           const normalAlpha = outOfHorn ? baseAlpha * 0.28 : baseAlpha;
           ctx.beginPath();
@@ -5124,10 +5113,10 @@ def get_nodal_surfaces_js() -> str:
           ctx.globalAlpha = it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha);
           ctx.fill();
           if (it.isFocus || mHit || (!outOfHorn && st.goniometerLocked === false) || drawOutlineOnNormalSpots) {
-            ctx.lineWidth = it.isFocus ? 1.8 : (outOfHorn ? 0.55 : 0.75);
+            ctx.lineWidth = it.isFocus ? 1.8 : (mInView ? 1.1 : (outOfHorn ? 0.55 : 0.75));
             ctx.strokeStyle = it.isFocus
               ? "#ffffff"
-              : (!outOfHorn && st.goniometerLocked === false ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.82)");
+              : (!outOfHorn && st.goniometerLocked === false && !mHit ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.85)");
             ctx.stroke();
           }
           if (it.isFocus && Array.isArray(it.p.hkl)) {
@@ -5316,18 +5305,13 @@ def get_nodal_surfaces_js() -> str:
         if (st.showPhaseVortices) pills.push({ txt: `1D Vortices (${nVor} in ROI)`, col: "#fde047" });
         if (st.showMorseCapsules) {
           const mahalTxt = Number(st.morseMahalSigma ?? 1.0).toFixed(2).replace(/0$/, "");
+          const inViewNote = lastMorse3DSummary.total > 0
+            ? ` • ${lastMorse3DSummary.inView}/${lastMorse3DSummary.total} in view`
+            : "";
           pills.push({
-            txt: `Morse ∇Re=0 (${antinodeStats.activeMorseCount} ellipsoids • dM≤${mahalTxt}σ)`,
-            col: "#e879f9",
+            txt: `Morse ∇Re=0 (${antinodeStats.activeMorseCount} ellipsoids • dM≤${mahalTxt}σ${inViewNote})`,
+            col: lastMorse3DSummary.inView > 0 ? "#fde047" : "#e879f9",
           });
-          const totMorsePk = lastMorse3DSummary.inView + lastMorse3DSummary.reachable + lastMorse3DSummary.outOfLimits;
-          if (totMorsePk > 0) {
-            const outTag = lastMorse3DSummary.outOfLimits > 0 ? ` • ◌ ${lastMorse3DSummary.outOfLimits} out` : "";
-            pills.push({
-              txt: `Morse Peaks: ⊕ ${lastMorse3DSummary.inView} in view • ◇ ${lastMorse3DSummary.reachable} rotatable${outTag}`,
-              col: lastMorse3DSummary.inView > 0 ? "#4ade80" : "#38bdf8",
-            });
-          }
         }
         if (brickFetchInProgress) pills.push({ txt: "Streaming 3D brick…", col: "#94a3b8" });
       } else {

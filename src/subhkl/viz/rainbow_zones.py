@@ -14600,7 +14600,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function getFullSpherePoolDminFloor() {{
     const ub = getActiveUbMatrix();
-    const vol = computeUnitCellVolumeAng3(DATA.cell, ub);
+    const vol = computeUnitCellVolumeAng3(DATA.unit_cell || DATA.cell, ub);
     const mLat = getLatticeCenteringMult();
     const rawFloor = Math.cbrt((4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * MAX_DYNAMIC_LATTICE_POINTS));
     const rounded = Math.ceil(rawFloor * 100.0 - 1e-9) / 100.0;
@@ -17064,88 +17064,239 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return _ewaldHornsCacheVal;
   }}
 
+  function _decorateSyntheticRecipPeak(pObj, hkStr, orbitId) {{
+    if (!_baselineMeasCache) return pObj;
+    const measSnap = _baselineMeasCache.byHkl.get(hkStr) || _baselineMeasCache.byOrbit.get(orbitId) || null;
+    if (measSnap) {{
+      Object.assign(pObj, measSnap);
+    }}
+    const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
+                 (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
+                 null;
+    if (Array.isArray(fHit) && fHit.length >= 4) {{
+      pObj.mtz_f = Number(fHit[0]);
+      if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
+        pObj.mtz_sigf = Number(fHit[1]);
+      }}
+      pObj.mtz_fsigf = Number(fHit[2]);
+      pObj.mtz_i_norm = Number(fHit[3]);
+    }}
+    const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
+                   (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
+                   null;
+    if (Array.isArray(mtzHit) && mtzHit.length >= 2) {{
+      const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
+      pObj.mtz_i = ivM;
+      pObj.mtz_sigi = Number(mtzHit[1]);
+      pObj.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pObj.mtz_fsigf === "number")
+        ? pObj.mtz_fsigf
+        : Number((ivM / svM).toFixed(3));
+    }}
+    const refHit = (_baselineMeasCache.refMtzIExactLookup && _baselineMeasCache.refMtzIExactLookup[hkStr]) ||
+                   (_baselineMeasCache.refMtzIAsuLookup && _baselineMeasCache.refMtzIAsuLookup[orbitId]) ||
+                   null;
+    if (refHit !== null && refHit !== undefined) {{
+      const rv = Array.isArray(refHit) ? Number(refHit[0]) : Number(refHit);
+      if (Number.isFinite(rv)) pObj.ref_mtz_i = rv;
+    }}
+    return pObj;
+  }}
+
+  // Direct hash-stratified full-sphere sampler when N_sphere > MAX_DYNAMIC_LATTICE_POINTS (dCutEff < poolFloor)
+  // so huge unit cells / high-res d_min still populate the ENTIRE 1/d_min sphere out to the detector wireframe!
+  function _sampleDirectReciprocalSphere(ub, dCutEff, lamMin, lamMax, maxCount) {{
+    if (!ub) return [];
+    const qMax = 1.0 / Math.max(dCutEff, 0.25);
+    const qMax2 = qMax * qMax;
+    const invUb = mat3Inv(ub);
+    if (!invUb) return [];
+    const vol = computeUnitCellVolumeAng3(DATA.unit_cell || DATA.cell, ub);
+    const mLat = getLatticeCenteringMult();
+    const nEst = (4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * Math.pow(Math.max(dCutEff, 0.25), 3));
+    const latStep = nEst > 12000000 ? Math.max(1, Math.floor(Math.cbrt(nEst / 10000000.0))) : 1;
+    const effScanned = nEst / (latStep * latStep * latStep);
+    const keepProb = Math.min(1.0, (maxCount * 1.08) / Math.max(1.0, effScanned));
+    const keepThresh = keepProb >= 0.999999 ? 0xffffffff : Math.max(1, Math.floor(keepProb * 4294967295));
+
+    const aLen = Math.max(1.0, Math.hypot(invUb[0][0], invUb[0][1], invUb[0][2]));
+    const bLen = Math.max(1.0, Math.hypot(invUb[1][0], invUb[1][1], invUb[1][2]));
+    const b1x = ub[0][0], b1y = ub[1][0], b1z = ub[2][0];
+    const b2x = ub[0][1], b2y = ub[1][1], b2z = ub[2][1];
+    const b3x = ub[0][2], b3y = ub[1][2], b3z = ub[2][2];
+    const cStar2 = Math.max(1e-10, b3x * b3x + b3y * b3y + b3z * b3z);
+    const hLim = Math.min(2048, Math.ceil(aLen * qMax));
+    const kLim = Math.min(2048, Math.ceil(bLen * qMax));
+    const sgHelper = buildClientSpaceGroupHelper();
+    const hasMorseLookup = Boolean(
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
+      nodalCtrl.hasPhases()
+    );
+
+    const arr = [];
+    const seen = new Set();
+    const pushHkl = (h, k, l) => {{
+      const gx = h * b1x + k * b2x + l * b3x;
+      const gy = h * b1y + k * b2y + l * b3y;
+      const gz = h * b1z + k * b2z + l * b3z;
+      const g2 = gx * gx + gy * gy + gz * gz;
+      if (g2 <= 1e-12 || g2 > qMax2 * 1.000002) return;
+      const gn = Math.sqrt(g2);
+      const dVal = 1.0 / gn;
+      if (2.0 * dVal <= lamMin + 1e-6) return;
+      if (sgHelper.isAbsent(h, k, l)) return;
+      const hkStr = `${{h}},${{k}},${{l}}`;
+      if (seen.has(hkStr)) return;
+      seen.add(hkStr);
+      const [ah, ak, al, asuFr, asuBij, orbCol] = sgHelper.toAsu(h, k, l);
+      const orbitId = `${{ah}},${{ak}},${{al}}`;
+      const lamUpper = Math.min(lamMax, 2.0 * dVal);
+      const repWl = 0.5 * (lamMin + Math.max(lamMin, lamUpper));
+      const pObj = {{
+        id: -(arr.length + 1),
+        hkl: [h, k, l],
+        _hklKey: hkStr,
+        _friedelKey: `${{-h}},${{-k}},${{-l}}`,
+        asu_hkl: [ah, ak, al],
+        asu_orbit_id: orbitId,
+        asu_friedel: Boolean(asuFr),
+        asu_bijvoet_parity: Number(asuBij),
+        orbit_color_idx: Number(orbCol),
+        harmonic_order: gcd3Int(Math.abs(h), Math.abs(k), Math.abs(l)),
+        d_spacing: Number(dVal.toFixed(4)),
+        wavelength: Number(repWl.toFixed(4)),
+        intensity: 1.0,
+        sigma: 1.0,
+        indexed: true,
+        peak_source: "predicted",
+        q_hat: [gx / gn, gy / gn, gz / gn],
+        shape_kind: "circle",
+      }};
+      arr.push(_decorateSyntheticRecipPeak(pObj, hkStr, orbitId));
+    }};
+
+    // Always retain Morse extremum reflections within limits first
+    if (hasMorseLookup && typeof nodalCtrl.getAllDetectorMorseHkls === "function") {{
+      const mHkls = nodalCtrl.getAllDetectorMorseHkls() || [];
+      for (let i = 0; i < mHkls.length; i++) {{
+        const mh = mHkls[i];
+        if (Array.isArray(mh) && mh.length === 3) {{
+          pushHkl(mh[0] | 0, mh[1] | 0, mh[2] | 0);
+        }}
+      }}
+    }}
+
+    const hStart = -Math.floor(hLim / latStep) * latStep;
+    const kStart = -Math.floor(kLim / latStep) * latStep;
+    for (let h = hStart; h <= hLim; h += latStep) {{
+      const hbx = h * b1x, hby = h * b1y, hbz = h * b1z;
+      const hh = Math.imul(h, 73856093);
+      for (let k = kStart; k <= kLim; k += latStep) {{
+        const px = hbx + k * b2x;
+        const py = hby + k * b2y;
+        const pz = hbz + k * b2z;
+        const pDotB3 = px * b3x + py * b3y + pz * b3z;
+        const p2 = px * px + py * py + pz * pz;
+        const disc = pDotB3 * pDotB3 - cStar2 * (p2 - qMax2);
+        if (disc < 0) continue;
+        const sq = Math.sqrt(disc);
+        let lLo = Math.max(-4096, Math.ceil((-pDotB3 - sq) / cStar2 - 1e-7));
+        const lHi = Math.min(4096, Math.floor((-pDotB3 + sq) / cStar2 + 1e-7));
+        if (latStep > 1) {{
+          const rem = ((lLo % latStep) + latStep) % latStep;
+          if (rem !== 0) lLo += (latStep - rem);
+        }}
+        const hhk = hh ^ Math.imul(k, 19349663);
+        for (let l = lLo; l <= lHi; l += latStep) {{
+          if (h === 0 && k === 0 && l === 0) continue;
+          if (keepThresh < 0xffffffff) {{
+            let hv = (hhk ^ Math.imul(l, 83492791)) >>> 0;
+            hv = Math.imul(hv ^ (hv >>> 16), 0x45d9f3b) >>> 0;
+            hv = (hv ^ (hv >>> 16)) >>> 0;
+            if (hv > keepThresh) continue;
+          }}
+          pushHkl(h, k, l);
+          if (arr.length >= maxCount) break;
+        }}
+        if (arr.length >= maxCount) break;
+      }}
+      if (arr.length >= maxCount) break;
+    }}
+    arr.sort((a, b) => b.d_spacing - a.d_spacing);
+    return arr;
+  }}
+
   // Build full-sphere crystal lattice reflection pool during Virtual Goniometer planning so
   // reflections outside the stationary Ewald horns visibly rotate into and through the horns!
   function getPlanningCrystalPool() {{
     const ub = getActiveUbMatrix();
     if (!ub) return null;
+    const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
+    const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
+    if (lamMin >= lamMax - 1e-6) return [];
     const dFloor = getDynamicDminFloor();
-    const dMinEff = Math.max(dFloor, Number(state.dMin) || dFloor);
+    const dMinReq = Math.max(dFloor, Number(state.dMin) || dFloor);
+    const dMinEff = Math.max(dMinReq, 0.5 * lamMin + 1e-5);
     const pool = ensureDynamicHklPool(dMinEff);
-    if (!pool) return null;
-    const nActive = countPoolPrefixForDMin(pool, dMinEff);
-    if (nActive <= 0) return null;
     const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
     const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}`;
-    const baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
-    if (_planningPoolCacheSig !== baseSig) {{
-      const maxPoolSpots = 2400;
-      const stride = nActive > maxPoolSpots ? (nActive / maxPoolSpots) : 1.0;
-      const count = Math.min(nActive, maxPoolSpots);
-      const arr = [];
-      const {{
-        hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
-        asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
-      }} = pool;
-      for (let k = 0; k < count; k++) {{
-        const idx = stride > 1.0 ? Math.min(nActive - 1, Math.floor(k * stride)) : k;
-        const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
-        const dVal = dArr[idx];
-        const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
-        const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
-        const qHat = [g0 / gn, g1 / gn, g2 / gn];
-        const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
-        const orbitId = `${{ah}},${{ak}},${{al}}`;
-        const hkStr = `${{h}},${{kk}},${{l}}`;
-        const pObj = {{
-          id: -(idx + 1),
-          hkl: [h, kk, l],
-          _hklKey: hkStr,
-          _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
-          asu_hkl: [ah, ak, al],
-          asu_orbit_id: orbitId,
-          asu_friedel: Boolean(asuFrArr[idx]),
-          asu_bijvoet_parity: Number(asuBijArr[idx]),
-          orbit_color_idx: Number(orbColArr[idx]),
-          harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
-          d_spacing: Number(dVal.toFixed(4)),
-          wavelength: 0.5 * ((Number(state.lamMin) || 1.5) + (Number(state.lamMax) || 3.5)),
-          intensity: 1.0,
-          sigma: 1.0,
-          indexed: true,
-          peak_source: "predicted",
-          q_hat: qHat,
-          shape_kind: "circle",
-          _inEwaldHorn: false,
-        }};
-        if (_baselineMeasCache) {{
-          const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
-                       (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
-                       null;
-          if (Array.isArray(fHit) && fHit.length >= 4) {{
-            pObj.mtz_f = Number(fHit[0]);
-            if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
-              pObj.mtz_sigf = Number(fHit[1]);
-            }}
-            pObj.mtz_fsigf = Number(fHit[2]);
-            pObj.mtz_i_norm = Number(fHit[3]);
-          }}
-          const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
-                         (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
-                         null;
-          if (Array.isArray(mtzHit) && mtzHit.length >= 2) {{
-            const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
-            pObj.mtz_i = ivM;
-            pObj.mtz_sigi = Number(mtzHit[1]);
-            pObj.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pObj.mtz_fsigf === "number")
-              ? pObj.mtz_fsigf
-              : Number((ivM / svM).toFixed(3));
-          }}
-        }}
-        arr.push(pObj);
+    const maxPoolSpots = 24000;
+    if (!pool) {{
+      const directSig = `direct|${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{mtzSig}}`;
+      if (_planningPoolCacheSig !== directSig) {{
+        _planningPoolCacheSig = directSig;
+        _planningPoolCacheArr = _sampleDirectReciprocalSphere(ub, dMinEff, lamMin, lamMax, maxPoolSpots);
       }}
-      _planningPoolCacheSig = baseSig;
-      _planningPoolCacheArr = arr;
+    }} else {{
+      const nActive = countPoolPrefixForDMin(pool, dMinEff);
+      if (nActive <= 0) return null;
+      const baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
+      if (_planningPoolCacheSig !== baseSig) {{
+        const stride = nActive > maxPoolSpots ? (nActive / maxPoolSpots) : 1.0;
+        const count = Math.min(nActive, maxPoolSpots);
+        const arr = [];
+        const {{
+          hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
+          asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
+        }} = pool;
+        for (let k = 0; k < count; k++) {{
+          const idx = stride > 1.0 ? Math.min(nActive - 1, Math.floor(k * stride)) : k;
+          const dVal = dArr[idx];
+          if (2.0 * dVal <= lamMin + 1e-6) continue;
+          const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
+          const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
+          const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
+          const qHat = [g0 / gn, g1 / gn, g2 / gn];
+          const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
+          const orbitId = `${{ah}},${{ak}},${{al}}`;
+          const hkStr = `${{h}},${{kk}},${{l}}`;
+          const pObj = {{
+            id: -(idx + 1),
+            hkl: [h, kk, l],
+            _hklKey: hkStr,
+            _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
+            asu_hkl: [ah, ak, al],
+            asu_orbit_id: orbitId,
+            asu_friedel: Boolean(asuFrArr[idx]),
+            asu_bijvoet_parity: Number(asuBijArr[idx]),
+            orbit_color_idx: Number(orbColArr[idx]),
+            harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
+            d_spacing: Number(dVal.toFixed(4)),
+            wavelength: 0.5 * (lamMin + Math.max(lamMin, Math.min(lamMax, 2.0 * dVal))),
+            intensity: 1.0,
+            sigma: 1.0,
+            indexed: true,
+            peak_source: "predicted",
+            q_hat: qHat,
+            shape_kind: "circle",
+            _inEwaldHorn: false,
+          }};
+          arr.push(_decorateSyntheticRecipPeak(pObj, hkStr, orbitId));
+        }}
+        _planningPoolCacheSig = baseSig;
+        _planningPoolCacheArr = arr;
+      }}
     }}
 
     // Overlay live in-horn PEAKS so active reflections carry exact detector bank/x/y/wavelength and light up!
@@ -17187,12 +17338,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
 
     const ub = getActiveUbMatrix();
-    const dFloor = getDynamicDminFloor();
-    const dCutEff = Math.max(dFloor, dCutReq);
-    const pool = ub ? ensureDynamicHklPool(dCutEff) : null;
-
-    if (!pool) {{
-      // Fallback when UB / dynamic pool is unavailable (e.g. minimal payloads): deduplicate SAMPLE_PEAKS + PEAKS
+    if (!ub) {{
+      // Fallback when UB is unavailable (e.g. minimal payloads): deduplicate SAMPLE_PEAKS + PEAKS
       const fbMap = new Map();
       const ingestFb = (arr, isInHorn) => {{
         if (!Array.isArray(arr)) return;
@@ -17213,129 +17360,109 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       return Array.from(fbMap.values());
     }}
 
-    const nActive = countPoolPrefixForDMin(pool, dCutEff);
-    if (nActive <= 0) return [];
+    const dFloor = getDynamicDminFloor();
+    const dCutEff = Math.max(dFloor, dCutReq);
+    const pool = ensureDynamicHklPool(dCutEff);
     const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
     const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}|${{DATA.mtz_is_signed_i ? 1 : 0}}`;
     const nodalSeq = (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.getDataSeq === "function")
       ? nodalCtrl.getDataSeq()
       : 0;
-    const baseSig = `${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}|${{nodalSeq}}`;
-    if (_allPeaksPoolCacheSig !== baseSig) {{
-      const maxAllPeaks = 60000;
-      const stride = nActive > maxAllPeaks ? (nActive / maxAllPeaks) : 1.0;
-      const hasMorseLookup = Boolean(
-        typeof nodalCtrl !== "undefined" &&
-        nodalCtrl &&
-        typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
-        nodalCtrl.hasPhases()
-      );
-      const {{
-        hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
-        asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
-      }} = pool;
+    const maxAllPeaks = 60000;
 
-      const selectedIndices = [];
-      if (stride <= 1.0) {{
-        for (let idx = 0; idx < nActive; idx++) {{
-          if (2.0 * dArr[idx] > lamMin + 1e-6) selectedIndices.push(idx);
-        }}
-      }} else {{
-        const usedIdx = new Uint8Array(nActive);
-        if (hasMorseLookup) {{
+    let baseSig = "";
+    if (!pool) {{
+      // Large unit cell / high-resolution sphere (> 2M lattice points): sample uniformly across the ENTIRE 1/dCutEff sphere!
+      baseSig = `direct|${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{mtzSig}}|${{nodalSeq}}`;
+      if (_allPeaksPoolCacheSig !== baseSig) {{
+        _allPeaksPoolCacheSig = baseSig;
+        _allPeaksPoolCacheArr = _sampleDirectReciprocalSphere(ub, dCutEff, lamMin, lamMax, maxAllPeaks);
+        _allPeaksMergedSig = "";
+      }}
+    }} else {{
+      const nActive = countPoolPrefixForDMin(pool, dCutEff);
+      if (nActive <= 0) return [];
+      baseSig = `${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}|${{nodalSeq}}`;
+      if (_allPeaksPoolCacheSig !== baseSig) {{
+        const stride = nActive > maxAllPeaks ? (nActive / maxAllPeaks) : 1.0;
+        const hasMorseLookup = Boolean(
+          typeof nodalCtrl !== "undefined" &&
+          nodalCtrl &&
+          typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
+          nodalCtrl.hasPhases()
+        );
+        const {{
+          hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
+          asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
+        }} = pool;
+
+        const selectedIndices = [];
+        if (stride <= 1.0) {{
           for (let idx = 0; idx < nActive; idx++) {{
-            if (2.0 * dArr[idx] <= lamMin + 1e-6) continue;
-            const hkStrM = `${{hArr[idx]}},${{kArr[idx]}},${{lArr[idx]}}`;
-            if (nodalCtrl.hasAnyMorseCandidate(hkStrM)) {{
+            if (2.0 * dArr[idx] > lamMin + 1e-6) selectedIndices.push(idx);
+          }}
+        }} else {{
+          const usedIdx = new Uint8Array(nActive);
+          if (hasMorseLookup) {{
+            for (let idx = 0; idx < nActive; idx++) {{
+              if (2.0 * dArr[idx] <= lamMin + 1e-6) continue;
+              const hkStrM = `${{hArr[idx]}},${{kArr[idx]}},${{lArr[idx]}}`;
+              if (nodalCtrl.hasAnyMorseCandidate(hkStrM)) {{
+                usedIdx[idx] = 1;
+                selectedIndices.push(idx);
+              }}
+            }}
+          }}
+          const targetRem = Math.max(0, maxAllPeaks - selectedIndices.length);
+          const remStride = nActive / Math.max(1, targetRem);
+          for (let s = 0; s < targetRem; s++) {{
+            const idx = Math.min(nActive - 1, Math.floor(s * remStride));
+            if (!usedIdx[idx] && 2.0 * dArr[idx] > lamMin + 1e-6) {{
               usedIdx[idx] = 1;
               selectedIndices.push(idx);
             }}
           }}
         }}
-        const targetRem = Math.max(0, maxAllPeaks - selectedIndices.length);
-        const remStride = nActive / Math.max(1, targetRem);
-        for (let s = 0; s < targetRem; s++) {{
-          const idx = Math.min(nActive - 1, Math.floor(s * remStride));
-          if (!usedIdx[idx] && 2.0 * dArr[idx] > lamMin + 1e-6) {{
-            usedIdx[idx] = 1;
-            selectedIndices.push(idx);
-          }}
-        }}
-      }}
 
-      const arr = [];
-      for (let m = 0; m < selectedIndices.length; m++) {{
-        const idx = selectedIndices[m];
-        const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
-        const dVal = dArr[idx];
-        const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
-        const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
-        const qHat = [g0 / gn, g1 / gn, g2 / gn];
-        const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
-        const orbitId = `${{ah}},${{ak}},${{al}}`;
-        const hkStr = `${{h}},${{kk}},${{l}}`;
-        const lamUpper = Math.min(lamMax, 2.0 * dVal);
-        const repWl = 0.5 * (lamMin + Math.max(lamMin, lamUpper));
-        const pObj = {{
-          id: -(idx + 1),
-          hkl: [h, kk, l],
-          _hklKey: hkStr,
-          _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
-          asu_hkl: [ah, ak, al],
-          asu_orbit_id: orbitId,
-          asu_friedel: Boolean(asuFrArr[idx]),
-          asu_bijvoet_parity: Number(asuBijArr[idx]),
-          orbit_color_idx: Number(orbColArr[idx]),
-          harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
-          d_spacing: Number(dVal.toFixed(4)),
-          wavelength: Number(repWl.toFixed(4)),
-          intensity: 1.0,
-          sigma: 1.0,
-          indexed: true,
-          peak_source: "predicted",
-          q_hat: qHat,
-          shape_kind: "circle",
-        }};
-        if (_baselineMeasCache) {{
-          const measSnap = _baselineMeasCache.byHkl.get(hkStr) || _baselineMeasCache.byOrbit.get(orbitId) || null;
-          if (measSnap) {{
-            Object.assign(pObj, measSnap);
-          }}
-          const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
-                       (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
-                       null;
-          if (Array.isArray(fHit) && fHit.length >= 4) {{
-            pObj.mtz_f = Number(fHit[0]);
-            if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
-              pObj.mtz_sigf = Number(fHit[1]);
-            }}
-            pObj.mtz_fsigf = Number(fHit[2]);
-            pObj.mtz_i_norm = Number(fHit[3]);
-          }}
-          const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
-                         (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
-                         null;
-          if (Array.isArray(mtzHit) && mtzHit.length >= 2) {{
-            const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
-            pObj.mtz_i = ivM;
-            pObj.mtz_sigi = Number(mtzHit[1]);
-            pObj.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pObj.mtz_fsigf === "number")
-              ? pObj.mtz_fsigf
-              : Number((ivM / svM).toFixed(3));
-          }}
-          const refHit = (_baselineMeasCache.refMtzIExactLookup && _baselineMeasCache.refMtzIExactLookup[hkStr]) ||
-                         (_baselineMeasCache.refMtzIAsuLookup && _baselineMeasCache.refMtzIAsuLookup[orbitId]) ||
-                         null;
-          if (refHit !== null && refHit !== undefined) {{
-            const rv = Array.isArray(refHit) ? Number(refHit[0]) : Number(refHit);
-            if (Number.isFinite(rv)) pObj.ref_mtz_i = rv;
-          }}
+        const arr = [];
+        for (let m = 0; m < selectedIndices.length; m++) {{
+          const idx = selectedIndices[m];
+          const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
+          const dVal = dArr[idx];
+          const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
+          const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
+          const qHat = [g0 / gn, g1 / gn, g2 / gn];
+          const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
+          const orbitId = `${{ah}},${{ak}},${{al}}`;
+          const hkStr = `${{h}},${{kk}},${{l}}`;
+          const lamUpper = Math.min(lamMax, 2.0 * dVal);
+          const repWl = 0.5 * (lamMin + Math.max(lamMin, lamUpper));
+          const pObj = {{
+            id: -(idx + 1),
+            hkl: [h, kk, l],
+            _hklKey: hkStr,
+            _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
+            asu_hkl: [ah, ak, al],
+            asu_orbit_id: orbitId,
+            asu_friedel: Boolean(asuFrArr[idx]),
+            asu_bijvoet_parity: Number(asuBijArr[idx]),
+            orbit_color_idx: Number(orbColArr[idx]),
+            harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
+            d_spacing: Number(dVal.toFixed(4)),
+            wavelength: Number(repWl.toFixed(4)),
+            intensity: 1.0,
+            sigma: 1.0,
+            indexed: true,
+            peak_source: "predicted",
+            q_hat: qHat,
+            shape_kind: "circle",
+          }};
+          arr.push(_decorateSyntheticRecipPeak(pObj, hkStr, orbitId));
         }}
-        arr.push(pObj);
+        _allPeaksPoolCacheSig = baseSig;
+        _allPeaksPoolCacheArr = arr;
+        _allPeaksMergedSig = "";
       }}
-      _allPeaksPoolCacheSig = baseSig;
-      _allPeaksPoolCacheArr = arr;
-      _allPeaksMergedSig = "";
     }}
 
     const firstPkId = PEAKS.length > 0 && PEAKS[0] ? PEAKS[0].id : "";
@@ -26523,7 +26650,185 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _wulffPoolCache.indexByHklKey = indexByHklKey;
     _wulffPoolCache.observedHklSet = observedHklSet;
     _wulffPoolCache.sortedD = sortedD;
+    _wulffPoolCache.recip3dLod = null;
     return _wulffPoolCache;
+  }}
+
+  // Build a crystal-frame 3D spatial octree LOD permutation over [-gMax, +gMax]^3 so any prefix
+  // order[0 .. K-1] uniformly spans the ENTIRE accessible reciprocal-space sphere out to the detector
+  // wireframe (min(1/d_min, 2/lam_min)), with zero rotation/pan popping and strict zoom-in refinement.
+  function buildRecip3DSpatialLod(uniquePeaks, ub) {{
+    const n = Array.isArray(uniquePeaks) ? uniquePeaks.length : 0;
+    if (n === 0 || !ub) {{
+      return {{ order: new Int32Array(0), gx: new Float32Array(0), gy: new Float32Array(0), gz: new Float32Array(0), maxGMag: 0.0 }};
+    }}
+    const gx = new Float32Array(n);
+    const gy = new Float32Array(n);
+    const gz = new Float32Array(n);
+    const prio = new Float64Array(n);
+    const hasMorse = Boolean(
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      typeof nodalCtrl.hasAnyMorseCandidate === "function" &&
+      nodalCtrl.hasPhases()
+    );
+    const b00 = ub[0][0], b01 = ub[0][1], b02 = ub[0][2];
+    const b10 = ub[1][0], b11 = ub[1][1], b12 = ub[1][2];
+    const b20 = ub[2][0], b21 = ub[2][1], b22 = ub[2][2];
+    let maxGMag = 0.0;
+    for (let i = 0; i < n; i++) {{
+      const p = uniquePeaks[i];
+      if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      const h = p.hkl[0], k = p.hkl[1], l = p.hkl[2];
+      const x = b00 * h + b01 * k + b02 * l;
+      const y = b10 * h + b11 * k + b12 * l;
+      const z = b20 * h + b21 * k + b22 * l;
+      gx[i] = x;
+      gy[i] = y;
+      gz[i] = z;
+      const gMag = Math.hypot(x, y, z);
+      if (gMag > maxGMag) maxGMag = gMag;
+      const hk = p._hklKey || `${{h}},${{k}},${{l}}`;
+      const isM = hasMorse && nodalCtrl.hasAnyMorseCandidate(hk) ? 1.0 : 0.0;
+      const isObs = p.id >= 0 ? 1.0 : 0.0;
+      const dv = typeof p.d_spacing === "number" && p.d_spacing > 0 ? p.d_spacing : 0.0;
+      prio[i] = isM * 1e12 + isObs * 1e8 + _peakSnrScore(p) * 100.0 + dv;
+    }}
+
+    if (n <= 1200) {{
+      const order = new Int32Array(n);
+      for (let i = 0; i < n; i++) order[i] = i;
+      return {{ order, gx, gy, gz, maxGMag }};
+    }}
+
+    const gBound = Math.max(1e-4, maxGMag * 1.001);
+    const rootDiag = Math.sqrt(12.0) * gBound;
+    const idxArr = new Int32Array(n);
+    for (let i = 0; i < n; i++) idxArr[i] = i;
+
+    const NUM_BUCKETS = 64;
+    const buckets = new Array(NUM_BUCKETS);
+    for (let b = 0; b < NUM_BUCKETS; b++) buckets[b] = [];
+
+    const stack = [{{
+      s: 0, e: n,
+      x0: -gBound, x1: gBound,
+      y0: -gBound, y1: gBound,
+      z0: -gBound, z1: gBound,
+    }}];
+
+    while (stack.length > 0) {{
+      const nd = stack.pop();
+      const s = nd.s, e = nd.e;
+      if (e <= s) continue;
+      let bestIdx = idxArr[s];
+      let bestP = prio[bestIdx];
+      for (let k = s + 1; k < e; k++) {{
+        const id = idxArr[k];
+        const pr = prio[id];
+        if (pr > bestP || (pr === bestP && id < bestIdx)) {{
+          bestP = pr;
+          bestIdx = id;
+        }}
+      }}
+      const canDiag = Math.hypot(nd.x1 - nd.x0, nd.y1 - nd.y0, nd.z1 - nd.z0);
+      const bIdx = Math.max(0, Math.min(NUM_BUCKETS - 1, Math.floor(-Math.log2(Math.max(1e-9, canDiag / rootDiag)) * 4.0)));
+      buckets[bIdx].push(bestIdx);
+      if (e - s <= 1) continue;
+
+      const dx = nd.x1 - nd.x0, dy = nd.y1 - nd.y0, dz = nd.z1 - nd.z0;
+      let axis = 0;
+      if (dy >= dx && dy >= dz) axis = 1;
+      else if (dz >= dx && dz >= dy) axis = 2;
+      const coordArr = axis === 0 ? gx : (axis === 1 ? gy : gz);
+      const cLo = axis === 0 ? nd.x0 : (axis === 1 ? nd.y0 : nd.z0);
+      const cHi = axis === 0 ? nd.x1 : (axis === 1 ? nd.y1 : nd.z1);
+      const mid = 0.5 * (cLo + cHi);
+
+      let i = s, j = e - 1;
+      while (i <= j) {{
+        while (i <= j && coordArr[idxArr[i]] < mid) i++;
+        while (i <= j && coordArr[idxArr[j]] >= mid) j--;
+        if (i < j) {{
+          const tmp = idxArr[i];
+          idxArr[i] = idxArr[j];
+          idxArr[j] = tmp;
+          i++;
+          j--;
+        }}
+      }}
+
+      if (i === s || i === e) {{
+        // All points fell in one half-voxel: subdivide canonical box around that half until separated,
+        // or split at index midpoint if voxel is already microscopic.
+        if (canDiag < rootDiag * 1e-5) {{
+          const mIdx = (s + e) >> 1;
+          stack.push({{ s: mIdx, e, x0: nd.x0, x1: nd.x1, y0: nd.y0, y1: nd.y1, z0: nd.z0, z1: nd.z1 }});
+          stack.push({{ s, e: mIdx, x0: nd.x0, x1: nd.x1, y0: nd.y0, y1: nd.y1, z0: nd.z0, z1: nd.z1 }});
+        }} else if (i === e) {{
+          stack.push({{
+            s, e,
+            x0: nd.x0, x1: axis === 0 ? mid : nd.x1,
+            y0: nd.y0, y1: axis === 1 ? mid : nd.y1,
+            z0: nd.z0, z1: axis === 2 ? mid : nd.z1,
+          }});
+        }} else {{
+          stack.push({{
+            s, e,
+            x0: axis === 0 ? mid : nd.x0, x1: nd.x1,
+            y0: axis === 1 ? mid : nd.y0, y1: nd.y1,
+            z0: axis === 2 ? mid : nd.z0, z1: nd.z1,
+          }});
+        }}
+        continue;
+      }}
+
+      // Push upper then lower child
+      stack.push({{
+        s: i, e,
+        x0: axis === 0 ? mid : nd.x0, x1: nd.x1,
+        y0: axis === 1 ? mid : nd.y0, y1: nd.y1,
+        z0: axis === 2 ? mid : nd.z0, z1: nd.z1,
+      }});
+      stack.push({{
+        s, e: i,
+        x0: nd.x0, x1: axis === 0 ? mid : nd.x1,
+        y0: nd.y0, y1: axis === 1 ? mid : nd.y1,
+        z0: nd.z0, z1: axis === 2 ? mid : nd.z1,
+      }});
+    }}
+
+    const order = new Int32Array(n);
+    const emitted = new Uint8Array(n);
+    let outPos = 0;
+    for (let b = 0; b < NUM_BUCKETS; b++) {{
+      const arr = buckets[b];
+      for (let k = 0; k < arr.length; k++) {{
+        const id = arr[k];
+        if (!emitted[id]) {{
+          emitted[id] = 1;
+          order[outPos++] = id;
+        }}
+      }}
+    }}
+    if (outPos < n) {{
+      for (let id = 0; id < n; id++) {{
+        if (!emitted[id]) order[outPos++] = id;
+      }}
+    }}
+    return {{ order, gx, gy, gz, maxGMag }};
+  }}
+
+  function getRecip3DLodInfo() {{
+    const cache = getWulffPoolCache();
+    const ub = getActiveUbMatrix();
+    const ubSig = ub ? `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}}` : "0";
+    if (!cache.recip3dLod || cache.recip3dLod.ubSig !== ubSig) {{
+      const built = buildRecip3DSpatialLod(cache.uniquePeaks, ub);
+      built.ubSig = ubSig;
+      cache.recip3dLod = built;
+    }}
+    return cache.recip3dLod;
   }}
 
   let _wulffPrevRenderedPeaks = [];
@@ -26999,14 +27304,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return resVal;
   }}
 
-  // --- Cached Detector Coverage & 3-Tier Morse Peak Accessibility Classifier ---
-  // Tier 2 ("in_view"): within d_min & [lam_min, lam_max] AND currently hits an active detector panel at Rg.
-  // Tier 1 ("reachable"): not currently in view, within d_min & [lam_min, lam_max], and bringable onto an active
-  //                       detector panel by sweeping the goniometer degrees of freedom.
-  // Tier 0 ("out_of_limits"): outside resolution/wavelength limits or inside a restricted goniometer blind zone.
-  const _morseDetCovCache = {{ sig: "", hasDetectorGeom: false, bankIntervals: [], samples: [] }};
+  // --- Morse Peak Detector-Panel In-View Check ---
+  // Returns true when a reflection (d >= d_min, lam_min < lam < lam_max) is currently on active detector panels.
   const _morseInViewSetCache = {{ sig: "", set: new Set() }};
-  const _morseReachMapCache = {{ sig: "", map: new Map() }};
 
   function _rayHitsActiveDetector3D(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels, selBank) {{
     if (fullPanels.length > 0) {{
@@ -27043,78 +27343,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return null;
   }}
 
-  function _getMorseDetectorCoverage(ki, sLab, fullPanels, selBank) {{
-    const detCfgSig = computeDetectorConfigsSignature(DATA.detector_configs);
-    const covSig = [
-      detCfgSig,
-      Array.isArray(PANELS) ? PANELS.length : 0,
-      selBank === null || selBank === undefined ? "all" : String(selBank),
-      ki[0].toFixed(5), ki[1].toFixed(5), ki[2].toFixed(5),
-      (Number(sLab[0]) || 0).toFixed(5), (Number(sLab[1]) || 0).toFixed(5), (Number(sLab[2]) || 0).toFixed(5),
-    ].join("|");
-    if (_morseDetCovCache.sig === covSig) return _morseDetCovCache;
-
-    const sx0 = Number(sLab[0]) || 0.0;
-    const sy0 = Number(sLab[1]) || 0.0;
-    const sz0 = Number(sLab[2]) || 0.0;
-    const hasDetectorGeom = fullPanels.length > 0 || (Array.isArray(PANELS) && PANELS.length > 0);
-    const bankMinMax = new Map();
-    const samples = [];
-
-    const recordRay = (kfx, kfy, kfz, bid) => {{
-      const dx = kfx - ki[0], dy = kfy - ki[1], dz = kfz - ki[2];
-      const s = Math.hypot(dx, dy, dz);
-      if (!(s > 1e-4)) return;
-      let mm = bankMinMax.get(bid);
-      if (!mm) {{
-        mm = [s, s];
-        bankMinMax.set(bid, mm);
-      }} else {{
-        if (s < mm[0]) mm[0] = s;
-        if (s > mm[1]) mm[1] = s;
-      }}
-      samples.push([dx / s, dy / s, dz / s, s]);
-    }};
-
-    if (hasDetectorGeom) {{
-      // Uniform spherical sweep through exact raycaster (handles curved cylindrical + flat + spherical panels identically)
-      for (let ei = -22; ei <= 22; ei++) {{
-        const elDeg = ei * 3.9;
-        const elRad = elDeg * Math.PI / 180.0;
-        const cel = Math.cos(elRad), sel = Math.sin(elRad);
-        for (let ai = -45; ai < 45; ai++) {{
-          const azRad = (ai * 4.0) * Math.PI / 180.0;
-          const kfx = cel * Math.sin(azRad), kfy = sel, kfz = cel * Math.cos(azRad);
-          const bid = _rayHitsActiveDetector3D(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels, selBank);
-          if (bid !== null) recordRay(kfx, kfy, kfz, bid);
-        }}
-      }}
-      // Also directly sample each flat panel's interior so narrow/distant banks are never missed between 4° rays
-      for (let pi = 0; pi < fullPanels.length; pi++) {{
-        const fp = fullPanels[pi];
-        if (fp.isCurved) continue;
-        if (selBank !== null && selBank !== undefined && fp.bid !== selBank) continue;
-        for (let ui = 0; ui <= 6; ui++) {{
-          const u = (ui / 6.0) * fp.width;
-          for (let vi = 0; vi <= 6; vi++) {{
-            const v = (vi / 6.0) * fp.height;
-            const rx = (fp.center[0] + u * fp.uhat[0] + v * fp.vhat[0]) - sx0;
-            const ry = (fp.center[1] + u * fp.uhat[1] + v * fp.vhat[1]) - sy0;
-            const rz = (fp.center[2] + u * fp.uhat[2] + v * fp.vhat[2]) - sz0;
-            const rn = Math.hypot(rx, ry, rz);
-            if (rn > 1e-6) recordRay(rx / rn, ry / rn, rz / rn, fp.bid);
-          }}
-        }}
-      }}
-    }}
-
-    _morseDetCovCache.sig = covSig;
-    _morseDetCovCache.hasDetectorGeom = hasDetectorGeom && (fullPanels.length > 0 || bankMinMax.size > 0);
-    _morseDetCovCache.bankIntervals = Array.from(bankMinMax.values());
-    _morseDetCovCache.samples = samples;
-    return _morseDetCovCache;
-  }}
-
   function _getInViewHklSet() {{
     const activeFrameIdx = typeof state.selectedFrameIndex === "number"
       ? state.selectedFrameIndex
@@ -27140,210 +27368,21 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return set;
   }}
 
-  function _evalStageChainRange(axesSpec, zeroOffsetsDeg, anglesDeg, startIdx, endIdx) {{
-    let R = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-    for (let m = startIdx; m < endIdx; m++) {{
-      const ax = axesSpec[m];
-      const u = vecUnit(ax.axis || [0, 1, 0]);
-      const sense = Number(ax.sense) < 0 ? -1.0 : 1.0;
-      const zOff = Array.isArray(zeroOffsetsDeg) && Number.isFinite(Number(zeroOffsetsDeg[m]))
-        ? Number(zeroOffsetsDeg[m])
-        : 0.0;
-      const angDeg = Number.isFinite(Number(anglesDeg && anglesDeg[m]))
-        ? Number(anglesDeg[m])
-        : (Number.isFinite(Number(ax.default_angle_deg)) ? Number(ax.default_angle_deg) : 0.0);
-      const rad = sense * (angDeg + zOff) * Math.PI / 180.0;
-      R = mat3Mul(R, rodriguesMat3(u, rad));
-    }}
-    return R;
-  }}
-
-  function _canBringGIntoViewViaGonio(gVec, gn, dVal, lamMin, lamMax, ki, sLab, fullPanels, selBank, cov) {{
-    const sReqMin = lamMin / dVal;
-    const sReqMax = Math.min(2.0, lamMax / dVal);
-    if (sReqMin > 2.0 + 1e-5 || sReqMin > sReqMax + 1e-5) return false;
-
-    if (cov.hasDetectorGeom) {{
-      if (cov.bankIntervals.length === 0) return false;
-      let anyBankOverlap = false;
-      for (let i = 0; i < cov.bankIntervals.length; i++) {{
-        const iv = cov.bankIntervals[i];
-        if (Math.max(iv[0], sReqMin) <= Math.min(iv[1], sReqMax) + 1e-4) {{
-          anyBankOverlap = true;
-          break;
-        }}
-      }}
-      if (!anyBankOverlap) return false;
-    }}
-
-    const kin = getGoniometerKinematics();
-    const locks = getGonioAxisLocks();
-    const dofs = Array.isArray(kin.dofs) ? kin.dofs : [];
-    const unlockedDofs = [];
-    for (let d = 0; d < dofs.length; d++) {{
-      if (!locks[d]) unlockedDofs.push(dofs[d]);
-    }}
-    // When all locks are engaged, evaluate reachability over the goniometer's physical DOFs;
-    // when specific axes are unlocked for scan planning, sweep strictly the unlocked DOFs!
-    const sweptDofs = unlockedDofs.length > 0 ? unlockedDofs : dofs;
-    if (sweptDofs.length === 0 || sweptDofs.length >= 3) {{
-      return true;
-    }}
-
-    const curAngles = syncVirtualGonioFromFrame(false);
-    const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
-    const invGn = 1.0 / gn;
-    const twoInvG2 = 2.0 / (gn * gn);
-
-    // Exact closed-form 1-DOF trigonometric Bragg-arc + detector-panel solver
-    if (sweptDofs.length === 1 && sweptDofs[0].stage_indices.length === 1) {{
-      const m0 = sweptDofs[0].stage_indices[0];
-      const Rpre = _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, 0, m0);
-      const Rpost = mat3Mul(
-        _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, m0 + 1, kin.axes.length),
-        _virtGonioResidualR
-      );
-      const u = vecUnit(kin.axes[m0].axis || [0, 1, 0]);
-      const g0 = mat3Vec(Rpost, gVec);
-      const uDotG = vecDot(u, g0);
-      const gPar = [u[0] * uDotG, u[1] * uDotG, u[2] * uDotG];
-      const gPerp = [g0[0] - gPar[0], g0[1] - gPar[1], g0[2] - gPar[2]];
-      const gCross = vecCross(u, g0);
-      const c0 = mat3Vec(Rpre, gPar);
-      const c1 = mat3Vec(Rpre, gPerp);
-      const c2 = mat3Vec(Rpre, gCross);
-
-      const b0 = -twoInvG2 * vecDot(ki, c0);
-      const b1 = -twoInvG2 * vecDot(ki, c1);
-      const b2 = -twoInvG2 * vecDot(ki, c2);
-      const B = Math.hypot(b1, b2);
-      if (B <= 1e-8) {{
-        if (!(b0 >= Math.max(1e-4, lamMin - 1e-4) && b0 <= lamMax + 1e-4)) return false;
-        if (!cov.hasDetectorGeom) return true;
-        const sinTh = 0.5 * b0 * gn;
-        if (!(sinTh > 1e-4 && sinTh < 0.9999)) return false;
-        const c1Norm = Math.hypot(c1[0], c1[1], c1[2]);
-        const nAz = c1Norm > 1e-8 ? 36 : 1;
-        for (let s = 0; s < nAz; s++) {{
-          const phi = (2.0 * Math.PI * s) / nAz;
-          const cp = Math.cos(phi), sp = Math.sin(phi);
-          const glx = c0[0] + cp * c1[0] + sp * c2[0];
-          const gly = c0[1] + cp * c1[1] + sp * c2[1];
-          const glz = c0[2] + cp * c1[2] + sp * c2[2];
-          const kfx = ki[0] + 2.0 * sinTh * glx * invGn;
-          const kfy = ki[1] + 2.0 * sinTh * gly * invGn;
-          const kfz = ki[2] + 2.0 * sinTh * glz * invGn;
-          const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
-          if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
-            return true;
-          }}
-        }}
-        return false;
-      }}
-
-      const effLamMin = Math.max(1e-4, lamMin);
-      if (b0 + B < effLamMin - 1e-4 || b0 - B > lamMax + 1e-4) return false;
-      if (!cov.hasDetectorGeom) return true;
-
-      const cosLo = Math.max(-1.0, Math.min(1.0, (effLamMin - b0) / B));
-      const cosHi = Math.max(-1.0, Math.min(1.0, (lamMax - b0) / B));
-      const thStart = Math.acos(cosHi);
-      const thEnd = Math.acos(cosLo);
-      const phi0 = Math.atan2(b2, b1);
-      const nSteps = 24;
-      for (let s = 0; s <= nSteps; s++) {{
-        const th = thStart + (thEnd - thStart) * (s / nSteps);
-        for (let br = -1; br <= 1; br += 2) {{
-          const phi = phi0 + br * th;
-          const cp = Math.cos(phi), sp = Math.sin(phi);
-          const glx = c0[0] + cp * c1[0] + sp * c2[0];
-          const gly = c0[1] + cp * c1[1] + sp * c2[1];
-          const glz = c0[2] + cp * c1[2] + sp * c2[2];
-          const sinTh = -(ki[0] * glx + ki[1] * gly + ki[2] * glz) * invGn;
-          if (!(sinTh > 1e-4 && sinTh < 0.9999)) continue;
-          const lam = 2.0 * sinTh * dVal;
-          if (lam < lamMin - 1e-4 || lam > lamMax + 1e-4) continue;
-          const kfx = ki[0] + 2.0 * sinTh * glx * invGn;
-          const kfy = ki[1] + 2.0 * sinTh * gly * invGn;
-          const kfz = ki[2] + 2.0 * sinTh * glz * invGn;
-          const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
-          if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
-            return true;
-          }}
-          if (th < 1e-6 || Math.abs(th - Math.PI) < 1e-6) break;
-        }}
-      }}
-      return false;
-    }}
-
-    // Exact 2-DOF spherical latitude-band solver
-    if (
-      sweptDofs.length === 2 &&
-      sweptDofs[0].stage_indices.length === 1 &&
-      sweptDofs[1].stage_indices.length === 1
-    ) {{
-      let m1 = sweptDofs[0].stage_indices[0];
-      let m2 = sweptDofs[1].stage_indices[0];
-      if (m1 > m2) {{ const tmp = m1; m1 = m2; m2 = tmp; }}
-      const Rpre = _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, 0, m1);
-      const Rmid = _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, m1 + 1, m2);
-      const Rpost = mat3Mul(
-        _evalStageChainRange(kin.axes, kin.zero_offsets_deg, curAngles, m2 + 1, kin.axes.length),
-        _virtGonioResidualR
-      );
-      const u1 = vecUnit(kin.axes[m1].axis || [0, 1, 0]);
-      const u2 = vecUnit(kin.axes[m2].axis || [0, 1, 0]);
-      const aLab = mat3Vec(Rpre, u1);
-      const wMid = mat3Vec(mat3T(Rmid), u1);
-      const gHat0 = vecScale(mat3Vec(Rpost, gVec), invGn);
-      const u2DotG = vecDot(u2, gHat0);
-      const gPar = [u2[0] * u2DotG, u2[1] * u2DotG, u2[2] * u2DotG];
-      const gPerp = [gHat0[0] - gPar[0], gHat0[1] - gPar[1], gHat0[2] - gPar[2]];
-      const gCross = vecCross(u2, gHat0);
-      const z0 = vecDot(wMid, gPar);
-      const Z = Math.hypot(vecDot(wMid, gPerp), vecDot(wMid, gCross));
-      const zLo = z0 - Z - 0.025;
-      const zHi = z0 + Z + 0.025;
-
-      if (!cov.hasDetectorGeom) {{
-        // Without detector panels, check whether Bragg cone n · (-ki) = s/2 intersects [zLo, zHi]
-        const cAxis = -(aLab[0] * ki[0] + aLab[1] * ki[1] + aLab[2] * ki[2]);
-        const sAxis = Math.sqrt(Math.max(0.0, 1.0 - cAxis * cAxis));
-        for (let k = 0; k <= 16; k++) {{
-          const s = sReqMin + (sReqMax - sReqMin) * (k / 16.0);
-          if (s <= 1e-4 || s > 2.0) continue;
-          const halfS = 0.5 * s;
-          const radSin = Math.sqrt(Math.max(0.0, 1.0 - halfS * halfS));
-          const coneMinZ = halfS * cAxis - radSin * sAxis;
-          const coneMaxZ = halfS * cAxis + radSin * sAxis;
-          if (Math.max(coneMinZ, zLo) <= Math.min(coneMaxZ, zHi)) return true;
-        }}
-        return false;
-      }}
-
-      const samples = cov.samples;
-      for (let i = 0; i < samples.length; i++) {{
-        const smp = samples[i];
-        if (smp[3] < sReqMin - 1e-4 || smp[3] > sReqMax + 1e-4) continue;
-        const zDet = aLab[0] * smp[0] + aLab[1] * smp[1] + aLab[2] * smp[2];
-        if (zDet >= zLo && zDet <= zHi) return true;
-      }}
-      return false;
-    }}
-
-    return true;
-  }}
-
-  function classifyMorseReflection3D(gVec, hkKey, isFriedel) {{
-    if (!Array.isArray(gVec) || gVec.length < 3) return 0;
+  function isMorsePeakInView3D(gVec, hkKey, isFriedel) {{
+    if (!Array.isArray(gVec) || gVec.length < 3) return false;
     const gn = Math.hypot(gVec[0], gVec[1], gVec[2]);
-    if (!(gn > 1e-7)) return 0;
+    if (!(gn > 1e-7)) return false;
     const dVal = 1.0 / gn;
     const dMin = Math.max(0.05, Number(state.dMin) || 0.0);
     const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
     const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
-    if (dVal < dMin - 1e-4 || lamMin >= lamMax - 1e-6 || 2.0 * dVal < lamMin - 1e-5) {{
-      return 0;
+    if (dVal < dMin - 1e-4 || lamMin >= lamMax - 1e-6 || 2.0 * dVal <= lamMin + 1e-6) {{
+      return false;
+    }}
+
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    if (!planningActive && !isFriedel && hkKey && _getInViewHklSet().has(hkKey)) {{
+      return true;
     }}
 
     const Rg = getActiveGoniometerR();
@@ -27351,68 +27390,28 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const sLab = getActiveSampleOffsetLab();
     const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
     const selBank = state.selectedBank;
-    const cov = _getMorseDetectorCoverage(ki, sLab, fullPanels, selBank);
-    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    const hasDetectorGeom = fullPanels.length > 0 || (Array.isArray(PANELS) && PANELS.length > 0);
 
-    // 1. Check if CURRENTLY in view on the detector at live Rg ("in_view" -> Tier 2)
-    if (!planningActive && !isFriedel && hkKey && _getInViewHklSet().has(hkKey)) {{
-      return 2;
-    }}
     const gLab = mat3Vec(Rg, gVec);
     const sinThNow = -(ki[0] * gLab[0] + ki[1] * gLab[1] + ki[2] * gLab[2]) / gn;
     if (sinThNow > 1e-4 && sinThNow < 0.9999) {{
       const lamNow = 2.0 * sinThNow * dVal;
       if (lamNow >= lamMin - 1e-4 && lamNow <= lamMax + 1e-4) {{
-        if (cov.hasDetectorGeom) {{
+        if (hasDetectorGeom) {{
           const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
           const kfx = ki[0] + 2.0 * sinThNow * gLab[0] / gn;
           const kfy = ki[1] + 2.0 * sinThNow * gLab[1] / gn;
           const kfz = ki[2] + 2.0 * sinThNow * gLab[2] / gn;
           const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
           if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
-            return 2;
+            return true;
           }}
         }} else if (planningActive) {{
-          return 2;
+          return true;
         }}
       }}
     }}
-
-    // 2. Check cached goniometer-rotation reachability ("reachable" -> Tier 1 vs "out_of_limits" -> Tier 0)
-    const kin = getGoniometerKinematics();
-    const locks = getGonioAxisLocks();
-    const curAngles = syncVirtualGonioFromFrame(false);
-    const lockedAnglesParts = [];
-    for (let d = 0; d < kin.dofs.length; d++) {{
-      if (locks[d]) {{
-        const s0 = kin.dofs[d].stage_indices[0];
-        lockedAnglesParts.push(`${{d}}:${{(Number(curAngles[s0]) || 0.0).toFixed(3)}}`);
-      }}
-    }}
-    const ub = getActiveUbMatrix();
-    const ubSig = ub ? `${{ub[0][0].toFixed(5)}},${{ub[1][1].toFixed(5)}},${{ub[2][2].toFixed(5)}},${{ub[0][1].toFixed(5)}}` : "0";
-    const reachSig = [
-      cov.sig,
-      ubSig,
-      dMin.toFixed(4),
-      lamMin.toFixed(4),
-      lamMax.toFixed(4),
-      locks.map(b => (b ? 1 : 0)).join(""),
-      lockedAnglesParts.join(","),
-    ].join("|");
-    if (_morseReachMapCache.sig !== reachSig) {{
-      _morseReachMapCache.sig = reachSig;
-      _morseReachMapCache.map = new Map();
-    }}
-    const cacheKey = hkKey
-      ? `${{isFriedel ? "-" : "+"}}:${{hkKey}}`
-      : `${{gVec[0].toFixed(5)}},${{gVec[1].toFixed(5)}},${{gVec[2].toFixed(5)}}`;
-    let canReach = _morseReachMapCache.map.get(cacheKey);
-    if (canReach === undefined) {{
-      canReach = _canBringGIntoViewViaGonio(gVec, gn, dVal, lamMin, lamMax, ki, sLab, fullPanels, selBank, cov);
-      _morseReachMapCache.map.set(cacheKey, canReach);
-    }}
-    return canReach ? 1 : 0;
+    return false;
   }}
 
   // --- Complex Structure Factor Nodal Surfaces & 1D Phase Vortices Controller ---
@@ -27438,8 +27437,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         getActiveZoneObjects: () => getActiveZoneObjectsCached(),
         getLabEwaldHorns,
         getRecip3DPeakPool: () => getWulffPoolCache().uniquePeaks,
-        getPoolSortedD: () => getWulffPoolCache().sortedD,
-        classifyMorseReflection3D,
+        getRecip3DLodInfo,
+        isMorsePeakInView3D,
         getPeakByHklKey: (hk) => {{
           const mp = getWulffPoolCache().byHklKey;
           return mp ? (mp.get(hk) || null) : null;
@@ -29291,7 +29290,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
       if (is3d) {{
         const cur3d = Number.isFinite(state.recip3dZoom) && state.recip3dZoom > 0 ? state.recip3dZoom : 1.0;
-        state.recip3dZoom = Math.max(0.05, Math.min(12.0, cur3d * factor));
+        state.recip3dZoom = Math.max(0.01, Math.min(16.0, cur3d * factor));
       }} else {{
         const curW = Number.isFinite(state.wulffZoom) && state.wulffZoom > 0 ? state.wulffZoom : 1.0;
         state.wulffZoom = Math.max(0.6, Math.min(10.0, curW * factor));
