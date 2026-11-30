@@ -4809,24 +4809,57 @@ const spotsCountYawRot = stereoFills.filter(
   f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0
 ).length;
 
-// Verify zoom-in steps cleanly through complete 3D Bravais sublattices (0.08: P(4) -> 0.14: F(4) -> 0.28: P(2))
+// Verify smooth perspective-guided zoom across fine steps (NO flat threshold plateaus or 4x cliff jumps!)
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+const fineZoomLevels = [0.08, 0.10, 0.12, 0.14, 0.17, 0.20, 0.24, 0.28];
 const zoomCounts3D = [];
-for (const z3 of [0.08, 0.14, 0.28]) {
+let hasSoftFadeSpotsAt014 = false;
+for (const z3 of fineZoomLevels) {
   state.recip3dZoom = z3;
   stereoFills.length = 0;
   nodalCtrl.invalidate3D();
   renderStereoInset(true);
-  zoomCounts3D.push(
-    stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0).length
-  );
+  const fillsAtZ = stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0);
+  zoomCounts3D.push(fillsAtZ.length);
+  if (Math.abs(z3 - 0.14) < 1e-6) {
+    hasSoftFadeSpotsAt014 = fillsAtZ.some(f => f.alpha > 0.01 && f.alpha < 0.35);
+  }
 }
 
-// Verify 100% crystallographic Bravais sublattice purity on zoomed-out shells (NO random galaxy scatter!)
+// Verify foreground-before-background perspective emergence: at zoom = 0.14 (yaw=0, pitch=0 -> camera looks from +z toward -z,
+// so pz > 0 is foreground closest to viewer), clickable/visible peaks in the emerging F(4) minus P(4) shell have mean gz > 0!
+state.recip3dZoom = 0.14;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
 const lodInfoCubic = getRecip3DLodInfo();
 const peaksCubic = getWulffPoolCache().uniquePeaks;
 const endsCubic = Array.from(lodInfoCubic.levelEnds);
 const p4End = endsCubic.find(c => c >= 200 && c <= 400) || 0;
 const f4End = endsCubic.find(c => c >= 800 && c <= 1400) || 0;
+const f4ShellKeySet = new Set();
+for (let r = p4End; r < f4End; r++) {
+  const p = peaksCubic[lodInfoCubic.order[r]];
+  f4ShellKeySet.add(`${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+}
+let emergingShellCount = 0;
+let emergingShellMeanGz = 0.0;
+for (let yProbe = 60; yProbe <= 540; yProbe += 16) {
+  for (let xProbe = 60; xProbe <= 540; xProbe += 16) {
+    const hitP = nodalCtrl.findNearestPeak3D(xProbe, yProbe);
+    if (hitP && Array.isArray(hitP.hkl)) {
+      const k = `${hitP.hkl[0]},${hitP.hkl[1]},${hitP.hkl[2]}`;
+      if (f4ShellKeySet.has(k)) {
+        f4ShellKeySet.delete(k);
+        emergingShellCount += 1;
+        emergingShellMeanGz += hitP.hkl[2] * 0.05;
+      }
+    }
+  }
+}
+if (emergingShellCount > 0) emergingShellMeanGz /= emergingShellCount;
+
+// Verify 100% crystallographic Bravais sublattice purity on zoomed-out shells (NO random galaxy scatter!)
 let p4Violations = 0;
 for (let r = 0; r < p4End; r++) {
   const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
@@ -4910,6 +4943,9 @@ console.log(JSON.stringify({
   maxSpotScreenRad,
   maxHornScreenRad,
   zoomCounts3D,
+  hasSoftFadeSpotsAt014,
+  emergingShellCount,
+  emergingShellMeanGz,
   p4End,
   f4End,
   p4Violations,
@@ -4943,12 +4979,25 @@ console.log(JSON.stringify({
     assert out["wulffRotPopTotal"] == 0
     assert out["wulffZoomDisappeared"] == 0
 
-    # 2. Full radial 3D coverage out to the blue detector wireframe (NOT a small inner sphere!) + zero rotation pop
-    assert out["spotsCountYaw0"] > 900
-    assert out["spotsCountYaw0"] == out["spotsCountYawRot"]
+    # 2. Full radial 3D coverage out to the blue detector wireframe + smooth perspective-guided Bravais zoom
+    assert out["spotsCountYaw0"] > 550
+    assert (
+        abs(out["spotsCountYaw0"] - out["spotsCountYawRot"])
+        <= 0.05 * out["spotsCountYaw0"]
+    )
     assert out["maxHornScreenRad"] > 50.0
     assert out["maxSpotScreenRad"] >= 0.90 * out["maxHornScreenRad"]
-    assert out["zoomCounts3D"][0] < out["zoomCounts3D"][1] < out["zoomCounts3D"][2]
+    # Every fine zoom increment smoothly brings more reflections into view without flat plateaus or >1.8x jumps
+    zc = out["zoomCounts3D"]
+    assert len(zc) == 8
+    for i in range(len(zc) - 1):
+        assert zc[i] < zc[i + 1], f"Expected smooth zoom growth at step {i}: {zc}"
+        assert zc[i + 1] < zc[i] * 1.85, (
+            f"Expected gradual non-thresholded zoom step at {i}: {zc}"
+        )
+    assert out["hasSoftFadeSpotsAt014"] is True
+    assert out["emergingShellCount"] >= 15
+    assert out["emergingShellMeanGz"] > 0.15
     assert out["p4End"] > 200
     assert out["f4End"] > 900
     assert out["p4Violations"] == 0

@@ -4875,22 +4875,36 @@ def get_nodal_surfaces_js() -> str:
           }
           return true;
         };
-        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, mHit, hkKey) => {
+        const sLoLod = (isExp ? 0.0148 : 0.029) * Math.max(260.0, Math.min(w, h));
+        const sHiLod = sLoLod * 1.55;
+        const invSpanLod = 1.0 / (sHiLod - sLoLod);
+        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, mHit, hkKey, shellScalePx = 0.0, mustKeep = true) => {
           const dx = (gx - c0) * invScale;
           const dy = (gy - c1) * invScale;
           const dz = (gz - c2) * invScale;
           const pz = r20 * dx + r21 * dy + r22 * dz;
           const eyeDist = camD - pz;
-          if (eyeDist < 0.28) return;
+          if (eyeDist < 0.28) return false;
+          const px = r00 * dx + r01 * dy + r02 * dz;
+          const py = r10 * dx + r11 * dy + r12 * dz;
+          let lodFade = 1.0;
+          if (!mustKeep && shellScalePx > 0.0) {
+            const rEye = Math.hypot(px, py, eyeDist);
+            const roiBoost = (hasRoi && inRoi) ? 1.28 : 1.0;
+            const d2dPx = shellScalePx * (camKD / Math.max(0.28, rEye)) * roiBoost;
+            if (d2dPx <= sLoLod) return false;
+            if (d2dPx < sHiLod) {
+              const t01 = (d2dPx - sLoLod) * invSpanLod;
+              lodFade = t01 * t01 * (3.0 - 2.0 * t01);
+            }
+          }
           const persp = camKD / eyeDist;
           const ps = persp * projScale;
-          const px = r00 * dx + r01 * dy + r02 * dz;
           const sx = cx + px * ps;
-          if (sx < -20 || sx > w + 20) return;
-          const py = r10 * dx + r11 * dy + r12 * dz;
+          if (sx < -20 || sx > w + 20) return false;
           const sy = cy - py * ps;
-          if (sy < -20 || sy > h + 20) return;
-          if (!Number.isFinite(sx) || !Number.isFinite(sy)) return;
+          if (sy < -20 || sy > h + 20) return false;
+          if (!Number.isFinite(sx) || !Number.isFinite(sy)) return false;
           const morseInView = mHit ? evalMorseInView(gx, gy, gz, hkKey, isFriedel) : false;
           drawList.push({
             p,
@@ -4898,12 +4912,14 @@ def get_nodal_surfaces_js() -> str:
             y: sy,
             z: pz,
             sc: camD / eyeDist,
+            lodFade,
             isFocus,
             isFriedel,
             inRoi,
             mHit,
             morseInView,
           });
+          return true;
         };
 
         if (showOrdinaryPeaks) {
@@ -4915,51 +4931,21 @@ def get_nodal_surfaces_js() -> str:
           const gMaxPool = (hasLatticeLod && lodInfo.maxGMag > 1e-6)
             ? lodInfo.maxGMag
             : (1.0 / Math.max(0.25, Number(st.dMin) || 1.5));
-          // On-screen pixel radius of the full accessible reciprocal sphere (evaluated at origin so
-          // rotating or panning NEVER changes targetBgCount / targetRoiCount -> zero popping!).
-          // Snap targetBgCount to complete Bravais sublattice shells (lodInfo.levelEnds) so zoomed-out
-          // views show a crisp, periodic crystal superlattice along (a*, b*, c*) rather than random points.
+          // Perspective-guided smooth Bravais sublattice LOD:
+          // - Base crystal skeleton (coarsest ~180–260 reflections) stays at lodFade = 1 across 100% of the sphere.
+          // - Each finer Bravais sublattice shell evaluates its local perspective 2D projected spacing
+          //   d2dPx = (sqrt(pi) * sphereRadPx0 / sqrt(N_shell)) * (camKD / rEye), so foreground (near-camera)
+          //   lattice planes smoothly fade in first and sweep continuously to the far side as you zoom in!
           const sphereRadPx0 = Rpx * zoom * (gMaxPool * invScale);
-          const viewportR = Math.max(80.0, 0.52 * Math.min(w, h));
-          const radRatio = Math.max(0.12, sphereRadPx0 / viewportR);
           const pairedRatio = hasLatticeLod ? (lodInfo.pairedRatio || 0.0) : 0.0;
           const friedelMult = st.showWulffFriedel ? Math.max(1.0, 2.0 - pairedRatio) : 1.0;
-          const fullSphereBudget = (isExp ? 2300 : 1650) / friedelMult;
-          const rawBgTarget = radRatio <= 1.0
-            ? fullSphereBudget * Math.pow(radRatio, 1.45)
-            : fullSphereBudget * Math.pow(radRatio, 1.85);
-          const minBgTarget = Math.round((isExp ? 280 : 200) / friedelMult);
+          const baseMinCount = Math.round((isExp ? 220 : 160) / friedelMult);
+          const cMag = Math.hypot(c0, c1, c2);
+          const minEyeDist = Math.max(0.28, camD - (gMaxPool + cMag) * invScale);
+          const maxPerspEye = (camKD / minEyeDist) * (hasRoi ? 1.28 : 1.0);
+          const sqrtPiOverFr = Math.sqrt(Math.PI / friedelMult);
 
-          let targetBgCount = peaks.length;
-          let targetRoiCount = peaks.length;
-          if (peaks.length > 600) {
-            const clampedRaw = Math.min(peaks.length, Math.max(minBgTarget, Math.round(rawBgTarget)));
-            const ends = (hasLatticeLod && lodInfo.levelEnds && lodInfo.levelEnds.length > 0) ? lodInfo.levelEnds : null;
-            if (ends) {
-              let chosenLvl = 0;
-              while (chosenLvl + 1 < ends.length && ends[chosenLvl] < minBgTarget * 0.55) {
-                chosenLvl++;
-              }
-              for (let lv = chosenLvl; lv + 1 < ends.length; lv++) {
-                const geomMid = Math.sqrt(ends[lv] * ends[lv + 1]);
-                if (clampedRaw >= geomMid) chosenLvl = lv + 1;
-                else break;
-              }
-              const snappedBg = ends[chosenLvl];
-              targetBgCount = (snappedBg >= clampedRaw * 0.32) ? snappedBg : clampedRaw;
-              if (hasRoi && targetBgCount < peaks.length) {
-                const nextLvl = Math.min(ends.length - 1, chosenLvl + 1);
-                targetRoiCount = Math.max(targetBgCount, ends[nextLvl]);
-              } else {
-                targetRoiCount = targetBgCount;
-              }
-            } else {
-              targetBgCount = clampedRaw;
-              targetRoiCount = Math.min(peaks.length, Math.max(targetBgCount, Math.round(targetBgCount * 1.55)));
-            }
-          }
-
-          const emitPeakByIdx = (idx, allowOutsideRoi) => {
+          const emitPeakByIdx = (idx, shellScalePx) => {
             const p = peaks[idx];
             if (!p || emittedPeakSet.has(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
             const hk = p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`;
@@ -4972,47 +4958,65 @@ def get_nodal_surfaces_js() -> str:
             const gy = hasLatticeLod ? lodInfo.gy[idx] : (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
             const gz = hasLatticeLod ? lodInfo.gz[idx] : (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
             const inRoi = isInsideRoiFast(gx, gy, gz);
-            const keepDirect = mustKeep || allowOutsideRoi || inRoi;
-            let emittedAny = false;
-            if (keepDirect) {
-              emittedAny = true;
+            let emittedDirect = false;
+            if (tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, mHit, hk, shellScalePx, mustKeep)) {
+              emittedDirect = true;
               if (mHit) emittedMorseKeys.add(hk);
-              tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, mHit, hk);
             }
 
             if (st.showWulffFriedel) {
-              const inRoiF = isInsideRoiFast(-gx, -gy, -gz);
-              // Skip duplicate Friedel spot when (-h,-k,-l) is already in the emitted sublattice prefix (e.g. All-Peaks)
+              // When (-h,-k,-l) is already an explicit reflection in peaks (e.g. All-Peaks / Planning),
+              // let its own entry in the same Bravais shell evaluate its own true perspective depth!
               const mIdx = hasLatticeLod && lodInfo.mateIdx ? lodInfo.mateIdx[idx] : -1;
-              const mateRank = mIdx >= 0 && lodInfo.rankOfIdx ? lodInfo.rankOfIdx[mIdx] : -1;
-              const mateLimit = inRoiF ? targetRoiCount : targetBgCount;
-              const mateAlreadyEmitted = mateRank >= 0 && mateRank < mateLimit;
-              if (!mateAlreadyEmitted) {
+              if (mIdx < 0) {
+                const inRoiF = isInsideRoiFast(-gx, -gy, -gz);
                 const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
                 const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
-                if (Boolean(mHitF) || allowOutsideRoi || inRoiF) {
-                  emittedAny = true;
+                if (tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey, shellScalePx, Boolean(mHitF))) {
                   if (mHitF) emittedMorseKeys.add(fKey);
-                  tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey);
                 }
               }
             }
-            if (emittedAny) emittedPeakSet.add(p);
+            if (emittedDirect) emittedPeakSet.add(p);
           };
 
-          if (hasLatticeLod) {
+          if (hasLatticeLod && lodInfo.levelEnds && lodInfo.levelEnds.length > 0) {
             const ord = lodInfo.order;
-            for (let r = 0; r < targetRoiCount; r++) {
-              emitPeakByIdx(ord[r], r < targetBgCount);
+            const ends = lodInfo.levelEnds;
+            const invSqrtArr = lodInfo.levelInvSqrtN;
+            let baseSkeletonLvl = 0;
+            while (baseSkeletonLvl + 1 < ends.length && ends[baseSkeletonLvl] < baseMinCount) {
+              baseSkeletonLvl++;
             }
-            // Ensure active Ewald-horn peaks (stored at the front of the pool during virtual goniometer planning)
-            // and focused peaks are always included even when targetRoiCount < peaks.length
-            if (targetRoiCount < peaks.length) {
+            let stoppedBeforeFull = false;
+            let startRank = 0;
+            for (let sh = 0; sh < ends.length; sh++) {
+              const endRank = ends[sh];
+              let shellScalePx = 0.0;
+              if (peaks.length > 600 && sh > baseSkeletonLvl) {
+                const invSq = invSqrtArr ? invSqrtArr[sh] : (1.0 / Math.sqrt(Math.max(1, endRank)));
+                shellScalePx = sqrtPiOverFr * sphereRadPx0 * invSq;
+                // O(1) whole-shell culling when even the frontmost crystal nose cannot cross sLoLod
+                if (shellScalePx * maxPerspEye <= sLoLod) {
+                  stoppedBeforeFull = true;
+                  break;
+                }
+                if (shellScalePx * (camKD / Math.max(0.28, camD + (gMaxPool + cMag) * invScale)) < sHiLod) {
+                  stoppedBeforeFull = true;
+                }
+              }
+              for (let r = startRank; r < endRank; r++) {
+                emitPeakByIdx(ord[r], shellScalePx);
+              }
+              startRank = endRank;
+            }
+            // Ensure active Ewald-horn peaks (during virtual goniometer planning) and focused peaks are always included
+            if (stoppedBeforeFull) {
               if (st.goniometerLocked === false) {
                 for (let i = 0; i < peaks.length; i++) {
                   const p = peaks[i];
                   if (!p || p._inEwaldHorn !== true) break;
-                  emitPeakByIdx(i, true);
+                  emitPeakByIdx(i, 0.0);
                 }
               }
               const focusCandidates = [st.selectedPeakObj, st.hoveredPeakObj];
@@ -5028,13 +5032,13 @@ def get_nodal_surfaces_js() -> str:
                   const gx = ub[0][0] * matchP.hkl[0] + ub[0][1] * matchP.hkl[1] + ub[0][2] * matchP.hkl[2];
                   const gy = ub[1][0] * matchP.hkl[0] + ub[1][1] * matchP.hkl[1] + ub[1][2] * matchP.hkl[2];
                   const gz = ub[2][0] * matchP.hkl[0] + ub[2][1] * matchP.hkl[1] + ub[2][2] * matchP.hkl[2];
-                  tryPushSpot(matchP, gx, gy, gz, true, false, isInsideRoiFast(gx, gy, gz), mHit, hk);
+                  tryPushSpot(matchP, gx, gy, gz, true, false, isInsideRoiFast(gx, gy, gz), mHit, hk, 0.0, true);
                 }
               }
             }
           } else {
             for (let i = 0; i < peaks.length; i++) {
-              emitPeakByIdx(i, true);
+              emitPeakByIdx(i, 0.0);
             }
           }
         }
@@ -5065,7 +5069,8 @@ def get_nodal_surfaces_js() -> str:
         const zoomDotScale = Math.max(0.48, Math.min(1.22, Math.pow(Math.max(0.25, zoom), 0.25)));
         for (let i = 0; i < drawList.length; i++) {
           const it = drawList[i];
-          if (!it.isFriedel) {
+          const fadeHit = it.lodFade ?? 1.0;
+          if (!it.isFriedel && fadeHit >= 0.25) {
             const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
             const rad = it.isFocus ? rBase + 2.4 : rBase;
             screenPeakHits3D.push({ peak: it.p, x: it.x, y: it.y, r: Math.max(6.5, rad + 3.5), z: it.z });
@@ -5088,12 +5093,14 @@ def get_nodal_surfaces_js() -> str:
           const mHit = it.mHit;
           const mInView = Boolean(mHit && it.morseInView);
           const outOfHorn = it.p && it.p._inEwaldHorn === false && !mHit;
+          const fade = (it.isFocus || mHit) ? 1.0 : (it.lodFade ?? 1.0);
           const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
-          const rad = it.isFocus
+          const rawRad = it.isFocus
             ? rBase + 2.4
             : (mInView
                 ? rBase * 1.32
                 : (mHit ? rBase * 1.06 : (it.isFriedel ? rBase * 0.78 : (outOfHorn ? rBase * 0.76 : rBase))));
+          const rad = fade < 0.999 ? rawRad * (0.42 + 0.58 * fade) : rawRad;
           const isPosRe = mHit ? (mHit.morse.re_val >= 0.0) : true;
           // Morse peaks currently on detector panels highlight directly by color:
           // bright yellow (#fde047) for Re >= 0, bright purple (#e879f9) for Re < 0 (no 45° square, no green circle).
@@ -5140,7 +5147,7 @@ def get_nodal_surfaces_js() -> str:
           ctx.beginPath();
           ctx.arc(it.x, it.y, rad, 0, Math.PI * 2);
           ctx.fillStyle = col;
-          ctx.globalAlpha = it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha);
+          ctx.globalAlpha = (it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha)) * fade;
           ctx.fill();
           if (it.isFocus || mHit || (!outOfHorn && st.goniometerLocked === false) || drawOutlineOnNormalSpots) {
             ctx.lineWidth = it.isFocus ? 1.8 : (mInView ? 1.1 : (outOfHorn ? 0.55 : 0.75));

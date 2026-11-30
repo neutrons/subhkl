@@ -26787,6 +26787,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         rankOfIdx: new Int32Array(0),
         mateIdx: new Int32Array(0),
         levelEnds: new Int32Array(0),
+        levelInvSqrtN: new Float32Array(0),
         gx: new Float32Array(0),
         gy: new Float32Array(0),
         gz: new Float32Array(0),
@@ -26848,6 +26849,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         rankOfIdx,
         mateIdx,
         levelEnds: new Int32Array([n]),
+        levelInvSqrtN: new Float32Array([1.0 / Math.sqrt(Math.max(1, n))]),
         gx,
         gy,
         gz,
@@ -26892,11 +26894,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       endsList.push(outPos);
     }}
 
+    const levelEnds = new Int32Array(endsList);
+    const levelInvSqrtN = new Float32Array(endsList.length);
+    for (let s = 0; s < endsList.length; s++) {{
+      levelInvSqrtN[s] = 1.0 / Math.sqrt(Math.max(1, endsList[s]));
+    }}
+
     return {{
       order,
       rankOfIdx,
       mateIdx,
-      levelEnds: new Int32Array(endsList),
+      levelEnds,
+      levelInvSqrtN,
       gx,
       gy,
       gz,
