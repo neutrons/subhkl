@@ -156,6 +156,36 @@ class SubhklConfig(BaseModel):
         title="Detector Images (.h5)",
         description="Optional path to merged.h5 detector images for intensity grounding",
     )
+    blind_cell: bool = Field(
+        default=False,
+        title="Blind Cell",
+        description="Discover unit cell blindly from raw TOF events or Laue streaks without a known cell",
+    )
+    blind_symmetry: bool = Field(
+        default=False,
+        title="Blind Symmetry",
+        description="Integrate without assuming crystal point group (P 1 / centred 1) and test point/space groups",
+    )
+    cell_volume: float | None = Field(
+        default=None,
+        title="Cell Volume Hint (Å³)",
+        description="Optional conventional cell volume hint to fix scale on wide-band Laue scans",
+    )
+    cell_length: float | None = Field(
+        default=None,
+        title="Shortest Axis Hint (Å)",
+        description="Optional shortest conventional cell edge hint to fix scale on wide-band Laue scans",
+    )
+    geometry_from_h5: str = Field(
+        default="",
+        title="Detector Geometry (.h5)",
+        description="Optional calibrated solve.h5 from which to lift detector metrology",
+    )
+    sohncke: bool = Field(
+        default=True,
+        title="Chiral (Sohncke) Only",
+        description="Restrict blind space-group candidates to chiral Sohncke groups",
+    )
 
     @model_validator(mode="after")
     def validate_wavelength_bounds(self) -> SubhklConfig:
@@ -291,8 +321,25 @@ class SubhklGalaxyModel:
             self.data.beta = round(float(cell[4]), 2)
             self.data.gamma = round(float(cell[5]), 2)
         sg = self.payload.get("space_group")
-        if sg and sg not in ("Unknown", "P 1"):
+        if (
+            sg
+            and sg != "Unknown"
+            and (
+                sg != "P 1"
+                or (
+                    has_peaks
+                    and self.payload.get("artifact_kind")
+                    not in ("empty", "merged", "raw_nexus")
+                )
+            )
+        ):
             self.data.space_group = str(sg)
+        binfo = self.payload.get("blind_info")
+        if isinstance(binfo, dict):
+            if "blind_cell" in binfo:
+                self.data.blind_cell = bool(binfo["blind_cell"])
+            if "blind_symmetry" in binfo:
+                self.data.blind_symmetry = bool(binfo["blind_symmetry"])
         if preserve_params:
             self.data.wavelength_min = round(saved_wl_min, 3)
             self.data.wavelength_max = round(saved_wl_max, 3)

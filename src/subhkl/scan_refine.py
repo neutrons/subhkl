@@ -497,7 +497,12 @@ def run_scan_refinement(
                 args, search_samples, search_candidates, search_seed
             )
             args.blind_search = args.bootstrap
-        return refine_scan(args)
+        res = refine_scan(args)
+    if blind_cell_found is not None and Path(output).is_file():
+        from subhkl.viz.blind_workflow import stamp_blind_metadata
+
+        stamp_blind_metadata(output, blind_cell_found, blind_cell=True)
+    return res
 
 
 def load_observations(args, *, return_kinematics=False):

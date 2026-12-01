@@ -3924,6 +3924,13 @@ class NovaGalaxyPipelineRunner:
         params: dict[str, Any],
     ) -> tuple[bool, str]:
         """Decide whether ``stage_id`` executes in local staging vs. remote NDIP Galaxy."""
+        from subhkl.viz.blind_workflow import parse_blind_flags
+
+        blind_flags = parse_blind_flags(params)
+        if stage_id == "solve" and (
+            blind_flags["blind_cell"] or blind_flags["blind_symmetry"]
+        ):
+            return True, "blind cell/symmetry discovery (local GPU staging)"
         if not self.is_connected:
             return True, "GALAXY_URL / GALAXY_API_KEY not set"
         if not self._is_local_staging_mode():
@@ -3984,6 +3991,115 @@ class NovaGalaxyPipelineRunner:
                 sig_map[real_p] = sig_entry
                 self._dataset_sig_by_path = sig_map
             return ds_id
+
+    def detect_symmetry(
+        self,
+        params: dict[str, Any] | None = None,
+        *,
+        replay_h5: str | None = None,
+        images_h5: str | None = None,
+    ) -> dict[str, Any]:
+        """Run blind crystal point-group & space-group candidate detection for the active workspace."""
+        from subhkl.viz.blind_workflow import detect_symmetry_report, parse_blind_flags
+
+        p = dict(params or {})
+        blind_flags = parse_blind_flags(p)
+        active_h5 = str(
+            replay_h5 or p.get("peaks_file") or self.replay_h5 or ""
+        ).strip()
+        active_imgs = str(images_h5 or p.get("images_file") or "").strip()
+        work_dir: str | None = None
+        for cand in (active_h5, active_imgs):
+            if cand and os.path.isfile(cand):
+                work_dir = os.path.dirname(os.path.abspath(cand))
+                break
+        solve_cand = (
+            os.path.join(work_dir, "solve.h5")
+            if work_dir and os.path.isfile(os.path.join(work_dir, "solve.h5"))
+            else (active_h5 if active_h5 and os.path.isfile(active_h5) else None)
+        )
+        int_cand = (
+            os.path.join(work_dir, "integrated.h5")
+            if work_dir and os.path.isfile(os.path.join(work_dir, "integrated.h5"))
+            else (
+                active_h5
+                if active_h5
+                and os.path.isfile(active_h5)
+                and "integrat" in os.path.basename(active_h5).lower()
+                else None
+            )
+        )
+        imgs_cand = (
+            active_imgs
+            if active_imgs and os.path.isfile(active_imgs)
+            else (
+                os.path.join(work_dir, "merged.h5")
+                if work_dir and os.path.isfile(os.path.join(work_dir, "merged.h5"))
+                else None
+            )
+        )
+        d_min_val = float(p.get("symmetry_d_min") or p.get("d_min") or 2.0)
+        return detect_symmetry_report(
+            work_dir=work_dir,
+            images_h5=imgs_cand,
+            solve_h5=solve_cand,
+            integrated_h5=int_cand,
+            instrument=str(p.get("instrument") or "CG4D"),
+            d_min=d_min_val,
+            sohncke=bool(blind_flags["sohncke"]),
+        )
+
+    def apply_space_group(
+        self,
+        params: dict[str, Any] | None = None,
+        *,
+        replay_h5: str | None = None,
+        images_h5: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a selected space group to the active workspace's solve/integrated/MTZ artifacts."""
+        from subhkl.viz.blind_workflow import apply_detected_space_group
+
+        p = dict(params or {})
+        sg_target = str(p.get("space_group") or "").strip()
+        if not sg_target:
+            raise ValueError("space_group is required")
+        active_h5 = str(
+            replay_h5 or p.get("peaks_file") or self.replay_h5 or ""
+        ).strip()
+        active_imgs = str(images_h5 or p.get("images_file") or "").strip()
+        work_dir: str | None = None
+        for cand in (active_h5, active_imgs):
+            if cand and os.path.isfile(cand):
+                work_dir = os.path.dirname(os.path.abspath(cand))
+                break
+        solve_cand = (
+            os.path.join(work_dir, "solve.h5")
+            if work_dir and os.path.isfile(os.path.join(work_dir, "solve.h5"))
+            else (
+                active_h5
+                if active_h5
+                and os.path.isfile(active_h5)
+                and "integrat" not in os.path.basename(active_h5).lower()
+                else None
+            )
+        )
+        int_cand = (
+            os.path.join(work_dir, "integrated.h5")
+            if work_dir and os.path.isfile(os.path.join(work_dir, "integrated.h5"))
+            else (
+                active_h5
+                if active_h5
+                and os.path.isfile(active_h5)
+                and "integrat" in os.path.basename(active_h5).lower()
+                else None
+            )
+        )
+        return apply_detected_space_group(
+            sg_target,
+            work_dir=work_dir,
+            solve_h5=solve_cand,
+            integrated_h5=int_cand,
+        )
 
     def submit_galaxy_stage(
         self,
@@ -4187,14 +4303,28 @@ class NovaGalaxyPipelineRunner:
             import h5py
             import numpy as np
 
+            from subhkl.viz.blind_workflow import (
+                BLIND_SG_SENTINELS,
+                parse_blind_flags,
+                strip_placeholder_cell_from_merged,
+            )
+
             params = job_record.get("params") or {}
+            blind_flags = parse_blind_flags(params)
             inst_val = str(
                 job_record.get("instrument") or params.get("instrument") or ""
             ).strip()
             sg_val = str(params.get("space_group") or "").strip()
-            raw_cell = params.get("cell")
-            if not (isinstance(raw_cell, (list, tuple)) and len(raw_cell) == 6) and all(
-                k in params for k in ("a", "b", "c", "alpha", "beta", "gamma")
+            if blind_flags["blind_symmetry"] or sg_val.lower() in BLIND_SG_SENTINELS:
+                sg_val = ""
+            raw_cell = None if blind_flags["blind_cell"] else params.get("cell")
+            if (
+                not blind_flags["blind_cell"]
+                and not (isinstance(raw_cell, (list, tuple)) and len(raw_cell) == 6)
+                and all(
+                    params.get(k) not in (None, "")
+                    for k in ("a", "b", "c", "alpha", "beta", "gamma")
+                )
             ):
                 raw_cell = [
                     float(params["a"]),
@@ -4256,6 +4386,12 @@ class NovaGalaxyPipelineRunner:
                 if sg_val and "sample/space_group" not in hf:
                     grp = hf.require_group("sample")
                     grp["space_group"] = np.bytes_(sg_val)
+            if blind_flags["blind_cell"] or blind_flags["blind_symmetry"]:
+                strip_placeholder_cell_from_merged(
+                    h5_path,
+                    blind_cell=blind_flags["blind_cell"],
+                    blind_symmetry=blind_flags["blind_symmetry"],
+                )
 
     def _stamp_derived_h5_provenance(
         self,
@@ -4325,8 +4461,16 @@ class NovaGalaxyPipelineRunner:
                         del hf["instrument"]
                     igrp = hf.require_group("instrument")
                     igrp.create_dataset("wavelength", data=merged_wl)
+                from subhkl.viz.blind_workflow import BLIND_SG_SENTINELS
+
                 sg_s = str(p_dict.get("space_group") or "").strip()
-                if sg_s and "sample/space_group" not in hf and "space_group" not in hf:
+                if (
+                    sg_s
+                    and sg_s.lower() not in BLIND_SG_SENTINELS
+                    and not p_dict.get("blind_symmetry")
+                    and "sample/space_group" not in hf
+                    and "space_group" not in hf
+                ):
                     sgrp = hf.require_group("sample")
                     sgrp["space_group"] = np.bytes_(sg_s)
 
@@ -5865,7 +6009,17 @@ class NovaGalaxyPipelineRunner:
                 f"[nova -> galaxy] Attached to Galaxy history_id={store.history_id} on {self.galaxy_url}\n"
             )
 
-            if all(k in params for k in ("a", "b", "c", "alpha", "beta", "gamma")):
+            from subhkl.viz.blind_workflow import (
+                PLACEHOLDER_BLIND_CELL,
+                parse_blind_flags,
+                resolve_integration_space_group,
+            )
+
+            blind_flags = parse_blind_flags(params)
+            if not blind_flags["blind_cell"] and all(
+                params.get(k) not in (None, "")
+                for k in ("a", "b", "c", "alpha", "beta", "gamma")
+            ):
                 raw_cell = [
                     params["a"],
                     params["b"],
@@ -5874,15 +6028,14 @@ class NovaGalaxyPipelineRunner:
                     params["beta"],
                     params["gamma"],
                 ]
+            elif (
+                not blind_flags["blind_cell"]
+                and isinstance(params.get("cell"), (list, tuple))
+                and len(params["cell"]) >= 6
+            ):
+                raw_cell = list(params["cell"][:6])
             else:
-                raw_cell = params.get("cell") or [
-                    params.get("a", 68.7),
-                    params.get("b", 69.8),
-                    params.get("c", 156.9),
-                    params.get("alpha", 90.0),
-                    params.get("beta", 90.0),
-                    params.get("gamma", 90.0),
-                ]
+                raw_cell = list(PLACEHOLDER_BLIND_CELL)
             if "wavelength_min" in params or "wavelength_max" in params:
                 wl = [
                     float(params.get("wavelength_min", 2.8)),
@@ -6062,6 +6215,11 @@ class NovaGalaxyPipelineRunner:
                 )
                 idx_id = self._ensure_galaxy_h5_dataset(store, solve_path, job_record)
                 d_min_req = float(params.get("d_min") or round(0.5 * float(wl[0]), 2))
+                int_sg_gx = resolve_integration_space_group(
+                    solve_path,
+                    sg,
+                    blind_symmetry=blind_flags["blind_symmetry"],
+                )
                 tool_inputs = {
                     "scan": {"src": "hda", "id": scan_id},
                     "indexer": {"src": "hda", "id": idx_id},
@@ -6069,7 +6227,7 @@ class NovaGalaxyPipelineRunner:
                     "dMin": round(d_min_req, 3),
                     "wavelengthMin": float(wl[0]),
                     "wavelengthMax": float(wl[1]),
-                    "space": sg,
+                    "space": int_sg_gx,
                 }
             elif stage_id == "reduce":
                 raw_nxs = self._resolve_raw_nexus_inputs(params, work_dir)
@@ -6230,6 +6388,11 @@ class NovaGalaxyPipelineRunner:
                         f"Galaxy Pulsar queue on {self.galaxy_url} is stalled in state=new"
                     )
                 primary_tool = "imaginex_subhkl_prepare_peaks"
+                prep_sg_gx = (
+                    "P 1"
+                    if blind_flags["blind_symmetry"] or not str(sg or "").strip()
+                    else str(sg)
+                )
                 tool_inputs = {
                     "instrument": inst,
                     "a": float(raw_cell[0]),
@@ -6238,7 +6401,7 @@ class NovaGalaxyPipelineRunner:
                     "alpha": float(raw_cell[3]),
                     "beta": float(raw_cell[4]),
                     "gamma": float(raw_cell[5]),
-                    "spaceGroup": sg,
+                    "spaceGroup": prep_sg_gx,
                     "wavelengthMin": float(wl[0]),
                     "wavelengthMax": float(wl[1]),
                 }
@@ -8169,8 +8332,22 @@ class NovaGalaxyPipelineRunner:
         import subprocess
         import sys
 
+        from subhkl.viz.blind_workflow import (
+            BLIND_SG_SENTINELS,
+            PLACEHOLDER_BLIND_CELL,
+            detect_symmetry_report,
+            parse_blind_flags,
+            read_blind_metadata,
+            resolve_integration_space_group,
+            stamp_blind_metadata,
+        )
+
         preserve_downstream = bool(preserve_downstream or params.get("hydrate_only"))
-        if all(k in params for k in ("a", "b", "c", "alpha", "beta", "gamma")):
+        blind_flags = parse_blind_flags(params)
+        if not blind_flags["blind_cell"] and all(
+            params.get(k) not in (None, "")
+            for k in ("a", "b", "c", "alpha", "beta", "gamma")
+        ):
             raw_cell = [
                 params["a"],
                 params["b"],
@@ -8179,15 +8356,14 @@ class NovaGalaxyPipelineRunner:
                 params["beta"],
                 params["gamma"],
             ]
+        elif (
+            not blind_flags["blind_cell"]
+            and isinstance(params.get("cell"), (list, tuple))
+            and len(params["cell"]) >= 6
+        ):
+            raw_cell = list(params["cell"][:6])
         else:
-            raw_cell = params.get("cell") or [
-                params.get("a", 68.7),
-                params.get("b", 69.8),
-                params.get("c", 156.9),
-                params.get("alpha", 90.0),
-                params.get("beta", 90.0),
-                params.get("gamma", 90.0),
-            ]
+            raw_cell = list(PLACEHOLDER_BLIND_CELL)
         cell_str = ",".join(str(float(x)) for x in raw_cell[:6])
         if "wavelength_min" in params or "wavelength_max" in params:
             wl = [
@@ -8197,7 +8373,13 @@ class NovaGalaxyPipelineRunner:
         else:
             wl = params.get("wavelength_range") or [2.8, 4.5]
         inst = params.get("instrument", "CG4D")
-        sg = params.get("space_group", "P 21 21 21")
+        raw_sg_param = str(params.get("space_group") or "").strip()
+        sg = (
+            "P 1"
+            if blind_flags["blind_symmetry"]
+            or raw_sg_param.lower() in BLIND_SG_SENTINELS
+            else raw_sg_param
+        )
         raw_img = params.get("images_file") or ""
         if (
             not raw_img
@@ -8417,8 +8599,22 @@ class NovaGalaxyPipelineRunner:
             reduce_cmds = [
                 shlex.join(r_cmd),
                 shlex.join(merge_cmd),
-                f"rm -f {shlex.quote(reduce_tmp_dir)}/*.reduce.h5",
             ]
+            if blind_flags["blind_cell"] or blind_flags["blind_symmetry"]:
+                strip_cmd = [
+                    py_reduce_bin,
+                    "-u",
+                    "-m",
+                    "subhkl.viz.blind_workflow",
+                    "strip-cell",
+                    out_h5,
+                ]
+                if blind_flags["blind_cell"]:
+                    strip_cmd.append("--blind-cell")
+                if blind_flags["blind_symmetry"]:
+                    strip_cmd.append("--blind-symmetry")
+                reduce_cmds.append(shlex.join(strip_cmd))
+            reduce_cmds.append(f"rm -f {shlex.quote(reduce_tmp_dir)}/*.reduce.h5")
             chained_reduce = (
                 f"set -e; export PYTHONPATH={shlex.quote(reduce_tmp_dir)}:${{PYTHONPATH:-}}; "
                 + " && ".join(reduce_cmds)
@@ -8462,39 +8658,99 @@ class NovaGalaxyPipelineRunner:
                                 rel_border_solve * min(int(_im_sh[1]), int(_im_sh[2]))
                             ),
                         )
-            inner_cmd = [
-                "python",
-                "-u",
-                "-m",
-                "subhkl.io.parser",
-                "solve",
-                merged_path,
-                out_h5,
-                "--instrument",
-                str(inst),
-                "--cell",
-                cell_str,
-                "--space-group",
-                str(sg),
-                "--wavelength-min",
-                str(wl[0]),
-                "--wavelength-max",
-                str(wl[1]),
-                "--d-min",
-                str(params.get("d_min") or round(0.5 * float(wl[0]), 2)),
-                "--border-width",
-                str(solve_bw_px),
-                "--refinement",
-                str(params.get("objective", "band")),
-            ]
-            if str(params.get("objective", "band")) == "band" and refine_modes_str:
-                inner_cmd.extend(["--refine-modes", refine_modes_str])
+            d_min_solve_str = str(params.get("d_min") or round(0.5 * float(wl[0]), 2))
             raw_bin_local = params.get("binning")
-            if (
-                raw_bin_local not in (None, "", "auto", "default")
-                and int(raw_bin_local) >= 1
-            ):
-                inner_cmd.extend(["--binning", str(int(raw_bin_local))])
+            use_blind_solver = bool(
+                blind_flags["blind_cell"] or blind_flags["blind_symmetry"]
+            )
+            if not use_blind_solver:
+                merged_bmeta = read_blind_metadata(merged_path) or {}
+                if merged_bmeta.get("blind_cell") and not params.get("cell"):
+                    use_blind_solver = True
+                    blind_flags["blind_cell"] = True
+            if use_blind_solver:
+                aligned_dest = os.path.join(work_dir, "aligned_merged.h5")
+                inner_cmd = [
+                    "python",
+                    "-u",
+                    "-m",
+                    "subhkl.viz.blind_workflow",
+                    "solve",
+                    merged_path,
+                    out_h5,
+                    "--instrument",
+                    str(inst),
+                    "--wavelength-min",
+                    str(wl[0]),
+                    "--wavelength-max",
+                    str(wl[1]),
+                    "--d-min",
+                    d_min_solve_str,
+                    "--border-width",
+                    str(solve_bw_px),
+                    "--aligned-out-h5",
+                    aligned_dest,
+                ]
+                if blind_flags["blind_cell"]:
+                    inner_cmd.append("--blind-cell")
+                else:
+                    inner_cmd.extend(["--cell", cell_str])
+                if blind_flags["blind_symmetry"]:
+                    inner_cmd.append("--blind-symmetry")
+                elif sg:
+                    inner_cmd.extend(["--space-group", str(sg)])
+                if refine_modes_str:
+                    inner_cmd.extend(["--refine-modes", refine_modes_str])
+                if (
+                    raw_bin_local not in (None, "", "auto", "default")
+                    and int(raw_bin_local) >= 1
+                ):
+                    inner_cmd.extend(["--binning", str(int(raw_bin_local))])
+                if blind_flags["cell_volume"] is not None:
+                    inner_cmd.extend(["--cell-volume", str(blind_flags["cell_volume"])])
+                if blind_flags["cell_length"] is not None:
+                    inner_cmd.extend(["--cell-length", str(blind_flags["cell_length"])])
+                if blind_flags["geometry_from_h5"]:
+                    inner_cmd.extend(
+                        ["--geometry-from-h5", str(blind_flags["geometry_from_h5"])]
+                    )
+            else:
+                inner_cmd = [
+                    "python",
+                    "-u",
+                    "-m",
+                    "subhkl.io.parser",
+                    "solve",
+                    merged_path,
+                    out_h5,
+                    "--instrument",
+                    str(inst),
+                    "--cell",
+                    cell_str,
+                    "--space-group",
+                    str(sg),
+                    "--wavelength-min",
+                    str(wl[0]),
+                    "--wavelength-max",
+                    str(wl[1]),
+                    "--d-min",
+                    d_min_solve_str,
+                    "--border-width",
+                    str(solve_bw_px),
+                    "--refinement",
+                    str(params.get("objective", "band")),
+                ]
+                if str(params.get("objective", "band")) == "band" and refine_modes_str:
+                    inner_cmd.extend(["--refine-modes", refine_modes_str])
+                if (
+                    raw_bin_local not in (None, "", "auto", "default")
+                    and int(raw_bin_local) >= 1
+                ):
+                    inner_cmd.extend(["--binning", str(int(raw_bin_local))])
+                if blind_flags["geometry_from_h5"]:
+                    inner_cmd.extend(
+                        ["--geometry-from-h5", str(blind_flags["geometry_from_h5"])]
+                    )
         elif (
             stage_id == "integrate"
             and os.path.isfile(merged_path)
@@ -8519,13 +8775,24 @@ class NovaGalaxyPipelineRunner:
                     has_solve_mask = (
                         "detector/pixel_mask" in _sf and "detector/mask_bank_ids" in _sf
                     )
+            solve_bmeta = read_blind_metadata(solve_path) or {}
+            int_images_path = merged_path
+            if solve_bmeta.get("aligned_images_h5") and os.path.isfile(
+                str(solve_bmeta["aligned_images_h5"])
+            ):
+                int_images_path = str(solve_bmeta["aligned_images_h5"])
+            int_sg = resolve_integration_space_group(
+                solve_path,
+                raw_sg_param,
+                blind_symmetry=blind_flags["blind_symmetry"],
+            )
             pred_cmd = [
                 "python",
                 "-u",
                 "-m",
                 "subhkl.io.parser",
                 "peak-predictor",
-                merged_path,
+                int_images_path,
                 str(inst),
                 solve_path,
                 pred_tmp_h5,
@@ -8536,7 +8803,7 @@ class NovaGalaxyPipelineRunner:
                 "--wavel-max",
                 str(wl[1]),
                 "--space-group",
-                str(sg),
+                str(int_sg),
                 "--rel-border-width",
                 str(round(rel_border, 4)),
             ]
@@ -8548,7 +8815,7 @@ class NovaGalaxyPipelineRunner:
                 "-m",
                 "subhkl.io.parser",
                 "integrator",
-                merged_path,
+                int_images_path,
                 str(inst),
                 pred_tmp_h5,
                 out_h5,
@@ -8573,6 +8840,8 @@ class NovaGalaxyPipelineRunner:
                 "mtz-exporter",
                 out_h5,
                 mtz_tmp_path,
+                "--space-group",
+                str(int_sg),
                 "--predictions-file",
                 pred_tmp_h5,
                 "--corrections-file",
@@ -8832,6 +9101,14 @@ class NovaGalaxyPipelineRunner:
                     os.path.dirname(os.path.realpath(p)),
                 )
             }
+            geom_mount_dirs = (
+                {
+                    os.path.dirname(os.path.abspath(blind_flags["geometry_from_h5"])),
+                    os.path.dirname(os.path.realpath(blind_flags["geometry_from_h5"])),
+                }
+                if blind_flags.get("geometry_from_h5")
+                else set()
+            )
             mount_dirs = sorted(
                 {
                     os.path.dirname(merged_path),
@@ -8840,6 +9117,7 @@ class NovaGalaxyPipelineRunner:
                     staging_root,
                     tempfile.gettempdir(),
                     *raw_dirs,
+                    *geom_mount_dirs,
                 }
             )
             cmd = [
@@ -9256,6 +9534,14 @@ class NovaGalaxyPipelineRunner:
                             self._stamp_derived_h5_provenance(
                                 integrated_dest, merged_path=merged_path, params=params
                             )
+                            solve_bmeta_done = read_blind_metadata(solve_path) or {}
+                            if blind_flags["blind_symmetry"] or solve_bmeta_done.get(
+                                "blind_symmetry"
+                            ):
+                                stamp_blind_metadata(
+                                    integrated_dest,
+                                    blind_symmetry=True,
+                                )
                             _chmod_world_rw(integrated_dest, is_dir=False)
                             final_h5 = integrated_dest
                             job_record["stdout"] += (
@@ -9267,6 +9553,47 @@ class NovaGalaxyPipelineRunner:
                                 job_record["stdout"] += (
                                     f"[subhkl] Saved reflections.mtz -> {mtz_dest}\n"
                                 )
+                            if blind_flags["blind_symmetry"] or solve_bmeta_done.get(
+                                "blind_symmetry"
+                            ):
+                                try:
+                                    from subhkl.search.blind_cell import has_events
+
+                                    sym_imgs = (
+                                        str(solve_bmeta_done["aligned_images_h5"])
+                                        if solve_bmeta_done.get("aligned_images_h5")
+                                        and os.path.isfile(
+                                            str(solve_bmeta_done["aligned_images_h5"])
+                                        )
+                                        else merged_path
+                                    )
+                                    if os.path.isfile(sym_imgs) and has_events(
+                                        sym_imgs
+                                    ):
+                                        sym_rep = detect_symmetry_report(
+                                            work_dir=work_dir,
+                                            images_h5=sym_imgs,
+                                            solve_h5=solve_path,
+                                            integrated_h5=integrated_dest,
+                                            instrument=str(inst),
+                                            d_min=max(
+                                                1.5,
+                                                float(
+                                                    params.get("d_min")
+                                                    or round(0.5 * float(wl[0]), 2)
+                                                ),
+                                            ),
+                                            sohncke=bool(blind_flags["sohncke"]),
+                                        )
+                                        job_record["stdout"] += (
+                                            f"[symmetry] TOF point group {sym_rep.get('point_group')} "
+                                            f"(Laue {sym_rep.get('laue_class')}), recommended space group: "
+                                            f"{sym_rep.get('recommended_space_group')}\n"
+                                        )
+                                except _NOVA_RECOVERABLE_ERRORS as sym_exc:
+                                    job_record["stdout"] += (
+                                        f"[symmetry] Note: {sym_exc}\n"
+                                    )
                         except _NOVA_RECOVERABLE_ERRORS as copy_exc:
                             job_record["stdout"] += (
                                 f"\n[subhkl] Warning saving integrated outputs: {copy_exc}\n"
@@ -9339,6 +9666,36 @@ class NovaGalaxyPipelineRunner:
                             "merge_table.html",
                         ):
                             _chmod_world_rw(os.path.join(work_dir, _mfn), is_dir=False)
+                        merge_bmeta = read_blind_metadata(target_int, solve_dest) or {}
+                        if (
+                            blind_flags["blind_symmetry"]
+                            or merge_bmeta.get("blind_symmetry")
+                        ) and os.path.isfile(os.path.join(work_dir, "merged.mtz")):
+                            with contextlib.suppress(*_NOVA_RECOVERABLE_ERRORS):
+                                sym_rep_m = detect_symmetry_report(
+                                    work_dir=work_dir,
+                                    images_h5=merged_path,
+                                    solve_h5=solve_dest
+                                    if os.path.isfile(solve_dest)
+                                    else None,
+                                    integrated_h5=target_int
+                                    if os.path.isfile(str(target_int or ""))
+                                    else None,
+                                    instrument=str(inst),
+                                    d_min=max(
+                                        1.5,
+                                        float(
+                                            params.get("d_min")
+                                            or round(0.5 * float(wl[0]), 2)
+                                        ),
+                                    ),
+                                    sohncke=bool(blind_flags["sohncke"]),
+                                )
+                                job_record["stdout"] += (
+                                    f"[symmetry] Quasi-Laue hypothesis: point group "
+                                    f"{sym_rep_m.get('point_group')} (Laue {sym_rep_m.get('laue_class')}), "
+                                    f"top candidate: {sym_rep_m.get('recommended_space_group')}\n"
+                                )
                         if self.is_connected:
 
                             def _bg_upload_merge(_wdir: str = work_dir) -> None:
@@ -11309,21 +11666,78 @@ def serve_rainbow_zones(
                 self.wfile.write(body)
                 return
 
-            if req_path == "/api/pipeline/run":
+            if req_path in (
+                "/api/pipeline/detect_symmetry",
+                "/api/pipeline/apply_space_group",
+            ):
                 content_len = int(self.headers.get("Content-Length", "0") or 0)
                 raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
                 try:
                     req_json = json.loads(raw_body.decode("utf-8") or "{}")
+                    with vm_lock:
+                        cur_imgs = vm.payload_kwargs.get("images_h5") or vm.payload.get(
+                            "images_h5"
+                        )
+                        cur_replay = vm.replay_h5
+                        req_json.setdefault(
+                            "instrument", vm.payload.get("instrument", "CG4D")
+                        )
+                        req_json.setdefault("d_min", vm.payload.get("d_min", 2.0))
+                    if req_path == "/api/pipeline/detect_symmetry":
+                        result = vm.pipeline_runner.detect_symmetry(
+                            req_json,
+                            replay_h5=cur_replay,
+                            images_h5=cur_imgs,
+                        )
+                        with vm_lock:
+                            if vm.replay_h5 and os.path.isfile(str(vm.replay_h5)):
+                                vm.reload()
+                            result["payload"] = vm.payload
+                    else:
+                        result = vm.pipeline_runner.apply_space_group(
+                            req_json,
+                            replay_h5=cur_replay,
+                            images_h5=cur_imgs,
+                        )
+                        with vm_lock:
+                            vm.payload_kwargs["space_group"] = result["space_group"]
+                            if vm.replay_h5 and os.path.isfile(str(vm.replay_h5)):
+                                vm.reload()
+                            else:
+                                vm.payload["space_group"] = result["space_group"]
+                            result["payload"] = vm.payload
+                    code = 200
+                except _NOVA_RECOVERABLE_ERRORS as exc:
+                    result = {"status": "error", "error": str(exc)}
+                    code = 400
+                body = json.dumps(result).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if req_path == "/api/pipeline/run":
+                content_len = int(self.headers.get("Content-Length", "0") or 0)
+                raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+                try:
+                    from subhkl.viz.blind_workflow import parse_blind_flags
+
+                    req_json = json.loads(raw_body.decode("utf-8") or "{}")
                     stage_id = req_json.get("stage_id", "solve")
                     params = dict(req_json.get("params") or {})
+                    blind_flags = parse_blind_flags(params)
                     params.setdefault(
                         "instrument", vm.payload.get("instrument", "CG4D")
                     )
-                    params.setdefault(
-                        "space_group", vm.payload.get("space_group", "P 1")
-                    )
-                    if all(
-                        k in params for k in ("a", "b", "c", "alpha", "beta", "gamma")
+                    if not blind_flags["blind_symmetry"]:
+                        params.setdefault(
+                            "space_group", vm.payload.get("space_group", "P 1")
+                        )
+                    if not blind_flags["blind_cell"] and all(
+                        params.get(k) not in (None, "")
+                        for k in ("a", "b", "c", "alpha", "beta", "gamma")
                     ):
                         params["cell"] = [
                             float(params["a"]),
@@ -11333,7 +11747,7 @@ def serve_rainbow_zones(
                             float(params["beta"]),
                             float(params["gamma"]),
                         ]
-                    elif vm.payload.get("cell"):
+                    elif not blind_flags["blind_cell"] and vm.payload.get("cell"):
                         params.setdefault("cell", vm.payload.get("cell"))
                     if "wavelength_min" in params and "wavelength_max" in params:
                         params["wavelength_range"] = [
