@@ -568,7 +568,8 @@ def test_careless_merge_stamping_and_wulff_symmetry_orbits(tmp_path):
     assert "btn-wulff-scope" in html
     assert "btn-wulff-frame" not in html
     assert "btn-wulff-couple" not in html
-    assert "sel-wulff-color" in html
+    assert "sel-wulff-color" not in html
+    assert 'id="sel-spot-color"' in html
     assert "wulff-merge-bar" in html
     assert "btn-files-toggle" in html
     assert "files-drawer" in html
@@ -2115,7 +2116,9 @@ def test_reopen_history_merged_h5_preserves_dataset_id_and_discovers_images(
     assert 'id="slider-wl-max"' in html_doc
     assert 'id="wl-knob-min"' in html_doc and ">[</button>" in html_doc
     assert 'id="wl-knob-max"' in html_doc and ">]</button>" in html_doc
-    assert "Unit cell / Params" in html_doc
+    assert "Unit Cell..." in html_doc
+    assert 'id="mtz-status-badge"' in html_doc
+    assert "updateMtzStatusBadge" in html_doc
     assert 'id="inp-lmin"' not in html_doc
     assert 'id="inp-lmax"' not in html_doc
     assert 'id="inp-dmin"' not in html_doc
@@ -3403,10 +3406,11 @@ syncWulffYawFromDetector();
 const gNeg10 = gForChiElDeg(-10.0, 0.0);
 const friedelNeg10AtPos10 = projectToWulff([-gNeg10[0], -gNeg10[1], -gNeg10[2]], 100, 100, 80);
 
-// Warm Geyser-inspired quantile-normalized divergent I/σ scale:
+// Warm Geyser-inspired 0–100th percentile (empirical CDF / inverse CDF) divergent I/σ scale:
 // Sea-Teal (-3.0) -> Champagne-Gold median (+3.0) -> Solar Tangerine -> Flame-Vermilion (+40.0)
+state.colorPercentile = 0.50;
 state.colorCrossover = 0.38;
-const testBounds = {{ min: -3.0, q25: 0.5, median: 3.0, q75: 9.0, max: 40.0, pNeg: 1.0, pPos: 0.72 }};
+const testBounds = {{ min: -3.0, q25: 0.5, median: 3.0, q75: 9.0, max: 40.0 }};
 const colMissing = isigiToColor(NaN, 1.0, testBounds);
 const colLowPole = isigiToColor(-3.0, 1.0, testBounds);
 const colBelowMed = isigiToColor(0.0, 1.0, testBounds);
@@ -3414,15 +3418,15 @@ const colMedGold = isigiToColor(3.0, 1.0, testBounds);
 const colWarmMid = isigiToColor(14.0, 1.0, testBounds);
 const colFlameHi = isigiToColor(150.0, 1.0, testBounds);
 
-// Crossover knob: dragging right (0.84) widens the warm center band so moderate +8σ stays closer to Champagne-Gold;
-// dragging left (0.12) sharpens contrast around median so +8σ shifts strongly toward Tangerine/Flame-Vermilion
-state.colorCrossover = 0.84;
+// Percentile slider knob: dragging right (0.84 = P84%) moves midpoint up so moderate +8σ stays closer to Champagne-Gold;
+// dragging left (0.12 = P12%) moves midpoint down so +8σ shifts strongly toward Tangerine/Flame-Vermilion
+state.colorPercentile = 0.84;
 const colMidRightKnob = isigiToColor(8.0, 1.0, testBounds);
-state.colorCrossover = 0.12;
+state.colorPercentile = 0.12;
 const colMidLeftKnob = isigiToColor(8.0, 1.0, testBounds);
-state.colorCrossover = 0.38;
+state.colorPercentile = 0.50;
 
-const gradIsigi = buildColorscaleGradientSpec("isigi", 0.38);
+const gradIsigi = buildColorscaleGradientSpec("isigi", 0.50);
 const gradWl = buildColorscaleGradientSpec("wavelength", 0.50);
 
 // Parallax trigger gating: off on plain hover AND off on mouse-button pan/drag;
@@ -7767,7 +7771,7 @@ def test_wilson_prior_default_mean_calibrated_residual_colorbar_and_single_table
         js_harness = f"""
 const DEFAULT_COLOR_CROSSOVER = 0.38;
 const ORBIT_PALETTE = ["#ff38b4", "#00e5ff"];
-const state = {{ colorCrossover: 0.38, peakSource: "integrated", lamMin: 1.0, lamMax: 3.0 }};
+const state = {{ colorPercentile: 0.50, colorCrossover: 0.38, peakSource: "integrated", lamMin: 1.0, lamMax: 3.0 }};
 const DATA = {{ mtz_overlay_name: "" }};
 let _dynPredEpoch = 0;
 let _peakDataAvailabilitySig = "";
@@ -7775,7 +7779,7 @@ let _peakDataAvailability = {{
   hasIsigi: false, hasMtzIsigi: false, hasResiduals: false, hasScales: false,
   isigiTop: 40.0, mtzIsigiTop: 40.0, resMin: -3.0, resMax: 3.0, resMedian: 0.0, resMean: 0.0,
 }};
-// Include a massive positive outlier (+590000.0) that previously blew up mean (μ=98341.0) and resMax!
+// Include a massive positive outlier (+590000.0) that previously blew up mean (μ=98341.0) and crushed moderate residuals!
 const SAMPLE_PEAKS = [
   {{ id: 1, careless_residual: -2.0 }},
   {{ id: 2, careless_residual: 4.0 }},
@@ -7783,7 +7787,7 @@ const SAMPLE_PEAKS = [
   {{ id: 4, careless_residual: 12.0 }},
   {{ id: 5, careless_residual: 16.0 }},
   {{ id: 6, careless_residual: 590000.0 }},
-]; // sorted: [-2, 4, 8, 12, 16, 590000] -> median = 10.0, outlier fenced far below 590000
+]; // sorted: [-2, 4, 8, 12, 16, 590000] -> median = 10.0, empirical CDF keeps 16.0 at P80% unaffected by +590000!
 const PEAKS = [SAMPLE_PEAKS[0], SAMPLE_PEAKS[2]];
 function isigiToColor() {{ return "rgba(0,0,0,1)"; }}
 function scaleToColor() {{ return "rgba(0,0,0,1)"; }}
@@ -7791,7 +7795,7 @@ function hexToRgba() {{ return "rgba(0,0,0,1)"; }}
 function wavelengthToColor() {{ return "rgba(0,0,0,1)"; }}
 {"\n".join(extracted)}
 const avail = getPeakDataAvailability();
-const spec = buildColorscaleGradientSpec("residual", 0.38);
+const spec = buildColorscaleGradientSpec("residual", 0.50);
 console.log(JSON.stringify({{
   avail: {{ resMin: avail.resMin, resMax: avail.resMax, resMedian: avail.resMedian, resMean: avail.resMean }},
   colMin: residualToColor(avail.resMin, 1.0),
@@ -7809,20 +7813,20 @@ console.log(JSON.stringify({{
         assert out["avail"]["resMedian"] == 10.0
         assert out["avail"]["resMean"] == 10.0
         assert out["avail"]["resMin"] == -2.0
-        # Extreme +590000 outlier is fenced instead of stretching colorbar to 590000
-        assert 16.0 <= out["avail"]["resMax"] < 100.0
+        assert out["avail"]["resMax"] == 590000.0
         assert out["colMin"] == "rgba(30, 170, 255, 1.000)"
         assert out["colMed"] == "rgba(248, 250, 252, 1.000)"
         assert out["colOutlier"] == "rgba(244, 63, 94, 1.000)"
+        assert out["colAboveMed"] != out["colOutlier"]
         # Positive residual +4.0 is below dataset median (+10.0), so it tints toward blue (b > r)
         r_lo, _, b_lo = [int(x) for x in re.findall(r"\d+", out["colBelowMed"])[:3]]
         assert b_lo > r_lo
-        # Residual +16.0 is above dataset median (+10.0), so it tints toward red (r > b)
+        # Residual +16.0 is above dataset median (+10.0) at P80%, so it tints strongly toward red despite +590000 outlier!
         r_hi, _, b_hi = [int(x) for x in re.findall(r"\d+", out["colAboveMed"])[:3]]
-        assert r_hi > b_hi
+        assert r_hi > b_hi + 40
         assert "μ=" not in out["spec"]["label"]
-        assert " · 10.0 · " in out["spec"]["label"]
-        assert "median 10.0σ" in out["spec"]["tooltip"]
+        assert " · 10.0 (P50%) · " in out["spec"]["label"]
+        assert "P50%=10.0σ" in out["spec"]["tooltip"]
         assert "rgba(248, 250, 252, 1.000) 50.0%" in out["spec"]["gradient"]
 
 
@@ -10360,6 +10364,7 @@ def test_divergent_quantile_isigi_colorscale_and_signed_mtz(tmp_path) -> None:
 const DEFAULT_COLOR_CROSSOVER = 0.38;
 const ORBIT_PALETTE = ["#ff38b4", "#00e5ff"];
 const state = {{
+  colorPercentile: 0.50,
   colorCrossover: 0.38,
   peakSource: "integrated",
   wulffColorMode: "isigi",
@@ -10389,7 +10394,7 @@ const colExtremeNeg = isigiToColor(-999.0, 1.0, b);
 const resLo = residualToColor(avail.resMin, 1.0, avail);
 const resMed = residualToColor(avail.resMedian, 1.0, avail);
 const resHi = residualToColor(avail.resMax, 1.0, avail);
-const specIsigi = buildColorscaleGradientSpec("isigi", 0.38);
+const specIsigi = buildColorscaleGradientSpec("isigi", 0.50);
 
 // Also check truncated positive-only frame I/σ >= 2.5 (e.g. single-frame peak finder threshold)
 const truncBounds = computeQuantileScaleBounds(
@@ -10426,10 +10431,11 @@ console.log(JSON.stringify({{
     assert abs(out["signedNegMtz"] - (-3.0)) < 1e-6
 
     b = out["bounds"]
-    # Unbiased PEAKS median (~0.8..2.0) used instead of top-k SAMPLE_PEAKS (>600), and [-999, +76M] outliers fenced!
-    assert -15.0 < b["min"] < 0.0
+    # Unbiased PEAKS median (~0.8..2.0) & IQR used instead of top-k SAMPLE_PEAKS (>600), spanning full 0-100th percentile
+    assert b["min"] == -999.0
     assert 0.0 < b["median"] < 4.0
-    assert 6.0 < b["max"] < 30.0
+    assert 1.5 < b["q75"] < 10.0
+    assert b["max"] == 76_682_336.0
     assert out["colExtremePos"] == out["colHi"] == "rgba(232, 56, 24, 1.000)"
     assert out["colExtremeNeg"] == out["colLo"] == "rgba(20, 184, 166, 1.000)"
     assert out["colMed"] == "rgba(254, 232, 170, 1.000)"
@@ -10518,7 +10524,7 @@ def test_slider_direct_numerical_input_integ_button_and_stationary_scope_btn(
         )
         is not None
     )
-    assert re.search(r"#btn-wulff-scope\s*\{[^}]*width:\s*54px", html) is not None
+    assert re.search(r"#btn-wulff-scope\s*\{[^}]*width:\s*58px", html) is not None
     assert re.search(r"#stereo-title\s*\{[^}]*flex:\s*1\s+1\s+0", html) is not None
     assert (
         re.search(r"\.stereo-win-controls\s*\{[^}]*margin-left:\s*auto", html)
@@ -10779,6 +10785,12 @@ const expandSplitCaret = els["btn-wulff-expand"]["data-caret"];
 const expandSplitHtml = els["btn-wulff-expand"].innerHTML;
 const expandSplitTip = els["btn-wulff-expand"].title;
 
+state.wulffScope = "all_peaks";
+syncWulffUI();
+const scopeAllPeaksLbl = els["btn-wulff-scope"].textContent;
+const scopeAllPeaksTip = els["btn-wulff-scope"].title;
+const stereoTitleAllPeaks = els["stereo-title"].textContent;
+
 console.log(JSON.stringify({{
   tabOpenedMax,
   afterWl,
@@ -10798,6 +10810,9 @@ console.log(JSON.stringify({{
   scopeAllLbl,
   scopeAllTip,
   stereoTitleAll,
+  scopeAllPeaksLbl,
+  scopeAllPeaksTip,
+  stereoTitleAllPeaks,
   expandCornerCaret,
   expandCornerHtml,
   expandCornerTip,
@@ -10839,6 +10854,9 @@ console.log(JSON.stringify({{
     assert out["scopeAllLbl"] == "All-Runs"
     assert "I/σ ≥ 2.5" in out["scopeAllTip"]
     assert "ALL-RUNS · I/σ ≥ 2.5" in out["stereoTitleAll"]
+    assert out["scopeAllPeaksLbl"] == "All-Peaks"
+    assert "independent of detector & goniometer" in out["scopeAllPeaksTip"]
+    assert "WULFF NET · ALL-PEAKS" in out["stereoTitleAllPeaks"]
 
     assert out["expandCornerCaret"] == "up"
     assert "3.5 10.5 8 6 12.5 10.5" in out["expandCornerHtml"]
@@ -13783,3 +13801,382 @@ console.log(JSON.stringify({{
     assert vm_out["optStatesPreMerge"]["fobs"]["disabled"] is True
     assert vm_out["optStatesPreMerge"]["ipred_isigi"]["disabled"] is True
     assert vm_out["blockedIpredMode"] == "mtz_fcalc"
+
+
+def test_split_view_preserves_wulff_and_detector_focus(tmp_path) -> None:
+    """Opening/closing Split View rescales detector pan so Wulff focus and visible detector center stay locked."""
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    from subhkl.viz.rainbow_zones import render_rainbow_html
+
+    if not shutil.which("node"):
+        return
+
+    payload = {
+        "instrument": "CG4D",
+        "space_group": "P 21 21 21",
+        "unit_cell": [54.0, 54.0, 54.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[0.0185, 0.0, 0.0], [0.0, 0.0185, 0.0], [0.0, 0.0, 0.0185]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [2.8, 4.5],
+        "d_min": 1.5,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [1, 0, -2],
+                "asu_hkl": [1, 0, 2],
+                "det_x": -150.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 2.4,
+                "wavelength": 3.4,
+                "intensity": 120.0,
+                "sigma": 4.0,
+                "q_hat": [-0.258819, 0.0, -0.965926],
+                "q_hat_lab": [-0.258819, 0.0, -0.965926],
+            }
+        ],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    assert "transition: opacity 0.16s ease;" in html_doc
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzSplit = { state, getDetectorPlotBox, detToScreen, getCenteredDetectorAzimuthDeg, setDetectorCenterAzimuthDeg, detectorChiToWulffAzimuthDeg, wulffAzimuthToDetectorChiDeg, syncWulffYawFromDetector, syncWulffUI, ensureDetectorLayoutSynced };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+function makeCtx() {
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {}, arc() {}, ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {}, stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+    setLineDash() {}, fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0.05", max: "0.95", step: "0.01",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 1200, height: 640, clientWidth: 1200, clientHeight: 640,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      const stereo = elems.get("stereo-inset");
+      const splitActive = Boolean(stereo && !stereo.classList.contains("hidden") && stereo.classList.contains("expanded"));
+      if (id === "canvas-detector" || id === "detector-pane") {
+        const w = splitActive ? 600 : 1200;
+        return { left: 0, top: 0, right: w, bottom: 640, width: w, height: 640 };
+      }
+      if (id === "canvas-stereo") {
+        const w = splitActive ? 600 : 230;
+        const h = splitActive ? 600 : 210;
+        return { left: splitActive ? 600 : 10, top: 0, right: (splitActive ? 600 : 10) + w, bottom: h, width: w, height: h };
+      }
+      return { left: 0, top: 0, right: 1200, bottom: 640, width: 1200, height: 640 };
+    },
+    getContext() { if (!el._ctx) el._ctx = makeCtx(); return el._ctx; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let rafCb = null;
+globalThis.requestAnimationFrame = (fn) => { rafCb = fn; return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+;
+const {
+  state, getDetectorPlotBox, detToScreen, getCenteredDetectorAzimuthDeg,
+  setDetectorCenterAzimuthDeg, detectorChiToWulffAzimuthDeg, syncWulffYawFromDetector,
+} = globalThis.__rzSplit;
+if (rafCb) { const cb = rafCb; rafCb = null; cb(); }
+
+// 1. Open stereo in Corner View (w = 1200) and rotate Wulff map to focus on chi = -150 deg (wulffYawDeg = -165 deg)
+getEl("btn-stereo-toggle").click();
+state.wulffYawDeg = detectorChiToWulffAzimuthDeg(-150.0);
+setDetectorCenterAzimuthDeg(-150.0);
+const cornerBox = getDetectorPlotBox(1200, 640);
+const cornerViewCenterX = cornerBox.originX + 0.5 * cornerBox.plotW;
+const [cornerPeakX] = detToScreen(-150.0, 0.0, 1200, 640, 0.0);
+
+// Expand to Split View (detector shrinks 1200 -> 600 px)
+getEl("btn-wulff-expand").click();
+const splitBox = getDetectorPlotBox(600, 640);
+const splitViewCenterX = splitBox.originX + 0.5 * splitBox.plotW;
+const [splitPeakX] = detToScreen(-150.0, 0.0, 600, 640, 0.0);
+const splitCenteredChi = getCenteredDetectorAzimuthDeg();
+const splitYawDeg = state.wulffYawDeg;
+
+// Collapse back to Corner View (600 -> 1200 px)
+getEl("btn-wulff-expand").click();
+const [restoredPeakX] = detToScreen(-150.0, 0.0, 1200, 640, 0.0);
+
+// 2. Close stereo (full-width 1200 px), zoom in (3x) and center on off-equatorial peak (chi = +72 deg, y = +0.18 m),
+//    then reopen directly in Split View (w = 600 px)
+getEl("btn-wulff-close").click();
+state.detZoom = 3.0;
+const fullBox = getDetectorPlotBox(1200, 640);
+const u72 = (72.0 - (-180.0)) / 360.0;
+const v18 = (0.18 - (-0.385)) / (0.385 - (-0.385));
+// Use detToScreen at pan=0 to solve exact pan placing (72 deg, +0.18 m) at (viewCenterX, viewCenterY)
+state.detPanX = 0.0;
+state.detPanY = 0.0;
+const [rawX0, rawY0] = detToScreen(72.0, 0.18, 1200, 640, 0.0);
+const fullCenterX = fullBox.originX + 0.5 * fullBox.plotW;
+const fullCenterY = fullBox.originY + 0.5 * fullBox.plotH;
+state.detPanX = fullCenterX - rawX0;
+state.detPanY = fullCenterY - rawY0;
+syncWulffYawFromDetector();
+
+state.wulffExpanded = true;
+getEl("btn-stereo-toggle").click();
+const splitBox2 = getDetectorPlotBox(600, 640);
+const splitCenter2X = splitBox2.originX + 0.5 * splitBox2.plotW;
+const splitCenter2Y = splitBox2.originY + 0.5 * splitBox2.plotH;
+const [zoomSplitX, zoomSplitY] = detToScreen(72.0, 0.18, 600, 640, 0.0);
+const zoomSplitChi = getCenteredDetectorAzimuthDeg();
+const zoomSplitYaw = state.wulffYawDeg;
+
+console.log(JSON.stringify({
+  cornerErrPx: Math.abs(cornerPeakX - cornerViewCenterX),
+  splitErrPx: Math.abs(splitPeakX - splitViewCenterX),
+  splitPeakX,
+  splitViewCenterX,
+  splitCenteredChi,
+  splitYawDeg,
+  restoredErrPx: Math.abs(restoredPeakX - cornerViewCenterX),
+  zoomSplitErrX: Math.abs(zoomSplitX - splitCenter2X),
+  zoomSplitErrY: Math.abs(zoomSplitY - splitCenter2Y),
+  zoomSplitChi,
+  zoomSplitYaw,
+}));
+"""
+    )
+    vm_file = tmp_path / "split_view_focus_vm.js"
+    vm_file.write_text(vm_js, encoding="utf-8")
+    vm_res = subprocess.run(
+        ["node", str(vm_file)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    out = json.loads(vm_res.stdout.strip().splitlines()[-1])
+    assert out["cornerErrPx"] < 1e-6
+    assert out["splitErrPx"] < 1e-6
+    assert (
+        abs(out["splitPeakX"] - 315.0) < 1.0
+    )  # centered in 600 px left pane, not at ~565-615 px
+    assert abs(out["splitCenteredChi"] - (-150.0)) < 1e-6
+    assert abs(out["splitYawDeg"] - (-165.0)) < 1e-6
+    assert out["restoredErrPx"] < 1e-6
+    assert out["zoomSplitErrX"] < 1e-6
+    assert out["zoomSplitErrY"] < 1e-6
+    assert abs(out["zoomSplitChi"] - 72.0) < 1e-6
+    assert abs(out["zoomSplitYaw"] - 126.0) < 1e-6
+
+
+def test_goniometer_kinematics_payload_and_instrument_specs(tmp_path):
+    """Verify Python goniometer kinematics decomposition, coupled DOF grouping, and HDF5 extraction."""
+    import h5py
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from subhkl.viz.rainbow_zones import (
+        _build_goniometer_dofs_spec,
+        _build_goniometer_kinematics_payload,
+        _build_instrument_goniometers_json,
+        _short_gonio_axis_label,
+        build_rainbow_zone_payload,
+    )
+
+    inst_gonios = json.loads(_build_instrument_goniometers_json())
+    assert "MANDI" in inst_gonios
+    assert "CG4D" in inst_gonios
+    assert "SNAP" in inst_gonios
+
+    # CG4D has 5 stages grouped into 4 independent DOFs: omega, alpha (coupled [1, 3] at 45°), kappa, phi
+    cg4d_spec = inst_gonios["CG4D"]
+    assert len(cg4d_spec["names"]) == 5
+    assert [d["stage_indices"] for d in cg4d_spec["dofs"]] == [[0], [1, 3], [2], [4]]
+    assert [d["short_label"] for d in cg4d_spec["dofs"]] == ["ω", "α", "κ", "φ"]
+    assert np.isclose(cg4d_spec["default_angles_deg"][1], 45.0)
+    assert np.isclose(cg4d_spec["default_angles_deg"][3], 45.0)
+
+    # Also verify solve.h5 / merged.h5 stripped names (no #tilt/#antitilt flag!) group coupled alpha=45° cleanly
+    solve_names = [
+        "CG4D:Mot:omega",
+        "CG4D:Mot:alpha",
+        "CG4D:Mot:kappa",
+        "CG4D:Mot:alpha",
+        "CG4D:Mot:phi",
+    ]
+    solve_labels = [_short_gonio_axis_label(nm, i) for i, nm in enumerate(solve_names)]
+    solve_h5_dofs = _build_goniometer_dofs_spec(
+        solve_names,
+        [x[0] for x in solve_labels],
+        [x[1] for x in solve_labels],
+        np.array([0.0, 45.0, 0.0, 45.0, 70.0]),
+    )
+    assert [d["stage_indices"] for d in solve_h5_dofs] == [[0], [1, 3], [2], [4]]
+    assert [d["short_label"] for d in solve_h5_dofs] == ["ω", "α", "κ", "φ"]
+
+    # SNAP has 1 DOF (omega) -> decomposing R_frame = R_omega(38°) @ R_mount recovers omega ≈ 38° cleanly!
+    R_mount = Rotation.from_euler("xz", [7.5, -4.2], degrees=True).as_matrix()
+    R_snap_true = (
+        Rotation.from_rotvec(np.deg2rad(38.0) * np.array([0.0, 1.0, 0.0])).as_matrix()
+        @ R_mount
+    )
+    snap_kin = _build_goniometer_kinematics_payload(
+        instrument="SNAP",
+        gonio_axes=None,
+        decoded_gonio_names=[],
+        gonio_zero_offs=np.zeros(0, dtype=float),
+        angles_per_run_raw={},
+        R_single=R_snap_true,
+        R_per_run_all={0: R_snap_true},
+        active_frame=0,
+    )
+    assert len(snap_kin["dofs"]) == 1
+    assert abs(snap_kin["base_angles_deg"][0] - 38.0) < 1.5
+
+    # End-to-end HDF5 payload extraction with explicit goniometer/axes + angles across 2 runs
+    h5_path = tmp_path / "mandi_gonio_2runs.h5"
+    ang_r0 = [25.0, 32.0, -48.0]
+    ang_r1 = [-60.0, 18.0, 115.0]
+
+    def _euler_mandi(om, ch, ph):
+        r0 = Rotation.from_rotvec(
+            np.deg2rad(om) * np.array([0.0, 1.0, 0.0])
+        ).as_matrix()
+        r1 = Rotation.from_rotvec(
+            np.deg2rad(ch) * np.array([0.0, 0.0, 1.0])
+        ).as_matrix()
+        r2 = Rotation.from_rotvec(
+            np.deg2rad(ph) * np.array([0.0, 1.0, 0.0])
+        ).as_matrix()
+        return r0 @ r1 @ r2
+
+    R_stack = np.stack([_euler_mandi(*ang_r0), _euler_mandi(*ang_r1)], axis=0)
+    with h5py.File(h5_path, "w") as hf:
+        hf.attrs["instrument"] = "MANDI"
+        hf.create_dataset(
+            "files", data=np.array(["run0.nxs.h5", "run1.nxs.h5"], dtype="S16")
+        )
+        hf.create_dataset("file_offsets", data=np.array([0, 1], dtype=np.int32))
+        hf.create_dataset("bank_ids", data=np.array([32, 32], dtype=np.int32))
+        hf.create_dataset("images", data=np.zeros((2, 16, 16), dtype=np.float32))
+        gg = hf.create_group("goniometer")
+        gg.create_dataset("R", data=R_stack)
+        gg.create_dataset(
+            "axes",
+            data=np.array(
+                [[0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+                dtype=float,
+            ),
+        )
+        gg.create_dataset("names", data=np.array(["omega", "chi", "phi"], dtype="S12"))
+        gg.create_dataset("angles", data=np.array([ang_r0, ang_r1], dtype=float))
+        smp = hf.create_group("sample")
+        smp.create_dataset("U", data=np.eye(3))
+        smp.create_dataset("B", data=np.diag([0.05, 0.05, 0.05]))
+        smp.create_dataset("space_group", data=b"P 1")
+
+    pl = build_rainbow_zone_payload(replay_h5=str(h5_path), frame_index=1)
+    gk = pl["goniometer_kinematics"]
+    assert gk["names"] == ["omega", "chi", "phi"]
+    assert [d["short_label"] for d in gk["dofs"]] == ["ω", "χ", "φ"]
+    assert np.allclose(gk["base_angles_deg"], ang_r1, atol=1e-4)
+    assert np.allclose(gk["angles_per_run"]["0"], ang_r0, atol=1e-4)
+    assert np.allclose(gk["angles_per_run"]["1"], ang_r1, atol=1e-4)
