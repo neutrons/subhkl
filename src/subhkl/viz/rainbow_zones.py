@@ -8783,6 +8783,76 @@ def _serialize_sample_peaks(
     return sample_peaks
 
 
+def _zone_direction_key(uvw) -> str:
+    """Canonical key of a zone-axis direction: smallest integers, first
+    non-zero index positive ("1,0,-1").  Centred lattices list zone axes with
+    fractional indices; they name the same direction."""
+    v = np.asarray(uvw, dtype=float)
+    scale = next(
+        (
+            m
+            for m in (1, 2, 3, 4, 6, 12)
+            if np.allclose(v * m, np.rint(v * m), atol=1e-6)
+        ),
+        1,
+    )
+    ints = np.rint(v * scale).astype(int)
+    g = int(np.gcd.reduce(np.abs(ints))) or 1
+    ints = ints // g
+    first = next((x for x in ints if x != 0), 1)
+    if first < 0:
+        ints = -ints
+    return ",".join(str(int(x)) for x in ints)
+
+
+def _zonal_payload(solve_h5: str | os.PathLike | None) -> dict[str, Any]:
+    """Zonal error and zone share stored by ``solve`` (``subhkl.search.zonal``)
+    for the viewer: per run, and per zone-axis direction and run."""
+    if not solve_h5 or not os.path.isfile(str(solve_h5)):
+        return {"available": False}
+    from subhkl.search.zonal import read_zonal
+
+    try:
+        zonal = read_zonal(str(solve_h5))
+    except (OSError, KeyError, ValueError):
+        zonal = None
+    if not zonal or "runs" not in zonal:
+        return {"available": False}
+
+    def num(x, digits=4):
+        return round(float(x), digits) if np.isfinite(x) else None
+
+    runs = [int(r) for r in zonal["runs"]]
+    n_zones = len(zonal["uvw"])
+    per_run = {
+        str(r): {
+            "zone_share": num(zonal["zone_share"][i]),
+            "median_deg": num(zonal["median_deg"][i]),
+            "rms_deg": num(zonal["rms_deg"][i]),
+            "n_observed": int(zonal["n_observed"][i]),
+            "n_zones": n_zones,
+        }
+        for i, r in enumerate(runs)
+    }
+    by_zone: dict[str, dict[str, Any]] = {}
+    for z, uvw in enumerate(zonal["uvw"]):
+        by_zone[_zone_direction_key(uvw)] = {
+            str(r): (
+                num(zonal["delta_deg"][i][z]) if bool(zonal["observed"][i][z]) else None
+            )
+            for i, r in enumerate(runs)
+        }
+    return {
+        "available": True,
+        "zone_share_all": num(zonal.get("zone_share_all", float("nan"))),
+        "median_deg_all": num(zonal.get("median_deg_all", float("nan"))),
+        "n_zones": n_zones,
+        "capture_deg": num(zonal.get("capture_deg", 0.6)),
+        "runs": per_run,
+        "by_zone": by_zone,
+    }
+
+
 def build_rainbow_zone_payload(
     peaks_xyz: np.ndarray | None = None,
     ub_matrix: np.ndarray | None = None,
@@ -9806,6 +9876,7 @@ def build_rainbow_zone_payload(
         "has_tof_data": bool(has_tof_data),
         "has_tof_events": bool(has_tof_events),
         "angular_error_mode": angular_error_mode,
+        "zonal": _zonal_payload(replay_h5),
         "tof_l1": round(float(tof_l1_resolved), 6) if tof_l1_resolved else None,
         "tof_gate": tof_gate_meta,
         "cell": [round(float(x), 4) for x in cell] if cell else None,
@@ -11512,7 +11583,7 @@ def render_rainbow_html(
         <span class="hud-label">PEAKS</span>
         <span class="hud-value" id="val-indexed">0 / 0</span>
       </div>
-      <div class="hud-pill" id="hud-rms-pill" title="Δθ: RMS angular discrepancy between observed detector spot centroids and theoretical UB·hkl Bragg directions across active-zone spots (indexing &amp; calibration quality diagnostic)">
+      <div class="hud-pill" id="hud-rms-pill" title="Δθ: zonal error and zone share from solve when available (median angle between predicted and observed zone axes · share of predicted zone axes observed); otherwise the RMS angular discrepancy between observed detector spot centroids and theoretical UB·hkl Bragg directions across active-zone spots">
         <span class="hud-label">Δθ</span>
         <span class="hud-value" id="val-rms">—</span>
       </div>
@@ -16802,7 +16873,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const spotsTitle = hasHolz
         ? `${{z.n_peaks}} ZOLZ + ${{holzSpots}} HOLZ spots`
         : `${{z.n_peaks}} spots`;
-      item.title = `${{z.label}} (order ${{z.order || 1}}) • ${{spotsTitle}} • Δθ=${{z.angular_rms_deg.toFixed(2)}}°`;
+      const zonalZ = typeof zonalForZone === "function" ? zonalForZone(z) : null;
+      const dThetaTitle = zonalZ
+        ? (zonalZ.observed ? `zonal ΔΘ=${{zonalZ.delta_deg.toFixed(2)}}°` : "zone axis not observed in this run")
+        : `Δθ=${{z.angular_rms_deg.toFixed(2)}}°`;
+      item.title = `${{z.label}} (order ${{z.order || 1}}) • ${{spotsTitle}} • ${{dThetaTitle}}`;
       item.innerHTML = `
         <div style="display:flex;align-items:center;min-width:0;overflow:hidden;">
           <span class="zone-swatch" style="background:${{color}};"></span>
@@ -17039,9 +17114,13 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const eqStr = holzN ? `G · ${{z.label}} = ${{holzN > 0 ? "+" : ""}}${{holzN}} (HOLZ)` : `G · ${{z.label}} = 0`;
     const dStr = typeof z.d_direct === "number" && z.d_direct > 0 ? ` • |t_uvw|=<strong>${{z.d_direct.toFixed(2)}} Å</strong>` : "";
     const rmsVal = typeof z.angular_rms_deg === "number" ? z.angular_rms_deg.toFixed(3) : "0.000";
+    const zonalZ = typeof zonalForZone === "function" ? zonalForZone(z) : null;
+    const errStr = zonalZ
+      ? (zonalZ.observed ? `zonal ΔΘ=${{zonalZ.delta_deg.toFixed(3)}}°` : "zone axis not observed in this run")
+      : `RMS Δθ=${{rmsVal}}°`;
     setStatusLine(
       `[ZONE ${{z.label}}${{holzN ? ` N=${{holzN > 0 ? "+" : ""}}${{holzN}}` : ""}}]`,
-      `<strong style="color:var(--accent-gold);">Zone ${{z.label}}</strong> • Captures <strong>${{z.n_peaks || 0}}</strong> spots (RMS Δθ=${{rmsVal}}°)${{dStr}} • ${{eqStr}}`
+      `<strong style="color:var(--accent-gold);">Zone ${{z.label}}</strong> • Captures <strong>${{z.n_peaks || 0}}</strong> spots (${{errStr}})${{dStr}} • ${{eqStr}}`
     );
   }}
 
@@ -17299,7 +17378,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       );
     }}
     const rmsPill = document.getElementById("hud-rms-pill");
-    if (rmsPill && stats) {{
+    if (rmsPill && stats && stats.zonalRun) {{
+      const zr = stats.zonalRun;
+      const cap = DATA.zonal && typeof DATA.zonal.capture_deg === "number" ? DATA.zonal.capture_deg : 0.6;
+      setElementTooltip(
+        rmsPill,
+        `Zonal ΔΘ = ${{typeof zr.median_deg === "number" ? zr.median_deg.toFixed(3) + "°" : "—"}} · zone share ${{Math.round(100 * (zr.zone_share || 0))}}% ` +
+        `(${{zr.n_observed}} of ${{zr.n_zones}} predicted zone axes observed in this run): median angle arccos(x̂_obs · x̂_pred) between each predicted zone axis [uvw] ` +
+        `and the nearest maximum (within ${{cap}}°) of the indexer's zone objective on the count bins. Computed by solve from the same quantity the indexer optimises; ` +
+        `no spot centroids are fitted. A single zone locates to about 0.2–0.3°, so the share is the sharper diagnostic.`
+      );
+    }} else if (rmsPill && stats) {{
       const isTof3d = DATA.angular_error_mode === "tof_3d";
       const tg = DATA.tof_gate && typeof DATA.tof_gate === "object" ? DATA.tof_gate : null;
       const gateDesc = (isTof3d && tg && typeof tg.lo === "number" && typeof tg.hi === "number")
@@ -17363,6 +17452,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
+  // Zonal error of one zone [uvw] in the active run, as stored by solve:
+  // {{observed, delta_deg}}, or null if the solve file carries none for it.
+  function zonalForZone(z) {{
+    const zonal = DATA.zonal;
+    if (!zonal || !zonal.available || !zonal.by_zone || !z || !Array.isArray(z.uvw)) return null;
+    const gcd2 = (a, b) => (b ? gcd2(b, a % b) : Math.abs(a));
+    let v = z.uvw.map(x => Math.round(Number(x)));
+    const g = v.reduce((a, b) => gcd2(a, b), 0) || 1;
+    v = v.map(x => x / g);
+    const first = v.find(x => x !== 0);
+    if (first !== undefined && first < 0) v = v.map(x => -x);
+    const entry = zonal.by_zone[v.map(x => String(x === 0 ? 0 : x)).join(",")];
+    if (!entry) return null;
+    const run = String(typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    if (!(run in entry)) return null;
+    const d = entry[run];
+    return typeof d === "number" ? {{ observed: true, delta_deg: d }} : {{ observed: false, delta_deg: null }};
+  }}
+
   function updateHUD() {{
     const visiblePeaks = PEAKS.filter(isPeakVisible);
     const capturedPeaks = visiblePeaks.filter(p => p.indexed && isPeakCapturedByActiveZone(p));
@@ -17381,7 +17489,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const rms = nErr > 0
       ? Math.sqrt(errPeaks.reduce((s, p) => s + p.angular_error_deg * p.angular_error_deg, 0) / nErr)
       : 0.0;
-    const rmsText = nErr > 0 ? `${{rms.toFixed(3)}}°` : "—";
+    // Zonal ΔΘ and zone share stored by solve take the place of the spot
+    // centroids: they are measured on the zone axes the indexer scores.
+    const zonalRun = (DATA.zonal && DATA.zonal.available && DATA.zonal.runs)
+      ? (DATA.zonal.runs[String(typeof DATA.frame_index === "number" ? DATA.frame_index : 0)] || null)
+      : null;
+    const rmsText = zonalRun
+      ? `${{typeof zonalRun.median_deg === "number" ? zonalRun.median_deg.toFixed(2) + "°" : "—"}} · ${{Math.round(100 * (zonalRun.zone_share || 0))}}%`
+      : (nErr > 0 ? `${{rms.toFixed(3)}}°` : "—");
     document.getElementById("val-rms").textContent = rmsText;
     const zonesText = `${{state.activeZones.size}} (≤${{state.maxZoneOrder}})`;
     const elZones = document.getElementById("val-zones");
@@ -17395,7 +17510,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       gonioText = (curF && curF.motor_summary) || DATA.goniometer_summary || "—";
       elGonio.textContent = gonioText;
     }}
-    syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText }});
+    syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText, zonalRun }});
     drawHistogram(visiblePeaks);
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
   }}
@@ -23644,6 +23759,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (typeof newPayload.has_tof_data === "boolean") DATA.has_tof_data = newPayload.has_tof_data;
     if (typeof newPayload.has_tof_events === "boolean") DATA.has_tof_events = newPayload.has_tof_events;
     if (newPayload.angular_error_mode) DATA.angular_error_mode = newPayload.angular_error_mode;
+    if (newPayload.zonal !== undefined) DATA.zonal = newPayload.zonal;
     if (typeof newPayload.tof_l1 === "number") DATA.tof_l1 = newPayload.tof_l1;
     if (newPayload.tof_gate !== undefined) DATA.tof_gate = newPayload.tof_gate;
     _lastTofDeltaThetaSig = "";

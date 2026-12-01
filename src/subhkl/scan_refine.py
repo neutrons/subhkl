@@ -502,7 +502,41 @@ def run_scan_refinement(
         from subhkl.viz.blind_workflow import stamp_blind_metadata
 
         stamp_blind_metadata(output, blind_cell_found, blind_cell=True)
+    _stamp_zonal(frames, output, instrument, res)
     return res
+
+
+def _stamp_zonal(frames, output, instrument, result):
+    """Zonal error and zone share of the finished solve, stored in its file
+    (group ``zonal``) and summarised in the returned result.
+
+    A diagnostic of the solution in the indexer's own terms
+    (``subhkl.search.zonal``): it must not turn a finished solve into a
+    failure, so a file it cannot work on is left without the group.
+    """
+    if not Path(output).is_file():
+        return
+    with h5py.File(output) as f:
+        if any(k not in f for k in ("sample/U", "sample/B", "goniometer/R")):
+            return
+    from subhkl.search.zonal import solve_zonal_errors, write_zonal
+
+    try:
+        zonal = solve_zonal_errors(frames, output, instrument=instrument)
+    except (ValueError, KeyError, OSError) as err:
+        print(f"zonal error not computed: {err}", flush=True)
+        return
+    write_zonal(output, zonal)
+    print(
+        f"  zonal: {100 * zonal['zone_share_all']:.0f}% of predicted zone axes observed, "
+        f"median error {zonal['median_deg_all']:.3f} deg\n"
+        "  per run (share %): "
+        + " ".join(f"{100 * v:.0f}" for v in zonal["zone_share"]),
+        flush=True,
+    )
+    if isinstance(result, dict):
+        result["zone_share"] = zonal["zone_share_all"]
+        result["zonal_error_deg"] = zonal["median_deg_all"]
 
 
 def load_observations(args, *, return_kinematics=False):

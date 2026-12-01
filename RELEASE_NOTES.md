@@ -33,6 +33,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     from the logged angles, it brings the per-run orientation error from
     1.0 to 0.17 degrees (IMAGINE-X L1 MBL) and from 1.8 to 0.12 degrees
     (MANDI Mpro as Laue), measured against full refinements.
+  - `solve --refinement band` reports the zonal error of its solution and
+    stores it in the result (group `zonal`): for each of the 40 shortest
+    zone axes the indexer scores, the angle between the predicted axis and
+    the nearest maximum of the single-zone objective on the count bins, and
+    per run the share of predicted zone axes that have such a maximum
+    (`subhkl.search.zonal`). It is measured on the quantity the indexer
+    optimises, with no spot fit. On IMAGINE-X a converged solve has 45 to
+    60% of zone axes observed at a median error of 0.2 to 0.3 degrees; the
+    same orientation on uncalibrated detectors has under 10%. Rainbow Zones
+    shows the run's zonal error and zone share in the top bar and the
+    per-zone value in the zone list when the solve file carries them, and
+    falls back to spot centroids otherwise.
   - The blind cell search is several times faster and does its heavy work on
     the GPU. Laue: the image analysis (which pixels are reflections, which
     count bins are significant) runs once per file instead of once per
