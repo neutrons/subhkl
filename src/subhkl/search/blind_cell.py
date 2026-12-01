@@ -82,38 +82,99 @@ def _accumulate_fn():
     return jax.jit(_accumulate_impl, static_argnames=["n"])
 
 
+EVENT_DEVICE_BYTES = 16e9  # events of files up to this size are kept on the device
+
 _EVENTS = {}
 
 
-def _events_of(merged, store, images, wanted):
-    """Times of flight of the wanted images as one array indexed like the
-    file's event list (other parts are left unread).  Read in parallel, and
-    kept for the next call if the file is not too large: the search of
-    single runs is followed by one over all of them."""
+def _event_entry(merged):
+    """What is kept of an events file between calls: the images as pixel
+    counts, the times of flight read so far (host), and, once all are read,
+    a copy on the device."""
     key = _file_key(merged)
-    total = int(store.offsets[-1])
     entry = _EVENTS.get(key)
     if entry is None:
+        with h5py.File(merged, "r") as f:
+            images = f["images"][()]
+            bank_ids = f["bank_ids"][()]
+        with EventStore(merged) as store:
+            offsets = np.asarray(store.offsets, dtype=np.int64)
+            filename = store.filename
+        total = int(offsets[-1])
         entry = {
+            "shape": images.shape[1:],
+            "counts": np.rint(images.reshape(len(images), -1)).astype(np.int64),
+            "bank_ids": bank_ids,
+            "offsets": offsets,
+            "filename": filename,
             "tof": np.empty(total, dtype=np.float32),
             "have": np.zeros(len(images), bool),
+            "dev": None,
         }
         if total * 4 <= EVENT_CACHE_BYTES:
             _EVENTS.clear()  # one file at a time
             _EVENTS[key] = entry
+    return entry
+
+
+def _read_events(entry, wanted):
+    """Read the events of the wanted images that are not there yet;
+    contiguous images in one parallel read."""
     need = [i for i in wanted if not entry["have"][i]]
-    # contiguous runs of images are read in one go
+    offsets = entry["offsets"]
     a = 0
     while a < len(need):
         b = a
         while b + 1 < len(need) and need[b + 1] == need[b] + 1:
             b += 1
-        lo, hi = int(store.offsets[need[a]]), int(store.offsets[need[b] + 1])
+        lo, hi = int(offsets[need[a]]), int(offsets[need[b] + 1])
         if hi > lo:
-            read_tof_parallel(store.filename, lo, hi, entry["tof"][lo:hi])
+            read_tof_parallel(entry["filename"], lo, hi, entry["tof"][lo:hi])
         a = b + 1
     entry["have"][need] = True
-    return entry["tof"]
+
+
+def prefetch_events(merged):
+    """Read all events of a file in one go and put them on the device.
+
+    A search over single runs followed by one over all of them
+    (``align_runs``, ``determine_cell``) then reads the file once, in one
+    parallel read, and every histogram slices the events where they are.
+    Files too large for that are read as they are needed.
+    """
+    import jax.numpy as jnp
+
+    entry = _event_entry(merged)
+    total = len(entry["tof"])
+    if total * 4 > EVENT_CACHE_BYTES:
+        return
+    _read_events(entry, range(len(entry["have"])))
+    if (
+        entry["dev"] is None
+        and total * 4 <= EVENT_DEVICE_BYTES
+        and total + EVENT_PAD < 2**31
+    ):
+        # a batch is a fixed-length slice: room for the last one
+        entry["dev"] = jnp.concatenate(
+            [jnp.asarray(entry["tof"]), jnp.zeros(EVENT_PAD, dtype=jnp.float32)]
+        )
+
+
+def _accumulate_slice(
+    grid, tof_all, start, ends, bank_of, rots, pos, l1, q_max, size, n
+):
+    """``_accumulate_impl`` for a batch that is a slice of the events on the device."""
+    import jax
+
+    tof = jax.lax.dynamic_slice(tof_all, (start,), (size,))
+    return _accumulate_impl(grid, tof, ends, bank_of, rots, pos, l1, q_max, n)
+
+
+@functools.cache
+def _accumulate_slice_fn():
+    import jax
+
+    return jax.jit(_accumulate_slice, static_argnames=["size", "n"])
 
 
 def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=None):
@@ -134,79 +195,84 @@ def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=No
 
     l1 = float(reduction_settings[instrument]["L1"])
     q_max = 1.0 / d_min
-    acc = _accumulate_fn()
+    entry = _event_entry(merged)
+    counts, bank_ids, offsets = entry["counts"], entry["bank_ids"], entry["offsets"]
+    n_img, n_pix = counts.shape
     with h5py.File(merged, "r") as f:
-        images = f["images"][()]
-        bank_ids = f["bank_ids"][()]
         rot = Goniometer.from_h5_file(f).rotation
     if rot.ndim == 2:
-        rot = np.broadcast_to(rot, (len(images), 3, 3))
+        rot = np.broadcast_to(rot, (n_img, 3, 3))
     if rotations is not None:
         rot = np.asarray(rotations)
-    use = list(range(len(images))) if frames is None else [int(i) for i in frames]
-    n_pix = images[0].size
-    counts = np.rint(images.reshape(len(images), n_pix)).astype(np.int64)
+    use = list(range(n_img)) if frames is None else [int(i) for i in frames]
+    lens = offsets[1:] - offsets[:-1]
+    for i in use:
+        if counts[i].sum() != lens[i]:
+            raise ValueError(
+                f"image {i} of {merged} holds {counts[i].sum()} counts but {lens[i]} "
+                "events; the image is no longer the histogram of its events"
+            )
+    if len(use) == n_img:
+        prefetch_events(merged)  # everything is wanted: one read, kept on the device
+    else:
+        _read_events(entry, use)
+    tof_all, tof_dev = entry["tof"], entry["dev"]
     banks = sorted({int(bank_ids[i]) for i in use})
     bank_row = {b: k for k, b in enumerate(banks)}
     pos = jnp.asarray(
-        np.stack([pixel_positions(instrument, b, images[0].shape) for b in banks])
+        np.stack([pixel_positions(instrument, b, entry["shape"]) for b in banks])
     )
     grid = jnp.zeros(n * n * n, dtype=jnp.float32)
     n_events = 0
-    with EventStore(merged) as store:
-        lens = (store.offsets[1:] - store.offsets[:-1]).astype(np.int64)
-        for i in use:
-            if counts[i].sum() != lens[i]:
-                raise ValueError(
-                    f"image {i} of {merged} holds {counts[i].sum()} counts but {lens[i]} "
-                    "events; the image is no longer the histogram of its events"
-                )
-        tof_all = _events_of(merged, store, images, use)
-        a = 0
-        while a < len(use):
-            # as many images as fit a batch (one oversized image gets its own)
-            b, total = a, 0
-            while (
-                b < len(use)
-                and b - a < EVENT_IMAGES
-                and (b == a or total + lens[use[b]] <= EVENT_PAD)
-            ):
-                total += int(lens[use[b]])
-                b += 1
-            group = use[a:b]
-            size = EVENT_PAD if total <= EVENT_PAD else _bucket(total)
-            first = int(store.offsets[group[0]])
-            together = all(j == i + 1 for i, j in itertools.pairwise(group))
+    a = 0
+    while a < len(use):
+        # as many images as fit a batch (one oversized image gets its own)
+        b, total = a, 0
+        while (
+            b < len(use)
+            and b - a < EVENT_IMAGES
+            and (b == a or total + lens[use[b]] <= EVENT_PAD)
+        ):
+            total += int(lens[use[b]])
+            b += 1
+        group = use[a:b]
+        size = EVENT_PAD if total <= EVENT_PAD else _bucket(total)
+        first = int(offsets[group[0]])
+        together = all(j == i + 1 for i, j in itertools.pairwise(group))
+        ends = np.full(EVENT_IMAGES * n_pix, total, dtype=np.int32)
+        ends[: len(group) * n_pix] = np.cumsum(counts[group].ravel())
+        bank_of = np.zeros(EVENT_IMAGES, dtype=np.int32)
+        bank_of[: len(group)] = [bank_row[int(bank_ids[i])] for i in group]
+        rots = np.tile(np.eye(3, dtype=np.float32), (EVENT_IMAGES, 1, 1))
+        rots[: len(group)] = rot[group]
+        rest = (
+            jnp.asarray(ends),
+            jnp.asarray(bank_of),
+            jnp.asarray(rots),
+            pos,
+            jnp.float32(l1),
+            jnp.float32(q_max),
+        )
+        if together and tof_dev is not None and size == EVENT_PAD:
+            # the images follow each other in the file and the events are on
+            # the device: the batch is a slice of them; what lies beyond
+            # ``total`` is ignored through ``ends``
+            grid = _accumulate_slice_fn()(
+                grid, tof_dev, jnp.int32(first), *rest, size=size, n=n
+            )
+        else:
             if together and first + size <= len(tof_all):
-                # the images follow each other in the file: no copy; what
-                # lies beyond ``total`` is ignored through ``ends``
                 tof = tof_all[first : first + size]
             else:
                 tof = np.zeros(size, dtype=np.float32)
                 at = 0
                 for i in group:
-                    lo = int(store.offsets[i])
+                    lo = int(offsets[i])
                     tof[at : at + lens[i]] = tof_all[lo : lo + lens[i]]
                     at += int(lens[i])
-            ends = np.full(EVENT_IMAGES * n_pix, total, dtype=np.int32)
-            ends[: len(group) * n_pix] = np.cumsum(counts[group].ravel())
-            bank_of = np.zeros(EVENT_IMAGES, dtype=np.int32)
-            bank_of[: len(group)] = [bank_row[int(bank_ids[i])] for i in group]
-            rots = np.tile(np.eye(3, dtype=np.float32), (EVENT_IMAGES, 1, 1))
-            rots[: len(group)] = rot[group]
-            grid = acc(
-                grid,
-                jnp.asarray(tof),
-                jnp.asarray(ends),
-                jnp.asarray(bank_of),
-                jnp.asarray(rots),
-                pos,
-                jnp.float32(l1),
-                jnp.float32(q_max),
-                n=n,
-            )
-            n_events += total
-            a = b
+            grid = _accumulate_fn()(grid, jnp.asarray(tof), *rest, n=n)
+        n_events += total
+        a = b
     return grid.reshape(n, n, n), q_max, n_events
 
 
@@ -1610,6 +1676,9 @@ def find_cell(
     Returns:
         BlindCell
     """
+    from subhkl.search.spherical import enable_jax_compilation_cache
+
+    enable_jax_compilation_cache()  # compiled once per machine, not per process
     say = log or (lambda *_: None)
     if wavelength is None:
         counts, q_max, n_events = reciprocal_histogram(
@@ -1842,6 +1911,8 @@ def align_runs(
     r_nom = np.array(r_nom, dtype=float)
     bounds = [*offsets, n_img]
     runs = [range(bounds[r], bounds[r + 1]) for r in range(len(offsets))]
+    if wavelength is None:
+        prefetch_events(merged)  # every run and then all of them: read once
 
     bases, cells = [], []
     for r, frames in enumerate(runs):

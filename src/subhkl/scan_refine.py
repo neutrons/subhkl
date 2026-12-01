@@ -382,6 +382,9 @@ def run_scan_refinement(
         if not 0 < band[0] < band[1]:
             raise ValueError("wavelength bounds must be positive and increasing")
     blind_cell_found = None
+    from subhkl.search.spherical import enable_jax_compilation_cache
+
+    enable_jax_compilation_cache()  # before the cell stage compiles anything
     with h5py.File(frames) as f:
         cell_missing = cell is None and "sample/a" not in f
     if cell_missing:
