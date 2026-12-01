@@ -12292,24 +12292,6 @@ def render_rainbow_html(
     white-space: nowrap;
   }}
 
-  .stereo-nodal-bar button.nodal-re-pill.active-btn {{
-    border-color: #22d3ee;
-    color: #22d3ee;
-    background: rgba(34, 211, 238, 0.14);
-  }}
-
-  .stereo-nodal-bar button.nodal-im-pill.active-btn {{
-    border-color: #fb7185;
-    color: #fb7185;
-    background: rgba(251, 113, 133, 0.14);
-  }}
-
-  .stereo-nodal-bar button.nodal-vortex-pill.active-btn {{
-    border-color: #fde047;
-    color: #fde047;
-    background: rgba(253, 224, 71, 0.14);
-  }}
-
   .stereo-nodal-bar button.nodal-antinode-pill.active-btn {{
     border-color: #f59e0b;
     color: #fbbf24;
@@ -13743,8 +13725,8 @@ def render_rainbow_html(
             <span id="stereo-title" style="color:var(--accent-cyan);font-weight:700;">WULFF NET</span>
             <div class="stereo-toolbar">
               <div class="stereo-mode-switch" role="group" aria-label="Switch between Wulff Net and 3D Reciprocal Space">
-                <button id="btn-view-wulff" type="button" class="active-btn" title="Wulff Stereogram (projected plane normals Ĝ &amp; 1D vortices)">Wulff</button>
-                <button id="btn-view-recip3d" type="button" title="3D Reciprocal Space (Bragg lattice G, Laue planes, Re=0 / Im=0 nodal surfaces &amp; 1D vortices)">3D</button>
+                <button id="btn-view-wulff" type="button" class="active-btn" title="Wulff Stereogram (projected plane normals Ĝ)">Wulff</button>
+                <button id="btn-view-recip3d" type="button" title="3D Reciprocal Space (Bragg lattice G, Ewald detector horns &amp; Laue planes)">3D</button>
               </div>
               <button id="btn-wulff-scope" type="button" title="Cycle scope: Single Frame (1-Frame) → All Runs Aggregated (All-Runs) → All Reciprocal-Space Peaks with d ≥ d_min &amp; λ_min &lt; λ &lt; λ_max (All-Peaks)">1-Frame</button>
               <button id="btn-wulff-friedel" type="button" class="active-btn" title="Show antipodal Friedel mates (-h,-k,-l) on the Wulff sphere (fills the θ vs 2θ hemisphere; violet symmetry links vs gold proper rotations)">±Friedel</button>
@@ -13756,15 +13738,12 @@ def render_rainbow_html(
           </div>
           <div class="stereo-nodal-bar hidden" id="stereo-nodal-bar">
             <button id="btn-nodal-peaks" type="button" class="active-btn nodal-peaks-pill" title="Toggle Bragg peaks visibility (when off, only Antinode-highlighted peaks are shown)">Peaks</button>
-            <button id="btn-nodal-re" type="button" class="active-btn nodal-re-pill" title="Toggle simulated Re=0 nodal surface in 3D Reciprocal Space">Re=0</button>
-            <button id="btn-nodal-im" type="button" class="active-btn nodal-im-pill" title="Toggle simulated Im=0 nodal surface in 3D Reciprocal Space">Im=0</button>
-            <button id="btn-nodal-vortices" type="button" class="active-btn nodal-vortex-pill" title="Toggle 1D phase vortices (Re=0 ∩ Im=0) across 3D Reciprocal Space, Wulff Net, and Detector Panels">Vortices</button>
-            <button id="btn-nodal-antinodes" type="button" class="nodal-antinode-pill" title="Highlight top-percentile DNP-sensitive Bragg peaks &amp; 3D antinodal pockets (+Re yellow, −Re purple)">Antinodes</button>
+            <button id="btn-nodal-antinodes" type="button" class="nodal-antinode-pill" title="Highlight top-percentile DNP-sensitive Bragg peaks across 3D, Wulff &amp; Detector (+Re yellow, −Re purple)">Antinodes</button>
             <span class="antinode-slider-shell" id="antinode-slider-shell">
-              <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="138" title="Global 3D Antinode |Re(W)| ≥ τ top-percentile cutoff (99.9% → 99.999% → 100%; drag past left stop for 0–99.9%)" />
+              <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="138" title="Global Antinode top-percentile cutoff (99.9% → 99.999% → 100%; drag past left stop for 0–99.9%)" />
             </span>
-            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.95%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global |Re(W)| ≥ τ cutoff — enter percentile (e.g. 99.95, 99.99%) or tail q (e.g. 5e-4, 1e-4), or drag past left stop" />
-            <button id="btn-load-ref-mtz" type="button" title="Load heterodyne reference F₀ .mtz (with phase, e.g. heavy-atom / reference structure factor) for interference nodal surfaces &amp; vortices">Ref F₀</button>
+            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.95%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global Antinode cutoff — enter percentile (e.g. 99.95, 99.99%) or tail q (e.g. 5e-4, 1e-4), or drag past left stop" />
+            <button id="btn-load-ref-mtz" type="button" title="Load heterodyne reference F₀ .mtz (with phase, e.g. unpolarized / heavy-atom reference) for spin-flip Re(F₀*·ΔF) antinode ranking &amp; ΔI contrast">Ref F₀</button>
             <button id="btn-clear-ref-mtz" type="button" class="hidden" title="Clear heterodyne reference F₀ .mtz">×</button>
             <select id="sel-heterodyne-mode" class="hidden" title="Heterodyne interference or difference term with Reference F₀">
               <option value="delta">F₀*·(F−F₀)</option>
@@ -18098,14 +18077,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     gonioAnglesDeg: null,          // Active virtual goniometer motor angles [deg] per kinematic stage
     stereoViewMode: "wulff",       // "wulff" | "recip3d"
     showBraggPeaks: true,          // Bragg peaks visibility (when false, only Antinode-highlighted peaks are shown)
-    showNodalSurfacesRe: true,     // Cyan Re(Z)=0 nodal surface in 3D Reciprocal Space
-    showNodalSurfacesIm: true,     // Coral-Rose Im(Z)=0 nodal surface in 3D Reciprocal Space
-    showPhaseVortices: true,       // 1D phase vortices (Re=0 ∩ Im=0) on 3D, Wulff & Detector
-    showAntinodes: false,          // Highlight top-percentile Bragg antinode peaks & 3D |Re(W)| >= τ(p) pockets
+    showAntinodes: false,          // Highlight top-percentile discrete Bragg antinode peaks (+Re yellow, -Re purple)
     antinodePercentile: 0.9995,    // 0.00 .. 1.00 global top-percentile cutoff τ(p) (default 99.95% inside 0.999–1.0)
-    nodalSurfaceAlpha: 0.56,
-    nodalRoiMode: "origin",        // "origin" | "peak" | "zone"
-    nodalRoiRadiusMult: 2.5,
     heterodyneMode: (DATA && DATA.nodal_data && DATA.nodal_data.heterodyne_mode)
       ? String(DATA.nodal_data.heterodyne_mode)
       : "delta",                   // "delta" [F0*(F-F0)] | "diff" [F-F0] | "product" [F0*F] | "single" [F]
@@ -25623,7 +25596,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showPixelMask ? 1 : 0,
       state.showNodalPoints ? 1 : 0,
       state.showBraggPeaks === false ? 0 : 1,
-      state.showPhaseVortices ? 1 : 0,
       state.showAntinodes ? 1 : 0,
       Number(state.antinodePercentile ?? 0.9995).toFixed(6),
       (typeof nodalCtrl !== "undefined" && nodalCtrl) ? nodalCtrl.getDataSeq() : 0,
@@ -26087,11 +26059,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           }}
         }}
       }});
-    }}
-
-    // 3b. 1D PHASE VORTICES: Re(Z)=0 ∩ Im(Z)=0 projected onto Detector Panels via polychromatic Laue condition
-    if (typeof nodalCtrl !== "undefined" && nodalCtrl) {{
-      nodalCtrl.renderDetectorVortices(ctx, w, h);
     }}
 
     // 4. FOREGROUND LAYER: Predicted Bragg Rings / Integrated 2σ Ellipses hovering together with Laue zone circles
@@ -27516,7 +27483,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return false;
   }}
 
-  // --- Complex Structure Factor Nodal Surfaces & 1D Phase Vortices Controller ---
+  // --- Discrete Bragg Spin-Flip Interference Antinodes & 3D Reciprocal Lattice Controller ---
   {nodal_surfaces_js}
 
   const nodalCtrl = typeof createNodalSurfacesController === "function"
@@ -27743,9 +27710,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     bar.classList.toggle("hidden", !(hasAnyExtMtz || is3D || state.showBraggPeaks === false));
 
     const btnPeaks = document.getElementById("btn-nodal-peaks");
-    const btnRe = document.getElementById("btn-nodal-re");
-    const btnIm = document.getElementById("btn-nodal-im");
-    const btnVor = document.getElementById("btn-nodal-vortices");
     const btnAnti = document.getElementById("btn-nodal-antinodes");
     const shAntiPct = document.getElementById("antinode-slider-shell");
     const slAntiPct = document.getElementById("slider-antinode-pct");
@@ -27759,22 +27723,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       btnPeaks.classList.toggle("active-btn", state.showBraggPeaks !== false);
     }}
 
-    if (btnRe) {{
-      btnRe.disabled = !hasPhasedMtz;
-      btnRe.classList.toggle("active-btn", hasPhasedMtz && Boolean(state.showNodalSurfacesRe));
-    }}
-    if (btnIm) {{
-      const isCentricZero = Boolean(nd && nd.is_real_only);
-      btnIm.disabled = !hasPhasedMtz || isCentricZero;
-      btnIm.classList.toggle("active-btn", hasPhasedMtz && !isCentricZero && Boolean(state.showNodalSurfacesIm));
-      btnIm.title = isCentricZero
-        ? "Centric / real-valued field (Im ≡ 0 identically)"
-        : "Toggle simulated Im=0 nodal surface in 3D Reciprocal Space";
-    }}
-    if (btnVor) {{
-      btnVor.disabled = !hasPhasedMtz;
-      btnVor.classList.toggle("active-btn", hasPhasedMtz && Boolean(state.showPhaseVortices));
-    }}
     const metricLbl = (nd && nd.bragg_antinodes_metric_label) || "Re(F)";
     if (btnAnti) {{
       btnAnti.disabled = !hasPhasedMtz;
@@ -27825,9 +27773,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         btnRef.classList.remove("nodal-ref-loading");
         btnRef.classList.toggle("nodal-ref-active", hasRef);
         btnRef.title = hasRef
-          ? `Reference F₀ (${{refName}}) — enables ΔI (F−F₀) contrast${{hasPhasedMtz ? " & heterodyne nodal surfaces" : ""}} (click to replace)`
+          ? `Reference F₀ (${{refName}}) — enables ΔI (F−F₀) contrast${{hasPhasedMtz ? " & spin-flip Re(F₀*·ΔF) antinodes" : ""}} (click to replace)`
           : (hasPhasedMtz
-            ? "Load reference F₀ .mtz for ΔI (F−F₀) intensity contrast and heterodyne nodal surfaces / vortices"
+            ? "Load reference F₀ .mtz for ΔI (F−F₀) intensity contrast and spin-flip Re(F₀*·ΔF) antinodes"
             : "Load reference F₀ .mtz to color reflections by shared-scale intensity difference ΔI (F − F₀)");
       }}
     }}
@@ -27901,9 +27849,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (!nodalCtrl || !peakObj) return;
     if (typeof nodalCtrl.focusOnPeak === "function") {{
       nodalCtrl.focusOnPeak(peakObj);
-    }} else {{
-      state.nodalRoiMode = "peak";
-      nodalCtrl.onLiveRoiChanged();
     }}
     syncNodalUI();
     _lastWulffRenderSig = "";
@@ -27940,13 +27885,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.wulffExpanded ? 1 : 0,
       state.stereoViewMode || "wulff",
       state.showBraggPeaks === false ? 0 : 1,
-      state.showNodalSurfacesRe ? 1 : 0,
-      state.showNodalSurfacesIm ? 1 : 0,
-      state.showPhaseVortices ? 1 : 0,
       state.showAntinodes ? 1 : 0,
       Number(state.antinodePercentile ?? 0.9995).toFixed(6),
-      hasNodalCtrl ? nodalCtrl.resolveLiveRoi().centerG.map(v => v.toFixed(4)).join(",") : "0,0,0",
-      (Number(state.nodalRoiRadiusMult) || 2.5).toFixed(2),
       hasNodalCtrl ? nodalCtrl.getDataSeq() : 0,
       state.wulffScope,
       state.wulffColorMode,
@@ -28191,11 +28131,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         }}
       }}
       ctx.restore();
-    }}
-
-    // Draw 1D phase vortices (Re=0 ∩ Im=0) projected onto the Wulff Sphere
-    if (hasNodalCtrl) {{
-      nodalCtrl.renderWulffVortices(ctx, cx, cy, R, isExp);
     }}
 
     const lodState = getWulffLodState(isExp);
@@ -28713,17 +28648,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _wasDraggingVirtGonio = false;
     isDraggingWulff = false;
     isPanning3DRecip = false;
-    if (isResizingRoi3D) {{
-      isResizingRoi3D = false;
-      if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") {{
-        nodalCtrl.setRoiResizeDragging(false);
-        if (wulffDragMoved && typeof nodalCtrl.setRoiResizeSelected === "function") {{
-          nodalCtrl.setRoiResizeSelected(true);
-        }}
-        _lastWulffRenderSig = "";
-        renderStereoInset(true);
-      }}
-    }}
     if (finishVirtDrag && isVirtualGonioPlanningActive()) {{
       repredictPeaksDynamic({{ virtualGonioDrag: false }});
       updateHUD();
@@ -28737,14 +28661,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }});
   window.addEventListener("keydown", (ev) => {{
-    if (ev.key === "Escape" && nodalCtrl && typeof nodalCtrl.clearAllResizeModes === "function") {{
-      if (nodalCtrl.clearAllResizeModes()) {{
-        _lastDetRenderSig = "";
-        _lastWulffRenderSig = "";
-        renderStereoInset(true);
-        renderDetector();
-      }}
-    }}
     if (lastPointerNorm && isParallaxTriggerActive(ev)) {{
       state.targetParallaxX = lastPointerNorm[0];
       state.targetParallaxY = lastPointerNorm[1];
@@ -28759,10 +28675,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   window.addEventListener("blur", () => {{
     isPanningDet = false;
     isDraggingWulff = false;
-    isResizingRoi3D = false;
-    if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") {{
-      nodalCtrl.setRoiResizeDragging(false);
-    }}
     lastPointerNorm = null;
     state.targetParallaxX = 0.0;
     state.targetParallaxY = 0.0;
@@ -28967,10 +28879,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }});
 
-  // Interactive 3D Yaw/Pitch Drag + Shift/Right-Drag 3D Pan + Spherical ROI Resize + Wheel Zoom + Symmetry Selection
+  // Interactive 3D Yaw/Pitch Drag + Shift/Right-Drag 3D Pan + Wheel Zoom + Bidirectional Peak Selection Sync
   let isDraggingWulff = false;
   let isPanning3DRecip = false;
-  let isResizingRoi3D = false;
   let wulffDragMoved = false;
   let wulffDragStart = [0, 0, 0, 0];
   let wulffLastClient = [0, 0];
@@ -28979,38 +28890,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (state.stereoViewMode === "recip3d") ev.preventDefault();
     }});
     stereoCanvas.addEventListener("mousedown", (ev) => {{
-      const rect = stereoCanvas.getBoundingClientRect();
-      const mx = ev.clientX - rect.left;
-      const my = ev.clientY - rect.top;
-      isResizingRoi3D = false;
-      if (
-        ev.button === 0 &&
-        !ev.shiftKey &&
-        !ev.altKey &&
-        state.stereoViewMode === "recip3d" &&
-        nodalCtrl &&
-        typeof nodalCtrl.hitTestRoiSphere3D === "function"
-      ) {{
-        const roiCand = nodalCtrl.hitTestRoiSphere3D(mx, my);
-        if (roiCand && roiCand.hitRing) {{
-          const peakCutoff = roiCand.hitHandle ? 0.0 : Math.max(4.5, roiCand.ringErr);
-          const peakUnder = peakCutoff > 0.0 ? nodalCtrl.findNearestPeak3D(mx, my, peakCutoff) : null;
-          if (!peakUnder) {{
-            isResizingRoi3D = true;
-            nodalCtrl.setRoiResizeDragging(true);
-            stereoCanvas.style.cursor = roiCand.cursor || "nwse-resize";
-          }}
-        }}
-      }}
       isDraggingWulff = true;
       wulffDragMoved = false;
       isPanning3DRecip = Boolean(
-        !isResizingRoi3D &&
         state.stereoViewMode === "recip3d" &&
         nodalCtrl &&
         (ev.shiftKey || ev.button === 1 || ev.button === 2)
       );
-      if (isPanning3DRecip || isResizingRoi3D) ev.preventDefault();
+      if (isPanning3DRecip) ev.preventDefault();
       wulffDragStart = [ev.clientX, ev.clientY, state.wulffYawDeg, state.wulffPitchDeg];
       wulffLastClient = [ev.clientX, ev.clientY];
       state.targetParallaxX = 0.0;
@@ -29030,29 +28917,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         state.targetParallaxX = 0.0;
         state.targetParallaxY = 0.0;
       }}
-      // Guard strictly against unpressed cursor motion: if no mouse button is held, end any drag immediately!
       if (typeof ev.buttons === "number" && ev.buttons === 0 && isDraggingWulff) {{
         isDraggingWulff = false;
         isPanning3DRecip = false;
-        if (isResizingRoi3D) {{
-          isResizingRoi3D = false;
-          if (nodalCtrl && typeof nodalCtrl.setRoiResizeDragging === "function") nodalCtrl.setRoiResizeDragging(false);
-        }}
       }}
       if (isDraggingWulff) {{
         const dx = ev.clientX - wulffDragStart[0];
         const dy = ev.clientY - wulffDragStart[1];
         if (dx * dx + dy * dy > 9) wulffDragMoved = true;
-        if (isResizingRoi3D && state.stereoViewMode === "recip3d" && nodalCtrl) {{
-          if ((typeof ev.buttons !== "number" || (ev.buttons & 1) !== 0) && wulffDragMoved) {{
-            nodalCtrl.updateRoiRadiusFromScreenPoint(mx, my);
-            syncNodalUI();
-            _lastWulffRenderSig = "";
-            renderStereoInset(true);
-            renderDetector();
-          }}
-          return;
-        }}
         if (
           state.stereoViewMode === "recip3d" &&
           nodalCtrl &&
@@ -29091,24 +28963,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const hit = (state.stereoViewMode === "recip3d" && nodalCtrl)
         ? nodalCtrl.findNearestPeak3D(mx, my)
         : findNearestPeakWulff(mx, my);
-      if (state.stereoViewMode === "recip3d" && nodalCtrl) {{
-        const roiHovRes = typeof nodalCtrl.updateRoiHover3D === "function"
-          ? nodalCtrl.updateRoiHover3D(mx, my, Boolean(hit))
-          : {{ changed: false, hit: null, resizing: false }};
-        if (roiHovRes.changed) {{
-          _lastWulffRenderSig = "";
-          renderStereoInset(true);
-        }}
-        if (hit) {{
-          stereoCanvas.style.cursor = "pointer";
-        }} else if (roiHovRes.hit && (roiHovRes.hit.hitRing || (roiHovRes.resizing && roiHovRes.hit.insideSphere))) {{
-          stereoCanvas.style.cursor = roiHovRes.hit.cursor || "nwse-resize";
-        }} else {{
-          stereoCanvas.style.cursor = "grab";
-        }}
-      }} else {{
-        stereoCanvas.style.cursor = hit ? "pointer" : "grab";
-      }}
+      stereoCanvas.style.cursor = hit ? "pointer" : "grab";
       const hoverChanged = hit !== state.hoveredPeakObj;
       state.hoveredPeakId = hit ? hit.id : null;
       state.hoveredPeakObj = hit || null;
@@ -29125,38 +28980,24 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.targetParallaxY = 0.0;
       state.hoveredPeakId = null;
       state.hoveredPeakObj = null;
-      if (nodalCtrl && typeof nodalCtrl.setRoiRingHovered === "function" && nodalCtrl.setRoiRingHovered(false)) {{
-        renderStereoInset(true);
-      }}
       stereoCanvas.style.cursor = "grab";
       if (state.selectedPeakId === null) state.activeOrbitId = null;
     }});
     stereoCanvas.addEventListener("wheel", (ev) => {{
       ev.preventDefault();
-      // Ignore horizontal-dominant two-finger trackpad swipes so accidental sideways brushes do not zoom
       if (!ev.ctrlKey && ev.deltaMode === 0 && Math.abs(ev.deltaX) > Math.abs(ev.deltaY) * 1.4) {{
         return;
       }}
       let factor = 1.0;
       const is3d = state.stereoViewMode === "recip3d";
       if (ev.ctrlKey) {{
-        // Trackpad pinch-to-zoom (small pixel deltas with ctrlKey)
         const dyPinch = Math.max(-35.0, Math.min(35.0, Number(ev.deltaY) || 0.0));
         factor = Math.exp(-dyPinch * (is3d ? 0.0070 : 0.0045));
       }} else {{
-        // Normalize discrete line/page wheels and pixel wheels (~15% per wheel notch in 3D, smooth on trackpads)
         const rawDy = (ev.deltaMode === 1 ? ev.deltaY * 32.0 : (ev.deltaMode === 2 ? ev.deltaY * 120.0 : ev.deltaY)) || 0.0;
         const maxStep = is3d ? 90.0 : 65.0;
         const clampedDy = Math.max(-maxStep, Math.min(maxStep, rawDy));
         factor = Math.exp(-clampedDy * (is3d ? 0.0016 : 0.0014));
-      }}
-      if (is3d && nodalCtrl && typeof nodalCtrl.isRoiResizing === "function" && nodalCtrl.isRoiResizing()) {{
-        nodalCtrl.stepRoiRadiusByFactor(factor);
-        syncNodalUI();
-        _lastWulffRenderSig = "";
-        renderStereoInset(true);
-        renderDetector();
-        return;
       }}
       if (is3d) {{
         const cur3d = Number.isFinite(state.recip3dZoom) && state.recip3dZoom > 0 ? state.recip3dZoom : 1.0;
@@ -29180,9 +29021,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? nodalCtrl.findNearestPeak3D(mx, my)
         : findNearestPeakWulff(mx, my);
       if (hit) {{
-        if (nodalCtrl && typeof nodalCtrl.clearAllResizeModes === "function") {{
-          nodalCtrl.clearAllResizeModes();
-        }}
         const detMatch = focusDetectorOnPeakIfVisible(hit);
         const selPeak = detMatch || hit;
         state.selectedPeakId = selPeak.id;
@@ -29190,35 +29028,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         state.activeOrbitId = selPeak.asu_orbit_id || hit.asu_orbit_id || null;
         updatePeakInspector(selPeak);
         focusRecip3DOnPeak(selPeak);
-      }} else if (
-        state.stereoViewMode === "recip3d" &&
-        nodalCtrl &&
-        typeof nodalCtrl.hitTestRoiSphere3D === "function"
-      ) {{
-        const roiHit = nodalCtrl.hitTestRoiSphere3D(mx, my);
-        if (roiHit && roiHit.hitRing) {{
-          const nextSel = !nodalCtrl.isRoiResizeSelected();
-          nodalCtrl.setRoiResizeSelected(nextSel);
-          _lastWulffRenderSig = "";
-          renderStereoInset(true);
-          if (nextSel) {{
-            const mult = Number(state.nodalRoiRadiusMult) || 2.5;
-            setStatusLine(
-              "[3D ROI SPHERE]",
-              `ROI resize active (<strong>${{mult.toFixed(2).replace(/0$/, "")}}× a⋆</strong>) — drag the solid sphere boundary or use two-finger zoom to resize, click away to lock.`
-            );
-          }}
-        }} else if (typeof nodalCtrl.clearAllResizeModes === "function" && nodalCtrl.clearAllResizeModes()) {{
-          _lastDetRenderSig = "";
-          _lastWulffRenderSig = "";
-          renderStereoInset(true);
-          renderDetector();
-        }}
       }}
     }});
     stereoCanvas.addEventListener("dblclick", () => {{
       if (state.stereoViewMode === "recip3d" && nodalCtrl) {{
-        state.nodalRoiMode = "origin";
         nodalCtrl.resetPanToOrigin();
         syncNodalUI();
         _lastWulffRenderSig = "";
@@ -30069,34 +29882,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       renderDetector();
     }});
   }}
-  const btnNodalRe = document.getElementById("btn-nodal-re");
-  if (btnNodalRe) {{
-    btnNodalRe.addEventListener("click", () => {{
-      state.showNodalSurfacesRe = !state.showNodalSurfacesRe;
-      syncNodalUI();
-      _lastWulffRenderSig = "";
-      renderStereoInset(true);
-    }});
-  }}
-  const btnNodalIm = document.getElementById("btn-nodal-im");
-  if (btnNodalIm) {{
-    btnNodalIm.addEventListener("click", () => {{
-      state.showNodalSurfacesIm = !state.showNodalSurfacesIm;
-      syncNodalUI();
-      _lastWulffRenderSig = "";
-      renderStereoInset(true);
-    }});
-  }}
-  const btnNodalVortices = document.getElementById("btn-nodal-vortices");
-  if (btnNodalVortices) {{
-    btnNodalVortices.addEventListener("click", () => {{
-      state.showPhaseVortices = !state.showPhaseVortices;
-      syncNodalUI();
-      _lastWulffRenderSig = "";
-      renderStereoInset(true);
-      renderDetector();
-    }});
-  }}
   const btnNodalAntinodes = document.getElementById("btn-nodal-antinodes");
   if (btnNodalAntinodes) {{
     btnNodalAntinodes.addEventListener("click", () => {{
@@ -30421,7 +30206,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (nd) {{
         setStatusLine(
           "[HETERODYNE MODE]",
-          `Switched complex nodal field to <strong>${{nd.formula_label || chosenMode}}</strong>.`
+          `Switched spin-flip interference mode to <strong>${{nd.formula_label || chosenMode}}</strong>.`
         );
       }}
     }});
@@ -30430,7 +30215,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   const btnNodalReset = document.getElementById("btn-nodal-reset");
   if (btnNodalReset) {{
     btnNodalReset.addEventListener("click", () => {{
-      state.nodalRoiMode = "origin";
       if (nodalCtrl) nodalCtrl.resetPanToOrigin();
       syncNodalUI();
       _lastWulffRenderSig = "";

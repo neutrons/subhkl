@@ -1,4 +1,4 @@
-"""Tests for 3D complex structure-factor nodal surfaces and 1D phase vortices."""
+"""Tests for discrete Bragg spin-flip antinodes, 3D reciprocal lattice LOD, and Detector/3D peak sync."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from subhkl.viz.nodal_surfaces import (
     _compute_discrete_bragg_antinodes,
     compute_nodal_surfaces_payload,
     detect_mtz_f_and_phase_columns,
-    evaluate_field_on_hkl_grid,
     get_nodal_surfaces_js,
     load_phased_structure_factor_field,
     process_nodal_surfaces_api_request,
@@ -127,28 +126,28 @@ def test_screw_axis_phase_expansion_and_friedel_hermiticity(tmp_path: Path):
     q75 = float(field["q75_f"])
     assert q75 > 0.0
 
-    # Check non-ASU screw-related reflections at integer lattice nodes
-    hv = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float64)
-    Z_int = evaluate_field_on_hkl_grid(field, hv, hv, hv)
+    # Check non-ASU screw-related reflections at discrete integer lattice nodes
+    f_int = field["F_int"]
+    occ_int = field["occ_int"]
+    hm, km, lm = field["hmax"]
     checked = 0
-    for i, h in enumerate(hv.astype(int)):
-        for j, k in enumerate(hv.astype(int)):
-            for m, l_idx in enumerate(hv.astype(int)):
+    for h in range(-2, 3):
+        for k in range(-2, 3):
+            for l_idx in range(-2, 3):
                 if (h, k, l_idx) in full_f:
+                    assert occ_int[h + hm, k + km, l_idx + lm]
+                    got = f_int[h + hm, k + km, l_idx + lm]
                     expected = full_f[(h, k, l_idx)] / q75
-                    # Float32 MTZ storage gives ~1e-6 precision
-                    assert np.isclose(Z_int[i, j, m], expected, atol=2e-4, rtol=2e-4)
+                    assert np.isclose(got, expected, atol=2e-3, rtol=2e-4)
+                    # Discrete Friedel Hermiticity: F(-h, -k, -l) == conj(F(h, k, l))
+                    got_friedel = f_int[-h + hm, -k + km, -l_idx + lm]
+                    assert np.isclose(got_friedel, np.conj(got), atol=1e-6, rtol=1e-6)
                     checked += 1
     assert checked >= 20
 
-    # Check continuous Friedel Hermiticity Z(-h) == conj(Z(h)) at arbitrary fractional coordinates
-    frac = np.linspace(-1.7, 1.7, 9)
-    Z_frac = evaluate_field_on_hkl_grid(field, frac, frac, frac)
-    assert np.allclose(Z_frac, np.conj(Z_frac[::-1, ::-1, ::-1]), atol=1e-10)
 
-
-def test_re_im_nodal_surfaces_and_centric_guard(tmp_path: Path):
-    """Acentric crystals yield Re=0 and Im=0 meshes; centric crystals flag is_real_only with empty Im mesh."""
+def test_discrete_peak_only_payload_omits_surfaces_vortices_and_roi(tmp_path: Path):
+    """Payload evaluates spin-flip antinodes strictly at discrete Bragg peaks with no Re=0/Im=0 meshes, vortices, or ROI."""
     acentric_mtz = tmp_path / "acentric_p212121.mtz"
     ub, _ = _write_synthetic_phased_mtz(
         acentric_mtz,
@@ -165,23 +164,23 @@ def test_re_im_nodal_surfaces_and_centric_guard(tmp_path: Path):
         mtz_path=str(acentric_mtz),
         ub_matrix=ub,
         d_min=2.3,
-        roi_mode="origin",
-        roi_radius_mult=2.6,
-        roi_grid_size=28,
-        vortex_grid_size=28,
     )
     assert nodal["has_phases"] is True
     assert nodal["is_real_only"] is False
-    assert nodal["re_surface"]["n_tris"] > 20
-    assert nodal["im_surface"]["n_tris"] > 20
+    assert nodal["bragg_antinodes_count"] > 20
+    assert nodal["bragg_antinodes_metric_label"] == "Re(F)"
+    for removed_key in (
+        "re_surface",
+        "im_surface",
+        "re_brick",
+        "vortices",
+        "roi_vortices",
+        "roi",
+        "brick",
+    ):
+        assert removed_key not in nodal
 
-    # Verify decoded normal vectors are unit-length
-    nrm_bytes = base64.b64decode(nodal["re_surface"]["norms_b64"])
-    nrms = np.frombuffer(nrm_bytes, dtype=np.float32).reshape(-1, 3)
-    norms = np.linalg.norm(nrms, axis=1)
-    assert np.allclose(norms, 1.0, atol=1e-3)
-
-    # Centric P -1 crystal has phases strictly in {0, 180} deg -> Im(F) == 0 everywhere
+    # Centric P -1 crystal has phases strictly in {0, 180} deg -> is_real_only == True
     centric_mtz = tmp_path / "centric_pbar1.mtz"
     ub_c, _ = _write_synthetic_phased_mtz(
         centric_mtz,
@@ -197,75 +196,23 @@ def test_re_im_nodal_surfaces_and_centric_guard(tmp_path: Path):
         mtz_path=str(centric_mtz),
         ub_matrix=ub_c,
         d_min=2.4,
-        roi_grid_size=24,
-        vortex_grid_size=24,
     )
     assert nodal_c["has_phases"] is True
     assert nodal_c["is_real_only"] is True
-    assert nodal_c["re_surface"]["n_tris"] > 10
-    assert nodal_c["im_surface"]["n_tris"] == 0
-    assert len(nodal_c["vortices"]) == 0
+    assert nodal_c["bragg_antinodes_count"] > 10
 
-
-def test_phase_vortices_lie_on_simultaneous_zero_locus_and_roi_modes(tmp_path: Path):
-    """Extracted 1D phase vortices must satisfy |Z(G)| << 1 along their polylines and support Peak/Zone ROIs."""
-    mtz_path = tmp_path / "vortex_p1.mtz"
-    ub, _ = _write_synthetic_phased_mtz(
-        mtz_path,
-        spacegroup_name="P 1",
-        cell_params=(10.0, 10.0, 10.0, 90.0, 90.0, 90.0),
-        atoms_frac_and_b=[
-            ((0.0, 0.0, 0.0), 1.0),
-            ((0.37, 0.19, 0.05), 0.95),
-            ((0.11, 0.43, 0.29), 0.90),
-        ],
-        d_min=2.5,
-    )
-    field = load_phased_structure_factor_field(str(mtz_path))
-    nodal = compute_nodal_surfaces_payload(
-        mtz_path=str(mtz_path),
-        ub_matrix=ub,
-        d_min=2.5,
-        roi_mode="origin",
-        roi_radius_mult=2.8,
-        roi_grid_size=30,
-        vortex_grid_size=32,
-    )
-    vortices = nodal["vortices"]
-    assert len(vortices) >= 2
-
-    inv_ub = np.linalg.inv(ub)
-    # Sample interior points along extracted vortices and evaluate exact continuous |Z(h)|
-    mags = []
-    for v in vortices[:8]:
-        pts_g = np.asarray(v["pts_g"], dtype=np.float64)
-        for g_pt in pts_g[1:-1:2]:
-            h_pt = inv_ub @ g_pt
-            z_pt = evaluate_field_on_hkl_grid(
-                field,
-                np.array([h_pt[0]]),
-                np.array([h_pt[1]]),
-                np.array([h_pt[2]]),
-            )[0, 0, 0]
-            mags.append(float(abs(z_pt)))
-    assert len(mags) > 0
-    assert float(np.median(mags)) < 0.03
-
-    # Verify Peak-centered and Zone-slab ROI scoping
-    nodal_peak = compute_nodal_surfaces_payload(
-        mtz_path=str(mtz_path),
-        ub_matrix=ub,
-        d_min=2.5,
-        roi_mode="peak",
-        roi_center_hkl=[1, 1, 0],
-        roi_radius_mult=2.0,
-        roi_grid_size=22,
-        vortex_grid_size=24,
-    )
-    assert nodal_peak["roi"]["mode"] == "peak"
-    assert np.allclose(
-        nodal_peak["roi"]["center_g"], ub @ np.array([1.0, 1.0, 0.0]), atol=1e-4
-    )
+    pl = build_rainbow_zone_payload()
+    pl["nodal_data"] = nodal
+    html = render_rainbow_html(pl)
+    assert 'id="btn-nodal-re"' not in html
+    assert 'id="btn-nodal-im"' not in html
+    assert 'id="btn-nodal-vortices"' not in html
+    assert "nodal-re-pill" not in html
+    assert "nodal-im-pill" not in html
+    assert "nodal-vortex-pill" not in html
+    assert 'id="btn-nodal-peaks"' in html
+    assert 'id="btn-nodal-antinodes"' in html
+    assert 'id="btn-nodal-reset"' in html
 
 
 def test_heterodyne_reference_mtz_protonation_interference(tmp_path: Path):
@@ -313,7 +260,8 @@ def test_heterodyne_reference_mtz_protonation_interference(tmp_path: Path):
     nd = res_doc["nodal_data"]
     assert nd["heterodyne_active"] is True
     assert nd["formula_label"] == "F₀*·(F − F₀)"
-    assert nd["re_surface"]["n_tris"] > 10
+    assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
+    assert nd["bragg_antinodes_count"] > 10
 
     # Switch to F0* * F product mode
     res_prod, status_p, _, next_het_p = process_nodal_surfaces_api_request(
@@ -326,6 +274,7 @@ def test_heterodyne_reference_mtz_protonation_interference(tmp_path: Path):
     assert status_p == 200
     assert next_het_p == "product"
     assert res_prod["nodal_data"]["formula_label"] == "F₀*·F"
+    assert res_prod["nodal_data"]["bragg_antinodes_metric_label"] == "Re(F₀*·F)"
 
     # Clear reference F0 back to single-field F(G)
     res_clr, status_c, cleared_ref, _ = process_nodal_surfaces_api_request(
@@ -339,6 +288,7 @@ def test_heterodyne_reference_mtz_protonation_interference(tmp_path: Path):
     assert cleared_ref is None
     assert res_clr["nodal_data"]["heterodyne_active"] is False
     assert res_clr["nodal_data"]["formula_label"] == "F(G)"
+    assert res_clr["nodal_data"]["bragg_antinodes_metric_label"] == "Re(F)"
 
 
 def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Path):
@@ -431,8 +381,7 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
       wulffYawDeg: 20, wulffPitchDeg: -15, wulffZoom: 1.0, wulffExpanded: true,
       wulffScope: "1_frame", wulffColorMode: "mtz_fcalc",
       showWulffFriedel: true, showNodalPoints: true, showZoneArcs: true,
-      showNodalSurfacesRe: true, showNodalSurfacesIm: true, showPhaseVortices: true,
-      nodalSurfaceAlpha: 0.56, nodalRoiMode: "origin", nodalRoiRadiusMult: 2.5,
+      showAntinodes: true, antinodePercentile: 0.50,
       selectedPeakObj: {{ id: 1, hkl: [1, 0, 0] }},
       selectedZoneId: 0,
       dMin: 1.5, lamMin: 0.8, lamMax: 8.0, activeZones: new Set([0]),
@@ -467,27 +416,22 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
       ctrl.render3DReciprocalView(mockCanvas, true);
       const strokesAfter3D = strokeCalls;
       const fillsAfter3D = fillCalls;
-      ctrl.renderWulffVortices(mockCtx, 200, 200, 160, true);
-      const strokesAfterWulff = strokeCalls;
-      ctrl.renderDetectorVortices(mockCtx, 800, 500);
-      const strokesAfterDet = strokeCalls;
 
-      // Live slider & Peak/Pan switches inside cached brick must NOT hit fetch()!
-      state.nodalRoiRadiusMult = 1.6;
-      ctrl.onLiveRoiChanged();
-      state.nodalRoiMode = "peak";
-      ctrl.onLiveRoiChanged();
+      // Peak focus & 3D panning must NEVER hit fetch()!
+      ctrl.focusOnPeak({{ id: 1, hkl: [1, 0, 0] }});
+      const focusedCenter = ctrl.getCameraCenterG();
       ctrl.panByScreenDelta(18, -12);
-      const panCenter2Arg = ctrl.resolveLiveRoi().centerG.slice();
+      const panCenter2Arg = ctrl.getCameraCenterG();
       ctrl.panByScreenDelta(24, 15, 400, 400);
-      const panCenter4Arg = ctrl.resolveLiveRoi().centerG.slice();
-      const panFinite = panCenter2Arg.every(Number.isFinite) && panCenter4Arg.every(Number.isFinite);
-      const modeAfterPan = state.nodalRoiMode;
+      const panCenter4Arg = ctrl.getCameraCenterG();
+      const panFinite = focusedCenter.every(Number.isFinite) && panCenter2Arg.every(Number.isFinite) && panCenter4Arg.every(Number.isFinite);
       state.recip3dZoom = 3.4;
+      ctrl.resetPanToOrigin();
+      const zoomAfterOriginReset = state.recip3dZoom;
+      const centerAfterOriginReset = ctrl.getCameraCenterG();
       ctrl.resetView3D();
-      const modeAfterReset = state.nodalRoiMode;
-      const zoomAfterReset = state.recip3dZoom;
-      const fetchesDuringCachedRoi = fetchCount;
+      const zoomAfterFullReset = state.recip3dZoom;
+      const fetchesDuringFocusAndPan = fetchCount;
 
       // Simulate heterodyne active state and instant clearRefMtz() restoration
       const hetClone = JSON.parse(JSON.stringify({nd_json}));
@@ -501,13 +445,12 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
       console.log(JSON.stringify({{
         strokesAfter3D,
         fillsAfter3D,
-        strokesAfterWulff,
-        strokesAfterDet,
-        fetchesDuringCachedRoi,
+        fetchesDuringFocusAndPan,
         panFinite,
-        modeAfterPan,
-        modeAfterReset,
-        zoomAfterReset,
+        focusedCenter,
+        centerAfterOriginReset,
+        zoomAfterOriginReset,
+        zoomAfterFullReset,
         clearedActive: Boolean(cleared && cleared.heterodyne_active),
         clearedFormula: cleared ? cleared.formula_label : "",
       }}));
@@ -519,14 +462,14 @@ def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Pa
         ["node", str(js_file)], capture_output=True, text=True, check=True
     )
     counts = json.loads(proc.stdout.strip())
-    assert counts["fillsAfter3D"] > 20
-    assert counts["strokesAfterWulff"] > counts["strokesAfter3D"]
-    assert counts["strokesAfterDet"] > counts["strokesAfterWulff"]
-    assert counts["fetchesDuringCachedRoi"] == 0
+    assert counts["fillsAfter3D"] >= 4
+    assert counts["strokesAfter3D"] > 5
+    assert counts["fetchesDuringFocusAndPan"] == 0
     assert counts["panFinite"] is True
-    assert counts["modeAfterPan"] == "peak"
-    assert counts["modeAfterReset"] == "origin"
-    assert counts["zoomAfterReset"] == 1.0
+    assert np.allclose(counts["focusedCenter"], [0.1, 0.0, 0.0], atol=1e-6)
+    assert np.allclose(counts["centerAfterOriginReset"], [0.0, 0.0, 0.0], atol=1e-6)
+    assert counts["zoomAfterOriginReset"] == 3.4
+    assert counts["zoomAfterFullReset"] == 1.0
     assert counts["clearedActive"] is False
     assert counts["clearedFormula"] == "F(G)"
 
@@ -575,15 +518,14 @@ def test_heterodyne_physical_scale_cancellation_and_onlyh_auto_mode(tmp_path: Pa
     f_all = load_phased_structure_factor_field(str(all_mtz))
     assert not np.isclose(f_heavy["q75_f"], f_all["q75_f"], rtol=0.05)
 
-    # F_heavy* * (F_all - F_heavy) has exact opposite sign to F_heavy* * F_onlyH, so identical zero locus!
+    # F_heavy* * (F_all - F_heavy) has exact opposite sign to F_heavy* * F_onlyH (with b_H = -18 vs +3.8),
+    # so discrete Bragg antinode reflection ranking order is identical while signs flip!
     nd_delta = compute_nodal_surfaces_payload(
         mtz_path=str(all_mtz),
         ub_matrix=ub,
         d_min=2.5,
         ref_mtz_path=str(heavy_mtz),
         heterodyne_mode="auto",
-        roi_grid_size=24,
-        vortex_grid_size=24,
     )
     nd_prod = compute_nodal_surfaces_payload(
         mtz_path=str(onlyh_mtz),
@@ -591,14 +533,23 @@ def test_heterodyne_physical_scale_cancellation_and_onlyh_auto_mode(tmp_path: Pa
         d_min=2.5,
         ref_mtz_path=str(heavy_mtz),
         heterodyne_mode="auto",
-        roi_grid_size=24,
-        vortex_grid_size=24,
     )
     assert nd_delta["heterodyne_mode"] == "delta"
     assert nd_prod["heterodyne_mode"] == "product"
-    assert nd_delta["re_surface"]["n_tris"] == nd_prod["re_surface"]["n_tris"]
-    assert nd_delta["im_surface"]["n_tris"] == nd_prod["im_surface"]["n_tris"]
-    assert "brick" in nd_delta and nd_delta["brick"]["radius_mult"] >= 4.0
+    assert nd_delta["bragg_antinodes_count"] == nd_prod["bragg_antinodes_count"]
+    rows_d = np.frombuffer(
+        base64.b64decode(nd_delta["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    rows_p = np.frombuffer(
+        base64.b64decode(nd_prod["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    # Every ranked reflection has opposite sign between b_H = -18.0 (delta) and b_H = +3.8 (product)
+    map_d = {(int(r[0]), int(r[1]), int(r[2])): float(r[3]) for r in rows_d}
+    map_p = {(int(r[0]), int(r[1]), int(r[2])): float(r[3]) for r in rows_p}
+    assert set(map_d.keys()) == set(map_p.keys())
+    for hk, vd in list(map_d.items())[:25]:
+        if abs(vd) > 1e-2:
+            assert vd * map_p[hk] < 0.0
 
     # Same-file guard falls back cleanly instead of producing a degenerate 0 field
     nd_same = compute_nodal_surfaces_payload(
@@ -609,7 +560,7 @@ def test_heterodyne_physical_scale_cancellation_and_onlyh_auto_mode(tmp_path: Pa
         heterodyne_mode="delta",
     )
     assert nd_same["heterodyne_active"] is False
-    assert nd_same["re_surface"]["n_tris"] > 10
+    assert nd_same["bragg_antinodes_count"] > 10
 
 
 def test_single_proton_his31_delta_auto_mode_and_pure_diff_mode(tmp_path: Path):
@@ -658,7 +609,7 @@ def test_single_proton_his31_delta_auto_mode_and_pure_diff_mode(tmp_path: Path):
     nd_auto = res_auto["nodal_data"]
     assert nd_auto["heterodyne_mode"] == "delta"
     assert nd_auto["formula_label"] == "F₀*·(F − F₀)"
-    assert nd_auto["re_surface"]["n_tris"] > 20
+    assert nd_auto["bragg_antinodes_count"] > 20
 
     # Switch to pure complex difference mode ΔF = F - F0 (strips out F0* phase winding)
     res_diff, code_d, _, next_het_d = process_nodal_surfaces_api_request(
@@ -673,7 +624,8 @@ def test_single_proton_his31_delta_auto_mode_and_pure_diff_mode(tmp_path: Path):
     nd_diff = res_diff["nodal_data"]
     assert nd_diff["heterodyne_mode"] == "diff"
     assert nd_diff["formula_label"] == "ΔF = F − F₀"
-    assert nd_diff["re_surface"]["n_tris"] > 10
+    assert nd_diff["bragg_antinodes_metric_label"] == "Re(ΔF)"
+    assert nd_diff["bragg_antinodes_count"] > 10
 
     # Verify rendered UI includes ΔF = F−F₀ option and syncNodalUI does not clobber state.heterodyneMode
     base_payload = build_rainbow_zone_payload()
@@ -684,16 +636,11 @@ def test_single_proton_his31_delta_auto_mode_and_pure_diff_mode(tmp_path: Path):
     assert "nodalCtrl.applyCachedHeterodyneMode(chosenMode)" in html
 
 
-def test_off_origin_roi_vortices_rendered_and_multirun_sample_peaks_preserved(
+def test_multirun_sample_peaks_preserved_across_frame_switches(
     tmp_path: Path,
 ):
-    """Off-origin pan/peak bricks must render roi_vortices (not drop them for origin vortices), and frame-only switches must keep all runs in sample_peaks."""
-    if shutil.which("node") is None:
-        pytest.skip("node not installed")
-
+    """Frame-only switches must keep all runs in sample_peaks when updating MTZ overlays."""
     f_a = tmp_path / "no_delta.mtz"
-    f_b = tmp_path / "no_eps.mtz"
-    # Three-site difference so ΔF = F_a - F_b produces genuine 1D phase vortices off-origin around hkl=(3,0,-2)
     base_atoms = [((0.10, 0.20, 0.30), 25.0)]
     ub, _ = _write_synthetic_phased_mtz(
         f_a,
@@ -706,107 +653,6 @@ def test_off_origin_roi_vortices_rendered_and_multirun_sample_peaks_preserved(
         ],
         d_min=2.0,
     )
-    _write_synthetic_phased_mtz(
-        f_b,
-        spacegroup_name="P 1",
-        cell_params=(14.0, 14.0, 18.0, 90.0, 90.0, 90.0),
-        atoms_frac_and_b=[
-            *base_atoms,
-            ((0.37, 0.51, 0.27), -3.74),
-        ],
-        d_min=2.0,
-    )
-
-    nd_pan = compute_nodal_surfaces_payload(
-        mtz_path=str(f_a),
-        ub_matrix=ub,
-        d_min=2.0,
-        ref_mtz_path=str(f_b),
-        heterodyne_mode="diff",
-        roi_mode="pan",
-        roi_center_hkl=[3.0, 0.0, -2.0],
-        roi_radius_mult=3.0,
-        roi_grid_size=32,
-        vortex_grid_size=28,
-    )
-    assert len(nd_pan["roi_vortices"]) > 0
-
-    from subhkl.viz.nodal_surfaces import get_nodal_surfaces_js
-
-    nd_json = json.dumps(nd_pan)
-    ub_json = json.dumps(ub.tolist())
-    pan_center_g = (ub @ np.array([3.0, 0.0, -2.0])).tolist()
-    js_driver = f"""
-    {get_nodal_surfaces_js()}
-    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
-    let strokeCalls = 0;
-    const mockCtx = {{
-      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
-      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
-      fillRect() {{}}, strokeRect() {{}}, roundRect() {{}}, clip() {{}}, setLineDash() {{}},
-      fillText() {{}}, drawImage() {{}},
-      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
-      stroke() {{ strokeCalls++; }},
-      fill() {{}},
-      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
-    }};
-    const mockCanvas = {{
-      width: 400, height: 400,
-      getBoundingClientRect: () => ({{ width: 400, height: 400 }}),
-      getContext: () => mockCtx,
-    }};
-    const state = {{
-      showStereo: true, stereoViewMode: "recip3d",
-      wulffYawDeg: 10, wulffPitchDeg: -10, wulffZoom: 1.0, wulffExpanded: true,
-      wulffScope: "all_runs", wulffColorMode: "mtz_fcalc",
-      showWulffFriedel: true, showNodalPoints: false, showZoneArcs: false,
-      showNodalSurfacesRe: false, showNodalSurfacesIm: false, showPhaseVortices: true,
-      nodalSurfaceAlpha: 0.5, nodalRoiMode: "pan", nodalRoiRadiusMult: 3.0,
-      nodalPanCenterG: {json.dumps(pan_center_g)},
-      dMin: 2.0, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
-    }};
-    const ctrl = createNodalSurfacesController({{
-      initialNodalData: {nd_json},
-      state,
-      mat3Mul: (A, B) => A.map((r, i) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
-      mat3Inv: () => [[14,0,0],[0,14,0],[0,0,18]],
-      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
-      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
-      getActiveUbMatrix: () => {ub_json},
-      getActiveIncidentBeam: () => [0, 0, 1],
-      getActiveSampleOffsetLab: () => [0, 0, 0],
-      buildFullFaceDetectorRaycastPanels: () => [{{ bank: 1 }}],
-      projectRayToDetectorWithGap: (kf) => ({{ onPanel: true, det_x: kf[0]*40, det_y: kf[1], det_el: kf[1]*40, bank: 1 }}),
-      isSphericalDetectorView: () => false,
-      detToScreen: (az, y) => [200 + az, 200 - y * 100],
-      projectToWulff: (g, cx, cy, R) => {{
-        const n = Math.hypot(g[0], g[1], g[2]) || 1;
-        return [cx + R * (g[0]/n), cy - R * (g[1]/n), g[2] >= 0 ? 1 : -1, g[2]/n, 1.0];
-      }},
-      getColorCrossover: () => 0.5,
-      getActiveZoneObjects: () => [],
-      getWulffVisiblePool: () => ({{ visiblePeaks: [] }}),
-      getWulffPeakColor: () => "#22d3ee",
-      isSameReflection: (a, b) => a === b,
-      setStatusLine: () => {{}},
-      onUpdated: () => {{}},
-    }});
-    strokeCalls = 0;
-    ctrl.renderWulffVortices(mockCtx, 200, 200, 160, true);
-    const wulffVortexStrokes = strokeCalls;
-    strokeCalls = 0;
-    ctrl.render3DReciprocalView(mockCanvas, true);
-    const recip3DVortexStrokes = strokeCalls;
-    console.log(JSON.stringify({{ wulffVortexStrokes, recip3DVortexStrokes }}));
-    """
-    js_file = tmp_path / "run_off_origin_vor.js"
-    js_file.write_text(js_driver, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(js_file)], capture_output=True, text=True, check=True
-    )
-    out_counts = json.loads(proc.stdout.strip())
-    assert out_counts["wulffVortexStrokes"] > 0
-    assert out_counts["recip3DVortexStrokes"] > 0
 
     # Verify merge_frame_only_payload -> apply_mtz_to_payload(..., update_sample_peaks=False) preserves multi-run sample_peaks
     pk_r0 = {
@@ -1237,19 +1083,7 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         d_min=2.0,
         ref_mtz_path=str(f_ref),
         heterodyne_mode="delta",
-        roi_radius_mult=6.5,
-        roi_grid_size=36,
-        vortex_grid_size=30,
     )
-    assert nd["im_surface"]["n_tris"] > 20
-    assert len(nd["im_surface"]["re_vals_b64"]) > 0
-    assert "re_brick" in nd and len(nd["re_brick"]["dims"]) == 3
-    assert nd["re_brick"]["scale"] > 0.0
-    assert len(nd["re_brick"]["vals_i16_b64"]) > 0
-    assert len(nd["antinode_quantiles"]) == 101
-    assert len(nd["antinode_tail_quantiles"]) == 101
-    assert len(nd["antinode_apex_quantiles"]) == 101
-    assert len(nd["antinode_log_tail_quantiles"]) == 251
     assert nd["bragg_antinodes_count"] > 20
     assert len(nd["bragg_antinodes_b64"]) > 0
     assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
@@ -1259,6 +1093,9 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
     assert len(nd["bragg_antinode_log_tail_quantiles"]) == 251
     assert "morse_maxima" not in nd
     assert "detector_morse_b64" not in nd
+    assert "re_surface" not in nd
+    assert "im_surface" not in nd
+    assert "re_brick" not in nd
 
     pl = build_rainbow_zone_payload()
     pl["nodal_data"] = nd
@@ -1300,13 +1137,12 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
     }};
     const state = {{
       showStereo: true, stereoViewMode: "recip3d",
-      wulffYawDeg: 15, wulffPitchDeg: -18, wulffZoom: 1.0, recip3dZoom: 1.0, wulffExpanded: true,
+      wulffYawDeg: 15, wulffPitchDeg: -18, wulffZoom: 1.0, recip3dZoom: 0.45, wulffExpanded: true,
       wulffScope: "all_runs", wulffColorMode: "mtz_fcalc",
       colorPercentile: 0.50, colorCrossover: 0.38,
       showWulffFriedel: false, showNodalPoints: false, showZoneArcs: false,
-      showNodalSurfacesRe: false, showNodalSurfacesIm: true, showPhaseVortices: false,
+      showBraggPeaks: false,
       showAntinodes: true, antinodePercentile: 0.0,
-      nodalSurfaceAlpha: 0.56, nodalRoiMode: "origin", nodalRoiRadiusMult: 6.5,
       dMin: 2.0, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
     }};
     const ctrl = createNodalSurfacesController({{
@@ -1332,18 +1168,7 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
       setStatusLine: () => {{}},
       onUpdated: () => {{}},
     }});
-    const roi = ctrl.resolveLiveRoi();
-    const subPeakRoi = {{
-      mode: "peak",
-      centerG: [0.16, 0.0, 0.0],
-      radiusG: 0.14,
-      slabActive: false,
-      slabNormal: [0, 0, 1],
-      slabCenterDot: 0,
-      slabHalfThick: 1,
-    }};
     state.antinodePercentile = 0.0;
-    const st0 = ctrl.resolveAntinodeThreshold(roi);
     const braggTh0 = ctrl.resolveBraggAntinodeThreshold();
     const activeBragg0 = ctrl.getActiveBraggAntinodeMap(braggTh0).size;
     ctrl.render3DReciprocalView(mockCanvas, true);
@@ -1351,60 +1176,35 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
 
     fillCalls = 0; strokeCalls = 0; textsDrawn.length = 0;
     state.antinodePercentile = 0.80;
-    const st80 = ctrl.resolveAntinodeThreshold(roi);
-    const st80Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
     const braggTh80 = ctrl.resolveBraggAntinodeThreshold();
     const activeBragg80 = ctrl.getActiveBraggAntinodeMap(braggTh80).size;
     ctrl.render3DReciprocalView(mockCanvas, true);
     const fills80 = fillCalls;
+    const texts80 = textsDrawn.slice();
 
     state.antinodePercentile = 0.9625;
-    const st9625 = ctrl.resolveAntinodeThreshold(roi);
-    const st9625Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
     const braggTh9625 = ctrl.resolveBraggAntinodeThreshold();
     const activeBragg9625 = ctrl.getActiveBraggAntinodeMap(braggTh9625).size;
 
     state.antinodePercentile = 0.9995;
-    const st9995 = ctrl.resolveAntinodeThreshold(roi);
     const braggTh9995 = ctrl.resolveBraggAntinodeThreshold();
     const activeBragg9995 = ctrl.getActiveBraggAntinodeMap(braggTh9995).size;
 
-    state.antinodePercentile = 1.00;
-    const st100 = ctrl.resolveAntinodeThreshold(roi);
-    const st100Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
-    ctrl.render3DReciprocalView(mockCanvas, true);
-    const braggTh100 = ctrl.resolveBraggAntinodeThreshold();
-    const activeBragg100 = ctrl.getActiveBraggAntinodeMap(braggTh100).size;
-
-    // Verify 3D antinode pockets render independently when Im=0 is OFF
-    state.showNodalSurfacesIm = false;
-    state.showAntinodes = true;
-
-    fillCalls = 0; textsDrawn.length = 0;
-    state.antinodePercentile = 0.0;
-    ctrl.render3DReciprocalView(mockCanvas, true);
-    const fillsImOff0 = fillCalls;
-
-    fillCalls = 0; textsDrawn.length = 0;
-    state.antinodePercentile = 0.80;
-    ctrl.render3DReciprocalView(mockCanvas, true);
-    const fillsImOff80 = fillCalls;
-    const textsImOff80 = textsDrawn.slice();
-
     fillCalls = 0;
     state.antinodePercentile = 1.00;
+    const braggTh100 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg100 = ctrl.getActiveBraggAntinodeMap(braggTh100).size;
     ctrl.render3DReciprocalView(mockCanvas, true);
-    const fillsImOff100 = fillCalls;
+    const fills100 = fillCalls;
 
     console.log(JSON.stringify({{
-      st0, braggTh0, activeBragg0,
-      st80, st80Sub, braggTh80, activeBragg80,
-      st9625, st9625Sub, braggTh9625, activeBragg9625,
-      st9995, braggTh9995, activeBragg9995,
-      st100, st100Sub, braggTh100, activeBragg100,
-      fills0, fills80,
-      fillsImOff0, fillsImOff80, fillsImOff100,
-      textsImOff80,
+      braggTh0, activeBragg0,
+      braggTh80, activeBragg80,
+      braggTh9625, activeBragg9625,
+      braggTh9995, activeBragg9995,
+      braggTh100, activeBragg100,
+      fills0, fills80, fills100,
+      texts80,
       strokesAt80: strokeCalls,
     }}));
     """
@@ -1414,17 +1214,7 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         ["node", str(js_file)], capture_output=True, text=True, check=True
     )
     out = json.loads(proc.stdout.strip())
-    assert out["st0"]["tau"] == 0.0
     assert out["braggTh0"]["tau"] == 0.0
-    assert (
-        0.0
-        < out["st80"]["tau"]
-        < out["st9625"]["tau"]
-        < out["st9995"]["tau"]
-        < out["st100"]["tau"]
-    )
-    # Friedel mates (h,k,l) and (-h,-k,-l) share identical |Re(F₀*·ΔF)|, so at ~1130 reflections
-    # the top-2 tie makes 99.95% <= 100% while 0% < 80% < 96.25% < 99.95% <= 100%.
     assert (
         0.0
         < out["braggTh80"]["tau"]
@@ -1432,10 +1222,6 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         < out["braggTh9995"]["tau"]
         <= out["braggTh100"]["tau"]
     )
-    # ROI invariance: 3D ROI threshold === sub-ROI threshold
-    assert abs(out["st80"]["tau"] - out["st80Sub"]["tau"]) < 1e-9
-    assert abs(out["st9625"]["tau"] - out["st9625Sub"]["tau"]) < 1e-9
-    assert abs(out["st100"]["tau"] - out["st100Sub"]["tau"]) < 1e-9
     assert (
         out["activeBragg0"]
         >= out["activeBragg80"]
@@ -1445,13 +1231,10 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         >= 1
     )
     assert out["activeBragg0"] > out["activeBragg9995"]
-    # At 100%, only the #1 global Bragg antinode reflection (and any exact Friedel tie) survives
     assert out["activeBragg100"] <= 2
-    assert out["fills0"] > out["fills80"] > 0
-    # 3D antinode pockets render independently of Im=0 and shrink monotonically 0% -> 80% -> 100%
-    assert out["fillsImOff0"] > out["fillsImOff80"] > out["fillsImOff100"] > 0
-    assert any("Antinodes |" in t and "≥P80" in t for t in out["textsImOff80"])
-    assert not any("Im[" in t for t in out["textsImOff80"])
+    assert out["fills0"] > out["fills80"] > out["fills100"] > 0
+    assert any("Antinodes |" in t and "≥P80" in t for t in out["texts80"])
+    assert not any("Im[" in t for t in out["texts80"])
     assert out["strokesAt80"] > 0
 
 
@@ -1712,9 +1495,9 @@ def test_detector_bragg_antinodes_full_sphere_mapping(tmp_path):
         base64.b64decode(nd["bragg_antinodes_b64"]), dtype="<f4"
     ).reshape(-1, 4)
     assert raw_f32.shape == (nd["bragg_antinodes_count"], 4)
-    roi_r = float(nd["roi"]["radius_g"])
+    inner_r = 2.0 * float(nd["mean_g_star"])
     g_ext = raw_f32[:, 0:3] @ ub.T
-    outside_roi_idx = np.nonzero(np.linalg.norm(g_ext, axis=1) > roi_r * 1.4)[0]
+    outside_roi_idx = np.nonzero(np.linalg.norm(g_ext, axis=1) > inner_r * 1.4)[0]
     assert len(outside_roi_idx) >= 3
 
     # Build candidate Bragg peak list spanning high-index reflections outside the Origin 3D ROI
@@ -2025,9 +1808,7 @@ def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
     const phasedNd = {{
       has_phases: true,
       d_min: 1.6,
-      roi: {{ mode: "origin", center_g: [0, 0, 0], radius_g: 0.0625, mean_g_star: 0.025 }},
-      brick: {{ center_g: [0, 0, 0], radius_g: 0.0625, mean_g_star: 0.025 }},
-      antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i),
+      mean_g_star: 0.025,
     }};
     const ctrl = createNodalSurfacesController({{
       initialNodalData: phasedNd,
@@ -2329,15 +2110,13 @@ rafQueue = [];
 detCanvas.dispatchEvent({ type: "click", clientX: sx1, clientY: sy1, preventDefault() {}, stopPropagation() {} });
 const glideFramesPeak1 = drainRaf();
 const boundsPeak1 = nodalCtrl.get3DSceneBounds();
-const modePeak1 = state.nodalRoiMode;
 // Peak #11 must now sit right at the 3D canvas center (300, 300)!
 const hitAtCenter1 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
 
-// 2. Pan 3D away from peak #11 -> stays in unified "peak" mode and translates center smoothly
+// 2. Pan 3D away from peak #11 -> translates center smoothly
 nodalCtrl.panByScreenDelta(30.0, -20.0, 600.0, 600.0);
 renderStereoInset(true);
 const boundsAfterPan = nodalCtrl.get3DSceneBounds();
-const modeAfterPan = state.nodalRoiMode;
 
 // 3. Click peak #22 (+95.0, -0.10) on detector canvas -> clears pan offset and glides 3D view to G(-4, 1, 2) = [-0.08, 0.02, 0.04]
 const pk2 = PEAKS.find(p => p.id === 22);
@@ -2352,7 +2131,6 @@ const hitAtCenter2 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
 state.recip3dZoom = 0.85;
 getEl("btn-nodal-reset").click();
 const boundsReset = nodalCtrl.get3DSceneBounds();
-const modeReset = state.nodalRoiMode;
 const zoomAfterCrosshairsReset = state.recip3dZoom;
 
 // 5. Reverse direction: clicking peak #11 in 3D Reciprocal Space (visible on detector!) focuses zoomed-in detector view!
@@ -2411,15 +2189,12 @@ console.log(JSON.stringify({
   selectedId1: state.selectedPeakId,
   glideFramesPeak1,
   boundsPeak1: boundsPeak1.center,
-  modePeak1,
   hitAtCenter1Id: hitAtCenter1 ? hitAtCenter1.id : null,
   boundsAfterPan: boundsAfterPan.center,
-  modeAfterPan,
   glideFramesPeak2,
   boundsPeak2: boundsPeak2.center,
   hitAtCenter2Id: hitAtCenter2 ? hitAtCenter2.id : null,
   boundsReset: boundsReset.center,
-  modeReset,
   zoomAfterCrosshairsReset,
   detChiAfter3DClick,
   pk1FocusedScreen: [pk1FocusedScreenX, pk1FocusedScreenY],
@@ -2436,12 +2211,9 @@ console.log(JSON.stringify({
         ["node", str(js_path)], check=True, capture_output=True, text=True
     )
     out = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert out["modePeak1"] == "peak"
     assert out["glideFramesPeak1"] >= 2
     assert np.allclose(out["boundsPeak1"], [0.06, -0.04, 0.08], atol=1e-4)
     assert out["hitAtCenter1Id"] == 11
-    # 3D pan stays in unified "peak" mode while translating away from G(3,-2,4)
-    assert out["modeAfterPan"] == "peak"
     assert (
         np.linalg.norm(np.array(out["boundsAfterPan"]) - np.array([0.06, -0.04, 0.08]))
         > 0.01
@@ -2451,7 +2223,6 @@ console.log(JSON.stringify({
     assert np.allclose(out["boundsPeak2"], [-0.08, 0.02, 0.04], atol=1e-4)
     assert out["hitAtCenter2Id"] == 22
     # Reset 3D crosshairs restores origin without resetting zoom level
-    assert out["modeReset"] == "origin"
     assert np.allclose(out["boundsReset"], [0.0, 0.0, 0.0], atol=1e-6)
     assert np.isclose(out["zoomAfterCrosshairsReset"], 0.85, atol=1e-6)
     # Reverse direction: clicking peak #11 in 3D centers zoomed detector both horizontally and vertically!
@@ -3530,46 +3301,10 @@ getEl("btn-nodal-peaks").click();
 state.stereoViewMode = "recip3d";
 renderStereoInset(true);
 
-// C. Interactive 3D spherical ROI click + drag + wheel resize (without rescaling lattice scene bounds!)
-const sceneBoundsBeforeResize = nodalCtrl.get3DSceneBounds();
-const roiBefore = nodalCtrl.resolveLiveRoi();
-// Find exact projected screen radius of the 3D ROI silhouette ring:
-// At center=[0,0,0], viewDist = camDist, screenR = radiusG * (camDist / sqrt(camDist^2 - radiusG^2)) * scalePx
-let ringHitX = null;
-for (let xProbe = 310; xProbe < 590; xProbe += 2) {
-  const rh = nodalCtrl.hitTestRoiSphere3D(xProbe, 300.0);
-  if (rh && rh.hitRing) {
-    ringHitX = Math.round(rh.cx + rh.rPx);
-    break;
-  }
-}
+// C. Verify 3D ROI sphere / resize controls are completely removed while wheel zoom adjusts 3D camera zoom directly!
+const hasRoiHitTester = typeof nodalCtrl.hitTestRoiSphere3D === "function";
 const stereoCanvas = getEl("canvas-stereo");
 const sRect = stereoCanvas.getBoundingClientRect();
-const yawBeforeRoiDrag = state.wulffYawDeg;
-// Click & drag ROI sphere ring outward by +45 px!
-stereoCanvas.dispatchEvent({
-  type: "mousedown",
-  button: 0,
-  buttons: 1,
-  clientX: sRect.left + ringHitX,
-  clientY: sRect.top + 300.0,
-  preventDefault() {},
-});
-const selectedOnDown = nodalCtrl.isRoiResizing();
-stereoCanvas.dispatchEvent({
-  type: "mousemove",
-  buttons: 1,
-  clientX: sRect.left + ringHitX + 45.0,
-  clientY: sRect.top + 300.0,
-  preventDefault() {},
-});
-globalThis.dispatchWindowEvent({ type: "mouseup", clientX: sRect.left + ringHitX + 45.0, clientY: sRect.top + 300.0 });
-const selectedAfterDrag = nodalCtrl.isRoiResizeSelected();
-const roiAfterDrag = nodalCtrl.resolveLiveRoi();
-const sceneBoundsAfterDrag = nodalCtrl.get3DSceneBounds();
-const yawAfterRoiDrag = state.wulffYawDeg;
-
-// While ROI sphere remains selected, wheel scroll adjusts ROI radius rather than camera zoom!
 const zoomBeforeWheel = state.recip3dZoom;
 stereoCanvas.dispatchEvent({
   type: "wheel",
@@ -3578,12 +3313,7 @@ stereoCanvas.dispatchEvent({
   clientY: sRect.top + 300,
   preventDefault() {},
 });
-const roiAfterWheel = nodalCtrl.resolveLiveRoi();
 const zoomAfterWheel = state.recip3dZoom;
-
-// Escape deselects ROI sphere resize mode
-globalThis.dispatchWindowEvent({ type: "keydown", key: "Escape" });
-const selectedAfterEsc = nodalCtrl.isRoiResizeSelected();
 
 // D. Full-DOM check that #slider-antinode-pct ignores unpressed mouse movements (buttons: 0)
 const slAnti = getEl("slider-antinode-pct");
@@ -3608,17 +3338,9 @@ console.log(JSON.stringify({
   detHitOn2Id: detHitOn2 ? detHitOn2.id : null,
   detHitOff1Id: detHitOff1 ? detHitOff1.id : null,
   detHitOff2Id: detHitOff2 ? detHitOff2.id : null,
-  ringHitX,
-  selectedOnDown,
-  selectedAfterDrag,
-  roiBeforeRadiusG: roiBefore.radiusG,
-  roiAfterDragRadiusG: roiAfterDrag.radiusG,
-  roiAfterWheelRadiusG: roiAfterWheel.radiusG,
-  sceneRadiusBefore: sceneBoundsBeforeResize.radius,
-  sceneRadiusAfter: sceneBoundsAfterDrag.radius,
-  yawUnchangedDuringRoiResize: Math.abs(yawAfterRoiDrag - yawBeforeRoiDrag) < 1e-9,
-  zoomUnchangedDuringRoiWheel: Math.abs(zoomAfterWheel - zoomBeforeWheel) < 1e-9,
-  selectedAfterEsc,
+  hasRoiHitTester,
+  zoomBeforeWheel,
+  zoomAfterWheel,
   tauPctOnDown,
   tauPctAfterHover,
 }));
@@ -3655,17 +3377,9 @@ console.log(JSON.stringify({
     )  # Antinode-highlighted peak stays visible & selectable!
     assert out["detHitOff2Id"] is None  # Ordinary Bragg peak hidden!
 
-    # C. Interactive 3D spherical ROI click, drag, wheel resize, and Escape deselect
-    assert out["ringHitX"] is not None
-    assert out["selectedOnDown"] is True
-    assert out["selectedAfterDrag"] is True
-    assert out["roiAfterDragRadiusG"] > out["roiBeforeRadiusG"] * 1.15
-    assert out["roiAfterWheelRadiusG"] > out["roiAfterDragRadiusG"] * 1.03
-    # Scene scale stays anchored to lattice so dragging ROI sphere never rescales the crystal underneath!
-    assert np.isclose(out["sceneRadiusBefore"], out["sceneRadiusAfter"], atol=1e-9)
-    assert out["yawUnchangedDuringRoiResize"] is True
-    assert out["zoomUnchangedDuringRoiWheel"] is True
-    assert out["selectedAfterEsc"] is False
+    # C. ROI sphere removed; wheel adjusts 3D camera zoom directly
+    assert out["hasRoiHitTester"] is False
+    assert out["zoomAfterWheel"] > out["zoomBeforeWheel"] * 1.05
 
     # D. Tau percentile slider ignores unpressed cursor movement (anti-jump re-grab keeps 0.50)
     assert np.isclose(out["tauPctOnDown"], 0.50, atol=1e-6)
@@ -3940,64 +3654,7 @@ renderStereoInset(true);
 const arcs3dZoomedOutPeaksOff = stereoArcs.length;
 state.showBraggPeaks = true;
 
-// 3. Constant screen-coordinate ROI boundary thickness & dashed (not resizing) vs solid (resizing) + two-triangle cursor
-const stereoCanvas = getEl("canvas-stereo");
-const sRect = stereoCanvas.getBoundingClientRect();
-nodalCtrl.clearAllResizeModes();
-
-state.recip3dZoom = 0.25;
-stereoStrokes.length = 0;
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-const roiHitZoom025 = nodalCtrl.hitTestRoiSphere3D(300, 300);
-const roiStrokeZoom025 = stereoStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.length === 1 && s.ops[0][0] === "A" && Math.abs(s.ops[0][3] - roiHitZoom025.rPx) < 0.5);
-
-state.recip3dZoom = 1.50;
-stereoStrokes.length = 0;
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-const roiHitZoom150 = nodalCtrl.hitTestRoiSphere3D(300, 300);
-const roiStrokeZoom150 = stereoStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.length === 1 && s.ops[0][0] === "A" && Math.abs(s.ops[0][3] - roiHitZoom150.rPx) < 0.5);
-
-// Unpressed cursor sweep across canvas & across ROI boundary NEVER mutates nodalRoiRadiusMult!
-const multBeforeUnpressed = state.nodalRoiRadiusMult;
-const roiEdgeX = roiHitZoom150.cx + roiHitZoom150.rPx;
-const roiEdgeY = roiHitZoom150.cy;
-stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + 40, clientY: sRect.top + 40, preventDefault() {} });
-const resizingFarAway = nodalCtrl.isRoiResizing();
-stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + roiEdgeX, clientY: sRect.top + roiEdgeY, preventDefault() {} });
-const resizingOnBoundaryHover = nodalCtrl.isRoiResizing();
-const cursorOnBoundaryHover = stereoCanvas.style.cursor;
-
-stereoStrokes.length = 0;
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-const roiStrokeWhileHoverResizing = stereoStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.length >= 1 && s.ops[0][0] === "A" && Math.abs(s.ops[0][3] - roiHitZoom150.rPx) < 0.5);
-
-// Move unpressed cursor inside sphere: stays armed (solid!) without changing radius!
-stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + roiHitZoom150.cx + 15, clientY: sRect.top + roiHitZoom150.cy, preventDefault() {} });
-const resizingInsideAfterHover = nodalCtrl.isRoiResizing();
-const multAfterUnpressedMoves = state.nodalRoiRadiusMult;
-
-// Move cursor outside sphere (without clicking): disarms back to dashed!
-const outsideX = roiHitZoom150.cx + roiHitZoom150.rPx + 45;
-const outsideY = roiHitZoom150.cy;
-stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + outsideX, clientY: sRect.top + outsideY, preventDefault() {} });
-const resizingAfterLeavingSphere = nodalCtrl.isRoiResizing();
-
-// Click ROI boundary to pin solid resize mode -> wheel zoom works even when cursor is far outside the sphere!
-stereoCanvas.dispatchEvent({ type: "click", clientX: sRect.left + roiEdgeX, clientY: sRect.top + roiEdgeY, preventDefault() {}, stopPropagation() {} });
-const pinnedAfterClick = nodalCtrl.isRoiResizing();
-stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + outsideX, clientY: sRect.top + outsideY, preventDefault() {} });
-const stillResizingAwayWhenPinned = nodalCtrl.isRoiResizing();
-stereoCanvas.dispatchEvent({ type: "wheel", deltaY: -80, clientX: sRect.left + outsideX, clientY: sRect.top + outsideY, preventDefault() {} });
-const multAfterPinnedAwayWheel = state.nodalRoiRadiusMult;
-
-// Escape clears resize mode back to dashed
-globalThis.dispatchWindowEvent({ type: "keydown", key: "Escape" });
-const resizingAfterEscape = nodalCtrl.isRoiResizing();
-
-// 4. Verify ZERO covariance ellipses are drawn in 3D or 2D Detector (replaced by clean circular Bragg rings!)
+// 3. Verify zero ROI boundary circles or covariance ellipses are drawn in 3D or 2D Detector (only clean circular Bragg rings!)
 stereoStrokes.length = 0;
 detStrokes.length = 0;
 nodalCtrl.invalidate3D();
@@ -4015,23 +3672,6 @@ console.log(JSON.stringify({
   antinodeSurvivedZoomOut,
   arcs3dZoomedOutPeaksOn,
   arcs3dZoomedOutPeaksOff,
-  roiR025: roiHitZoom025 ? roiHitZoom025.rPx : null,
-  roiR150: roiHitZoom150 ? roiHitZoom150.rPx : null,
-  roiWidth025: roiStrokeZoom025 ? roiStrokeZoom025.lineWidth : null,
-  roiWidth150: roiStrokeZoom150 ? roiStrokeZoom150.lineWidth : null,
-  roiDashNotResizing: roiStrokeZoom150 ? roiStrokeZoom150.dash : null,
-  roiDashWhileResizing: roiStrokeWhileHoverResizing ? roiStrokeWhileHoverResizing.dash : null,
-  resizingFarAway,
-  resizingOnBoundaryHover,
-  cursorOnBoundaryHover,
-  resizingInsideAfterHover,
-  multBeforeUnpressed,
-  multAfterUnpressedMoves,
-  resizingAfterLeavingSphere,
-  pinnedAfterClick,
-  stillResizingAwayWhenPinned,
-  multAfterPinnedAwayWheel,
-  resizingAfterEscape,
   stereoEllipsesCount,
   detEllipsesCount,
   detHasYellowRing,
@@ -4056,26 +3696,7 @@ console.log(JSON.stringify({
     assert out["arcs3dZoomedOutPeaksOn"] < out["totalAllPeaks"] * 0.25
     assert out["arcs3dZoomedOutPeaksOff"] <= 20
 
-    # 3. Constant screen-space ROI thickness + dashed == not resizing / solid == resizing + two-triangle cursor + unpressed immunity
-    assert out["roiR025"] >= 5.5
-    assert out["roiR150"] > out["roiR025"] * 2.5
-    assert np.isclose(out["roiWidth025"], out["roiWidth150"], atol=1e-6)
-    assert len(out["roiDashNotResizing"]) == 2  # dashed when NOT resizing!
-    assert out["roiDashWhileResizing"] == []  # solid when resizing!
-    assert out["resizingFarAway"] is False
-    assert out["resizingOnBoundaryHover"] is True
-    assert out["cursorOnBoundaryHover"].startswith('url("data:image/svg+xml,')
-    assert out["resizingInsideAfterHover"] is True
-    assert np.isclose(
-        out["multBeforeUnpressed"], out["multAfterUnpressedMoves"], atol=1e-9
-    )
-    assert out["resizingAfterLeavingSphere"] is False
-    assert out["pinnedAfterClick"] is True
-    assert out["stillResizingAwayWhenPinned"] is True
-    assert out["multAfterPinnedAwayWheel"] > out["multBeforeUnpressed"] * 1.04
-    assert out["resizingAfterEscape"] is False
-
-    # 4. Zero covariance ellipses in 3D or 2D Detector; detector renders clean circular +Re yellow ring
+    # 3. Zero covariance ellipses in 3D or 2D Detector; detector renders clean circular +Re yellow ring
     assert out["stereoEllipsesCount"] == 0
     assert out["detEllipsesCount"] == 0
     assert out["detHasYellowRing"] is True
@@ -4110,19 +3731,7 @@ def test_pop_free_all_peaks_lod_and_bragg_antinode_highlights(tmp_path: Path):
     nodal_data = {
         "has_phases": True,
         "d_min": 0.9,
-        "roi": {
-            "mode": "origin",
-            "center_g": [0.0, 0.0, 0.0],
-            "radius_g": 3.5 * a_star,
-            "mean_g_star": a_star,
-        },
-        "brick": {
-            "center_g": [0.0, 0.0, 0.0],
-            "radius_g": 3.5 * a_star,
-            "mean_g_star": a_star,
-        },
-        "antinode_quantiles": [float(i) for i in range(101)],
-        "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "mean_g_star": a_star,
         "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
         "bragg_antinode_quantiles": [float(i) for i in range(101)],
         "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
@@ -4603,9 +4212,9 @@ const virtLodReusedAcrossRot = (virtLodBeforeRot === virtLodAfterRot);
 // Also verify crosshairs reset button (#btn-nodal-reset) resets 3D origin while preserving zoom!
 state.recip3dZoom = 0.27;
 nodalCtrl.panByScreenDelta(42.0, -28.0, 600.0, 600.0);
-const centerBeforeResetBtn = nodalCtrl.resolveLiveRoi().centerG.slice();
+const centerBeforeResetBtn = nodalCtrl.getCameraCenterG();
 getEl("btn-nodal-reset").click();
-const centerAfterResetBtn = nodalCtrl.resolveLiveRoi().centerG.slice();
+const centerAfterResetBtn = nodalCtrl.getCameraCenterG();
 const zoomAfterResetBtn = state.recip3dZoom;
 
 // 5. Verify high-resolution (>2,000,000 lattice points) direct sphere sampler fallback also spans full 1/d_min!
