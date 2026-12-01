@@ -1007,6 +1007,11 @@ def indexer(
     cylinder_axis = (
         [float(x.strip()) for x in cylinder_axis.split(",")] if cylinder_axis else None
     )
+    # Inputs may be shared-storage pointers; the indexer records the resolved
+    # --nexus stack as its source, as solve and the integrator do.
+    peaks_h5_filename, _ = _resolve_cli_input(peaks_h5_filename)
+    original_nexus_filename, nexus_ptr = _resolve_cli_input(original_nexus_filename)
+    bootstrap_filename, _ = _resolve_cli_input(bootstrap_filename)
 
     # 2. Hand off to Core Logic
     run_index(
@@ -1084,6 +1089,13 @@ def indexer(
         hkl_metric=hkl_metric,
         hkl_metric_floor=hkl_metric_floor,
         multi_gpu=multi_gpu,
+    )
+    _copy_scan_provenance_to_derived_h5(
+        original_nexus_filename,
+        output_peaks_filename,
+        instrument=instrument_name,
+        space_group=space_group,
+        pointer_meta=nexus_ptr,
     )
 
 
