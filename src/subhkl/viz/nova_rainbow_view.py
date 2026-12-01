@@ -11684,15 +11684,13 @@ def serve_rainbow_zones(
                         )
                         req_json.setdefault("d_min", vm.payload.get("d_min", 2.0))
                     if req_path == "/api/pipeline/detect_symmetry":
+                        # Detection reads; it changes nothing the viewer shows,
+                        # so the payload is neither rebuilt nor sent back.
                         result = vm.pipeline_runner.detect_symmetry(
                             req_json,
                             replay_h5=cur_replay,
                             images_h5=cur_imgs,
                         )
-                        with vm_lock:
-                            if vm.replay_h5 and os.path.isfile(str(vm.replay_h5)):
-                                vm.reload()
-                            result["payload"] = vm.payload
                     else:
                         result = vm.pipeline_runner.apply_space_group(
                             req_json,

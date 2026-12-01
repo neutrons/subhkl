@@ -19,6 +19,7 @@ Two tests, both free of wavelength normalisation:
     integrated or normalised.
 """
 
+import functools
 import itertools
 from dataclasses import dataclass, field
 
@@ -26,8 +27,8 @@ import gemmi
 import h5py
 import numpy as np
 
-from subhkl.config import reduction_settings
-from subhkl.io.events import ANGSTROM_M_PER_US, EventStore
+from subhkl.config import beamlines, reduction_settings
+from subhkl.io.events import ANGSTROM_M_PER_US
 
 IDENTITY = np.eye(3, dtype=int)
 _KEY_OFFSET = 512
@@ -512,10 +513,66 @@ class NodeCounts:
         ).reshape(-1, 3)
 
 
+def _node_count_impl(
+    sig, bkg, tof, ends, bank_of, mats, pos, l1, q_cut, hmax, r_in, r_lo, r_hi
+):
+    """Add a batch of events to the counts near and between lattice nodes.
+
+    ``mats`` [images, 3, 3] takes a lab scattering vector to Miller indices,
+    h_j = a_j . (R^T q_lab); the node grids are flat over (2 hmax + 1)^3.
+    """
+    import jax.numpy as jnp
+
+    n_pix = pos.shape[1]
+    ev = jnp.arange(tof.shape[0], dtype=jnp.int32)
+    slot = jnp.minimum(jnp.searchsorted(ends, ev, side="right"), ends.shape[0] - 1)
+    img, pix = slot // n_pix, slot % n_pix
+    xyz = pos[bank_of[img], pix]
+    l2 = jnp.linalg.norm(xyz, axis=1)
+    lam = ANGSTROM_M_PER_US * tof / (l1 + l2)
+    q_lab = (
+        xyz / l2[:, None] - jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
+    ) / jnp.maximum(lam, 1e-6)[:, None]
+    h = jnp.einsum("ej,ejk->ek", q_lab, mats[img])
+    node = jnp.round(h)
+    dist = jnp.linalg.norm(h - node, axis=1)
+    node = node.astype(jnp.int32)
+    ok = (
+        (ev < ends[-1])
+        & (tof > 0)
+        & (jnp.linalg.norm(q_lab, axis=1) <= q_cut)
+        & jnp.all(jnp.abs(node) <= hmax, axis=1)
+    )
+    dims = 2 * hmax + 1
+    flat = (
+        ((node[:, 0] + hmax[0]) * dims[1] + node[:, 1] + hmax[1]) * dims[2]
+        + node[:, 2]
+        + hmax[2]
+    )
+    out = sig.shape[0]  # dropped: an index beyond the grid
+    sig = sig.at[jnp.where(ok & (dist < r_in), flat, out)].add(1.0, mode="drop")
+    bkg = bkg.at[jnp.where(ok & (dist > r_lo) & (dist < r_hi), flat, out)].add(
+        1.0, mode="drop"
+    )
+    return sig, bkg, jnp.sum(ok)
+
+
+@functools.cache
+def _node_count_fn():
+    import jax
+
+    return jax.jit(_node_count_impl)
+
+
 def event_node_counts(
     events_file, instrument, basis, rotations, d_min, pixel_positions=None
 ):
     """Counts near every reciprocal-lattice node, above the level between nodes.
+
+    Runs on the device, in the batches of the cell search
+    (``blind_cell.event_batches``): the events are read once per file and
+    kept there, so this costs seconds after a cell search on the same file
+    and about as long as one read otherwise.
 
     Args:
         events_file: images file with pixel-sorted events
@@ -527,54 +584,84 @@ def event_node_counts(
     Returns:
         NodeCounts
     """
+    import jax.numpy as jnp
+
+    from subhkl.search import blind_cell
+
+    # The same question is asked again when a symmetry test is repeated
+    # (another point-group hypothesis, the dialog reopened): keep the answer.
+    key = None
     if pixel_positions is None:
-        from subhkl.search.blind_cell import pixel_positions as nominal
+        key = (
+            blind_cell._file_key(events_file),
+            instrument,
+            float(d_min),
+            np.asarray(basis, dtype=float).tobytes(),
+            np.asarray(rotations, dtype=float).tobytes(),
+            tuple(
+                tuple(np.round(cfg["center"], 9))
+                for cfg in beamlines.get(instrument, {}).values()
+                if isinstance(cfg, dict) and "center" in cfg
+            ),
+        )
+        if key in _NODE_COUNTS:
+            return _NODE_COUNTS[key]
 
         def pixel_positions(bank, shape):
-            return nominal(instrument, bank, shape)
+            return blind_cell.pixel_positions(instrument, bank, shape)
 
     l1 = float(reduction_settings[instrument]["L1"])
     basis = np.asarray(basis, dtype=float)
     hmax = np.ceil(np.linalg.norm(basis, axis=0) / d_min).astype(int) + 1
-    shape = tuple(2 * hmax + 1)
+    shape = tuple(int(v) for v in 2 * hmax + 1)
     size = int(np.prod(shape))
-    sig = np.zeros(size)
-    bkg = np.zeros(size)
-    with h5py.File(events_file, "r") as f:
-        images = f["images"][()]
-        bank_ids = f["bank_ids"][()]
-    pos_cache = {}
+    entry = blind_cell._event_entry(events_file)
+    bank_ids = entry["bank_ids"]
+    use = [i for i in range(len(bank_ids)) if entry["counts"][i].any()]
+    banks = sorted({int(bank_ids[i]) for i in use})
+    bank_row = {b: k for k, b in enumerate(banks)}
+    pos = jnp.asarray(
+        np.stack(
+            [
+                np.asarray(pixel_positions(b, entry["shape"]), dtype=np.float32)
+                for b in banks
+            ]
+        )
+    )
+    to_hkl = np.einsum("nij,jk->nik", np.asarray(rotations, dtype=float), basis)
+    count = _node_count_fn()
+    sig = jnp.zeros(size, dtype=jnp.float32)
+    bkg = jnp.zeros(size, dtype=jnp.float32)
     n_events = 0
-    with EventStore(events_file) as store:
-        for i in range(len(images)):
-            tof, off = store.image_events(i, images[i])
-            if len(tof) == 0:
-                continue
-            bank = int(bank_ids[i])
-            if bank not in pos_cache:
-                pos_cache[bank] = np.asarray(
-                    pixel_positions(bank, images[i].shape), dtype=np.float64
-                )
-            xyz = pos_cache[bank][np.repeat(np.arange(images[i].size), np.diff(off))]
-            l2 = np.linalg.norm(xyz, axis=1)
-            lam = ANGSTROM_M_PER_US * tof / (l1 + l2)
-            q_lab = (xyz / l2[:, None] - np.array([0.0, 0.0, 1.0])) / lam[:, None]
-            q_lab = q_lab[np.linalg.norm(q_lab, axis=1) <= 1.0 / d_min]
-            h = q_lab @ (rotations[i] @ basis)  # h_j = a_j . (R^T q_lab)
-            node = np.rint(h).astype(np.int64)
-            dist = np.linalg.norm(h - node, axis=1)
-            ok = np.all(np.abs(node) <= hmax, axis=1)
-            flat = np.ravel_multi_index((node[ok] + hmax).T, shape)
-            sig += np.bincount(flat[dist[ok] < R_IN], minlength=size)
-            in_shell = (dist[ok] > R_OUT[0]) & (dist[ok] < R_OUT[1])
-            bkg += np.bincount(flat[in_shell], minlength=size)
-            n_events += len(h)
+    scalars = (
+        jnp.float32(l1),
+        jnp.float32(1.0 / d_min),
+        jnp.asarray(hmax, dtype=jnp.int32),
+        jnp.float32(R_IN),
+        jnp.float32(R_OUT[0]),
+        jnp.float32(R_OUT[1]),
+    )
+    for tof, ends, group, _total in blind_cell.event_batches(events_file, use):
+        bank_of, mats = blind_cell.batch_tables(group, bank_ids, bank_row, to_hkl)
+        sig, bkg, kept = count(
+            sig, bkg, tof, ends, jnp.asarray(bank_of), jnp.asarray(mats), pos, *scalars
+        )
+        n_events += int(kept)
+    sig, bkg = np.asarray(sig, dtype=np.float64), np.asarray(bkg, dtype=np.float64)
     ratio = R_IN**3 / (R_OUT[1] ** 3 - R_OUT[0] ** 3)
     net = (sig - ratio * bkg).reshape(shape)
     err = np.sqrt(sig + ratio**2 * bkg + 1.0).reshape(shape)
     covered = ((sig + bkg) >= 5).reshape(shape)
     covered[tuple(hmax)] = False  # the origin
-    return NodeCounts(hmax, net, err, covered, basis, float(d_min), n_events)
+    result = NodeCounts(hmax, net, err, covered, basis, float(d_min), n_events)
+    if key is not None:
+        while len(_NODE_COUNTS) >= 2:
+            _NODE_COUNTS.pop(next(iter(_NODE_COUNTS)))
+        _NODE_COUNTS[key] = result
+    return result
+
+
+_NODE_COUNTS = {}
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +750,16 @@ def _axes_label(P):
         j = int(np.argmax(np.abs(row)))
         names.append(("-" if row[j] < 0 else "") + "abc"[j])
     return ",".join(names)
+
+
+def _unique_rows(a):
+    """Distinct rows of a 2D array and, for every row, which one it is.
+    Rows are compared through one byte string each, which is much faster
+    than a row-wise sort for millions of rows of small integers or flags."""
+    a = np.ascontiguousarray(a)
+    view = a.view(np.dtype((np.void, a.dtype.itemsize * a.shape[1]))).ravel()
+    _keys, first, inverse = np.unique(view, return_index=True, return_inverse=True)
+    return a[first], inverse.ravel()
 
 
 def space_group_candidates(
@@ -755,8 +852,7 @@ def space_group_candidates(
 
     # elementary classes: nodes forbidden by the same set of hypotheses
     F = np.stack([h["forb"][cov] for h in hyps], 1)
-    sig_keys, sig_inv = np.unique(F, axis=0, return_inverse=True)
-    sig_inv = sig_inv.ravel()
+    sig_keys, sig_inv = _unique_rows(F)
 
     # reference level: never-forbidden nodes, by resolution
     never = ~F.any(axis=1)
@@ -777,8 +873,7 @@ def space_group_candidates(
     expect = ref_bin[which]
 
     blur = np.rint(2.5 * rel_res * np.abs(grid)).astype(int)
-    blur_keys, blur_inv = np.unique(blur, axis=0, return_inverse=True)
-    blur_inv = blur_inv.ravel()
+    blur_keys, blur_inv = _unique_rows(blur)
 
     results = []
     for h in hyps:

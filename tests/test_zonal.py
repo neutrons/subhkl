@@ -273,3 +273,36 @@ console.log(JSON.stringify(out));
         "delta_deg": None,
     }  # [-1 -1 0] is [1 1 0]
     assert res["zones"][4] is None and res["none"] is None
+
+
+def test_symmetry_dialog_reads_the_fields_the_candidates_carry():
+    """The "Detect SG" table shows forbidden and tested node counts and the
+    worst class from the names ``space_group_candidates`` returns."""
+    from subhkl.search.space_group import NodeCounts, space_group_candidates
+    from subhkl.viz.rainbow_zones import render_rainbow_html
+
+    rng = np.random.default_rng(3)
+    hmax = np.array([6, 6, 6])
+    shape = tuple(2 * hmax + 1)
+    nodes = NodeCounts(
+        hmax,
+        rng.uniform(50.0, 100.0, shape),
+        np.full(shape, 5.0),
+        np.ones(shape, bool),
+        np.diag([30.0, 30.0, 30.0]),
+        4.0,
+        10_000,
+    )
+    row = space_group_candidates(nodes, laue="m-3", sohncke=True)[0]
+    html = render_rainbow_html({})
+    for name in (
+        "forbidden_nodes",
+        "tested_nodes",
+        "untestable_nodes",
+        "worst_class_fraction",
+    ):
+        assert name in row
+        assert f"c.{name}" in html
+    assert "Forbidden / Tested" in html
+    # detection no longer makes the page wait for a payload it does not use
+    assert "doc.payload" in html  # apply uses the payload it is given

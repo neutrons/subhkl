@@ -160,21 +160,79 @@ def prefetch_events(merged):
         )
 
 
-def _accumulate_slice(
-    grid, tof_all, start, ends, bank_of, rots, pos, l1, q_max, size, n
-):
-    """``_accumulate_impl`` for a batch that is a slice of the events on the device."""
-    import jax
+def event_batches(merged, frames=None):
+    """The events of an images file in batches on the device.
 
-    tof = jax.lax.dynamic_slice(tof_all, (start,), (size,))
-    return _accumulate_impl(grid, tof, ends, bank_of, rots, pos, l1, q_max, n)
+    Yields ``(tof, ends, images, total)``: ``tof`` [microsecond] holds the
+    events of up to ``EVENT_IMAGES`` images, sorted by (image, pixel) and
+    padded to a fixed length; ``ends`` [EVENT_IMAGES * pixels] is the
+    running event count at the end of every pixel (``total`` beyond the
+    last image), so a search gives each event its image and pixel;
+    ``images`` are the file's image indices of the batch.
+
+    All images wanted: the file is read once, in parallel, and kept on the
+    device (``prefetch_events``); a batch is then a slice of it.
+    """
+    import jax.numpy as jnp
+
+    entry = _event_entry(merged)
+    counts, offsets = entry["counts"], entry["offsets"]
+    n_img, n_pix = counts.shape
+    use = list(range(n_img)) if frames is None else [int(i) for i in frames]
+    lens = offsets[1:] - offsets[:-1]
+    for i in use:
+        if counts[i].sum() != lens[i]:
+            raise ValueError(
+                f"image {i} of {merged} holds {counts[i].sum()} counts but {lens[i]} "
+                "events; the image is no longer the histogram of its events"
+            )
+    if len(use) == n_img:
+        prefetch_events(merged)
+    else:
+        _read_events(entry, use)
+    tof_all, tof_dev = entry["tof"], entry["dev"]
+    a = 0
+    while a < len(use):
+        # as many images as fit a batch (one oversized image gets its own)
+        b, total = a, 0
+        while (
+            b < len(use)
+            and b - a < EVENT_IMAGES
+            and (b == a or total + lens[use[b]] <= EVENT_PAD)
+        ):
+            total += int(lens[use[b]])
+            b += 1
+        group = use[a:b]
+        size = EVENT_PAD if total <= EVENT_PAD else _bucket(total)
+        first = int(offsets[group[0]])
+        together = all(j == i + 1 for i, j in itertools.pairwise(group))
+        ends = np.full(EVENT_IMAGES * n_pix, total, dtype=np.int32)
+        ends[: len(group) * n_pix] = np.cumsum(counts[group].ravel())
+        if together and tof_dev is not None and first + size <= tof_dev.shape[0]:
+            # what lies beyond ``total`` is ignored through ``ends``
+            tof = tof_dev[first : first + size]
+        elif together and first + size <= len(tof_all):
+            tof = jnp.asarray(tof_all[first : first + size])
+        else:
+            host = np.zeros(size, dtype=np.float32)
+            at = 0
+            for i in group:
+                lo = int(offsets[i])
+                host[at : at + lens[i]] = tof_all[lo : lo + lens[i]]
+                at += int(lens[i])
+            tof = jnp.asarray(host)
+        yield tof, jnp.asarray(ends), group, total
+        a = b
 
 
-@functools.cache
-def _accumulate_slice_fn():
-    import jax
-
-    return jax.jit(_accumulate_slice, static_argnames=["size", "n"])
+def batch_tables(group, bank_ids, bank_row, per_image):
+    """Bank row and a per-image (3, 3) matrix for the images of a batch,
+    padded to ``EVENT_IMAGES``."""
+    bank_of = np.zeros(EVENT_IMAGES, dtype=np.int32)
+    bank_of[: len(group)] = [bank_row[int(bank_ids[i])] for i in group]
+    mats = np.tile(np.eye(3, dtype=np.float32), (EVENT_IMAGES, 1, 1))
+    mats[: len(group)] = per_image[group]
+    return bank_of, mats
 
 
 def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=None):
@@ -196,8 +254,8 @@ def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=No
     l1 = float(reduction_settings[instrument]["L1"])
     q_max = 1.0 / d_min
     entry = _event_entry(merged)
-    counts, bank_ids, offsets = entry["counts"], entry["bank_ids"], entry["offsets"]
-    n_img, n_pix = counts.shape
+    bank_ids = entry["bank_ids"]
+    n_img = len(bank_ids)
     with h5py.File(merged, "r") as f:
         rot = Goniometer.from_h5_file(f).rotation
     if rot.ndim == 2:
@@ -205,74 +263,28 @@ def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=No
     if rotations is not None:
         rot = np.asarray(rotations)
     use = list(range(n_img)) if frames is None else [int(i) for i in frames]
-    lens = offsets[1:] - offsets[:-1]
-    for i in use:
-        if counts[i].sum() != lens[i]:
-            raise ValueError(
-                f"image {i} of {merged} holds {counts[i].sum()} counts but {lens[i]} "
-                "events; the image is no longer the histogram of its events"
-            )
-    if len(use) == n_img:
-        prefetch_events(merged)  # everything is wanted: one read, kept on the device
-    else:
-        _read_events(entry, use)
-    tof_all, tof_dev = entry["tof"], entry["dev"]
     banks = sorted({int(bank_ids[i]) for i in use})
     bank_row = {b: k for k, b in enumerate(banks)}
     pos = jnp.asarray(
         np.stack([pixel_positions(instrument, b, entry["shape"]) for b in banks])
     )
+    acc = _accumulate_fn()
     grid = jnp.zeros(n * n * n, dtype=jnp.float32)
     n_events = 0
-    a = 0
-    while a < len(use):
-        # as many images as fit a batch (one oversized image gets its own)
-        b, total = a, 0
-        while (
-            b < len(use)
-            and b - a < EVENT_IMAGES
-            and (b == a or total + lens[use[b]] <= EVENT_PAD)
-        ):
-            total += int(lens[use[b]])
-            b += 1
-        group = use[a:b]
-        size = EVENT_PAD if total <= EVENT_PAD else _bucket(total)
-        first = int(offsets[group[0]])
-        together = all(j == i + 1 for i, j in itertools.pairwise(group))
-        ends = np.full(EVENT_IMAGES * n_pix, total, dtype=np.int32)
-        ends[: len(group) * n_pix] = np.cumsum(counts[group].ravel())
-        bank_of = np.zeros(EVENT_IMAGES, dtype=np.int32)
-        bank_of[: len(group)] = [bank_row[int(bank_ids[i])] for i in group]
-        rots = np.tile(np.eye(3, dtype=np.float32), (EVENT_IMAGES, 1, 1))
-        rots[: len(group)] = rot[group]
-        rest = (
-            jnp.asarray(ends),
+    for tof, ends, group, total in event_batches(merged, use):
+        bank_of, rots = batch_tables(group, bank_ids, bank_row, rot)
+        grid = acc(
+            grid,
+            tof,
+            ends,
             jnp.asarray(bank_of),
             jnp.asarray(rots),
             pos,
             jnp.float32(l1),
             jnp.float32(q_max),
+            n=n,
         )
-        if together and tof_dev is not None and size == EVENT_PAD:
-            # the images follow each other in the file and the events are on
-            # the device: the batch is a slice of them; what lies beyond
-            # ``total`` is ignored through ``ends``
-            grid = _accumulate_slice_fn()(
-                grid, tof_dev, jnp.int32(first), *rest, size=size, n=n
-            )
-        else:
-            if together and first + size <= len(tof_all):
-                tof = tof_all[first : first + size]
-            else:
-                tof = np.zeros(size, dtype=np.float32)
-                at = 0
-                for i in group:
-                    lo = int(offsets[i])
-                    tof[at : at + lens[i]] = tof_all[lo : lo + lens[i]]
-                    at += int(lens[i])
-            grid = _accumulate_fn()(grid, jnp.asarray(tof), *rest, n=n)
         n_events += total
-        a = b
     return grid.reshape(n, n, n), q_max, n_events
 
 

@@ -7,6 +7,7 @@ import sys
 
 import h5py
 import numpy as np
+import pytest
 from scipy.ndimage import maximum_filter
 from scipy.spatial.transform import Rotation
 
@@ -271,3 +272,82 @@ def test_candidate_lattices_match_the_one_by_one_search():
     for (a, share_a), (b, share_b) in zip(got, want):
         assert np.allclose(cell_of(a), cell_of(b), rtol=1e-6, atol=1e-6)
         assert abs(share_a - share_b) < 1e-9
+
+
+def test_node_counts_on_the_device_match_a_direct_count(tmp_path, monkeypatch):
+    """Counts near and between reciprocal-lattice nodes, event by event in
+    double precision, against the batched device version; and the answer is
+    kept for the next identical question."""
+    from subhkl.search import space_group
+    from subhkl.search.space_group import R_IN, R_OUT, event_node_counts
+
+    instrument = _tof_instrument(monkeypatch)
+    path = tmp_path / "tof.h5"
+    images, tof = _tof_file(path)
+    with h5py.File(path, "r") as f:
+        rot = np.array(Goniometer.from_h5_file(f).rotation, dtype=float)
+        bank_ids = f["bank_ids"][()]
+    basis = Rotation.from_euler(
+        "xyz", [10, 25, -40], degrees=True
+    ).as_matrix() @ np.diag([9.0, 11.0, 14.0])
+    d_min = 1.3
+    hmax = np.ceil(np.linalg.norm(basis, axis=0) / d_min).astype(int) + 1
+    shape = tuple(2 * hmax + 1)
+    sig, bkg, kept = np.zeros(shape), np.zeros(shape), 0
+    for i in range(len(images)):
+        pos = pixel_positions(instrument, int(bank_ids[i]), images[i].shape).astype(
+            np.float64
+        )
+        xyz = pos[np.repeat(np.arange(images[i].size), images[i].astype(int).ravel())]
+        l2 = np.linalg.norm(xyz, axis=1)
+        lam = ANGSTROM_M_PER_US * tof[i].astype(np.float64) / (20.0 + l2)
+        q = (xyz / l2[:, None] - [0.0, 0.0, 1.0]) / lam[:, None]
+        q = q[np.linalg.norm(q, axis=1) <= 1.0 / d_min]
+        h = q @ (rot[i] @ basis)
+        node = np.rint(h).astype(int)
+        dist = np.linalg.norm(h - node, axis=1)
+        ok = np.all(np.abs(node) <= hmax, axis=1)
+        kept += int(ok.sum())
+        np.add.at(sig, tuple((node[ok & (dist < R_IN)] + hmax).T), 1.0)
+        shell = ok & (dist > R_OUT[0]) & (dist < R_OUT[1])
+        np.add.at(bkg, tuple((node[shell] + hmax).T), 1.0)
+    ratio = R_IN**3 / (R_OUT[1] ** 3 - R_OUT[0] ** 3)
+    want = sig - ratio * bkg
+
+    blind_cell.clear_reductions()
+    space_group._NODE_COUNTS.clear()
+    for pad, per_batch in ((1 << 25, 64), (2048, 2)):
+        monkeypatch.setattr(blind_cell, "EVENT_PAD", pad)
+        monkeypatch.setattr(blind_cell, "EVENT_IMAGES", per_batch)
+        space_group._NODE_COUNTS.clear()
+        nodes = event_node_counts(path, instrument, basis, rot, d_min)
+        assert nodes.net.shape == shape and np.array_equal(nodes.hmax, hmax)
+        assert abs(nodes.events - kept) <= 3
+        # single against double precision moves a few events across a sphere
+        assert np.abs(nodes.net - want).sum() <= 0.01 * np.abs(want).sum() + 3
+        assert not nodes.covered[tuple(hmax)]
+    assert sig.sum() > 50 and bkg.sum() > 50  # the comparison is not empty
+
+    # asked again: the same object, without touching the events
+    def no_batches(*args, **kwargs):
+        raise AssertionError("node counts were recomputed")
+
+    monkeypatch.setattr(blind_cell, "event_batches", no_batches)
+    assert event_node_counts(path, instrument, basis, rot, d_min) is nodes
+    with pytest.raises(AssertionError):
+        event_node_counts(path, instrument, basis, rot, d_min + 0.1)
+
+
+def test_unique_rows_matches_numpy():
+    from subhkl.search.space_group import _unique_rows
+
+    rng = np.random.default_rng(31)
+    for a in (
+        rng.integers(0, 3, (500, 3)),
+        rng.random((400, 6)) < 0.3,
+        np.zeros((5, 2), int),
+    ):
+        keys, inverse = _unique_rows(a)
+        want = np.unique(a, axis=0)
+        assert sorted(map(tuple, keys.tolist())) == sorted(map(tuple, want.tolist()))
+        assert np.array_equal(keys[inverse], a)

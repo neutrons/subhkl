@@ -28937,16 +28937,23 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
             : (ok
               ? `<span style="color:var(--accent-cyan);font-weight:700;">consistent</span>`
               : `<span style="color:#f87171;">rejected</span>`);
-          const worstPct = typeof c.worst_fraction === "number"
-            ? `${{(100 * c.worst_fraction).toFixed(1)}}%`
-            : "0.0%";
-          const untestNote = c.n_untestable > 0 ? ` (+${{c.n_untestable}} untest.)` : "";
+          // fields of space_group.space_group_candidates: nodes the hypothesis
+          // forbids (with data), those of them that can be tested, the rest
+          const nForbidden = Number.isFinite(c.forbidden_nodes) ? c.forbidden_nodes : c.n_forbidden;
+          const nTested = Number.isFinite(c.tested_nodes) ? c.tested_nodes : c.n_present_forbidden;
+          const nUntestable = Number.isFinite(c.untestable_nodes) ? c.untestable_nodes : c.n_untestable;
+          const worstFrac = typeof c.worst_class_fraction === "number" ? c.worst_class_fraction : c.worst_fraction;
+          const worstPct = typeof worstFrac === "number" && Number.isFinite(worstFrac)
+            ? (nTested > 0 ? `${{(100 * worstFrac).toFixed(1)}}%` : "—")
+            : "—";
+          const untestNote = nUntestable > 0 ? ` (+${{nUntestable}} untest.)` : "";
           const tdVerdict = document.createElement("td");
           tdVerdict.style.padding = "5px 8px";
           tdVerdict.innerHTML = verdictHtml;
           const tdCounts = document.createElement("td");
           tdCounts.style.cssText = "padding:5px 8px;text-align:right;color:var(--text-dim);";
-          tdCounts.textContent = `${{c.n_present_forbidden}} / ${{c.n_forbidden}}${{untestNote}}`;
+          tdCounts.textContent = `${{Number.isFinite(nForbidden) ? nForbidden : "—"}} / ${{Number.isFinite(nTested) ? nTested : "—"}}${{untestNote}}`;
+          tdCounts.title = "nodes this hypothesis forbids that have data / of those, nodes that can be tested (no allowed node within the resolution blur)";
           const tdWorst = document.createElement("td");
           tdWorst.style.cssText = "padding:5px 8px;text-align:right;color:var(--text-main);";
           tdWorst.textContent = worstPct;
@@ -29038,11 +29045,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
       syncBlindModeUI();
       if (modalSymmetry) modalSymmetry.style.display = "none";
+      if (state.symmetryReport && typeof state.symmetryReport === "object") {{
+        state.symmetryReport.current_space_group = appliedSg;
+      }}
       try {{
-        const pr = await fetch(`api/payload?frame=${{state.selectedFrameIndex || 0}}${{getRenderBinningQuery()}}`, {{ cache: "no-store" }});
-        if (pr.ok) {{
-          const newP = await pr.json();
-          recomputeBoundsAndReload(newP, {{ preserveParams: false }});
+        if (doc.payload && typeof doc.payload === "object") {{
+          recomputeBoundsAndReload(doc.payload, {{ preserveParams: false }});
+        }} else {{
+          const pr = await fetch(`api/payload?frame=${{state.selectedFrameIndex || 0}}${{getRenderBinningQuery()}}`, {{ cache: "no-store" }});
+          if (pr.ok) {{
+            const newP = await pr.json();
+            recomputeBoundsAndReload(newP, {{ preserveParams: false }});
+          }}
         }}
       }} catch (_re) {{}}
       setStatusLine(
@@ -29065,9 +29079,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     modalSymmetry.style.display = "flex";
     if (state.symmetryReport) {{
       renderSymmetryReportModal(state.symmetryReport);
-    }} else {{
-      renderSymmetryReportModal(null);
+      return;
     }}
+    renderSymmetryReportModal(null);
     await runSymmetryDetection();
   }}
 
