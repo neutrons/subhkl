@@ -4816,7 +4816,7 @@ const spotsCountYawRot = stereoFills.filter(
 // Verify smooth perspective-guided zoom across fine steps (NO flat threshold plateaus or 4x cliff jumps!)
 state.wulffYawDeg = 0.0;
 state.wulffPitchDeg = 0.0;
-const fineZoomLevels = [0.08, 0.10, 0.12, 0.14, 0.17, 0.20, 0.24, 0.28];
+const fineZoomLevels = [0.11, 0.13, 0.16, 0.19, 0.23, 0.27, 0.32, 0.38];
 const zoomCounts3D = [];
 let hasSoftFadeSpotsAt014 = false;
 for (const z3 of fineZoomLevels) {
@@ -4826,73 +4826,72 @@ for (const z3 of fineZoomLevels) {
   renderStereoInset(true);
   const fillsAtZ = stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0);
   zoomCounts3D.push(fillsAtZ.length);
-  if (Math.abs(z3 - 0.14) < 1e-6) {
+  if (Math.abs(z3 - 0.16) < 1e-6) {
     hasSoftFadeSpotsAt014 = fillsAtZ.some(f => f.alpha > 0.01 && f.alpha < 0.35);
   }
 }
 
-// Verify foreground-before-background perspective emergence: at zoom = 0.14 (yaw=0, pitch=0 -> camera looks from +z toward -z,
-// so pz > 0 is foreground closest to viewer), clickable/visible peaks in the emerging F(4) minus P(4) shell have mean gz > 0!
-state.recip3dZoom = 0.14;
+// Verify foreground-before-background perspective emergence via coherence window Δq(z)/a*:
+// at zoom = 0.19 (yaw=0, pitch=0 -> camera looks from +z toward -z, so pz > 0 is foreground closest to viewer),
+// clickable/visible peaks in the emerging S=2 dyadic shell ((2Z)^3 minus (4Z)^3) have mean gz > 0!
+state.recip3dZoom = 0.19;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
 const lodInfoCubic = getRecip3DLodInfo();
 const peaksCubic = getWulffPoolCache().uniquePeaks;
 const endsCubic = Array.from(lodInfoCubic.levelEnds);
-const p4End = endsCubic.find(c => c >= 200 && c <= 400) || 0;
-const f4End = endsCubic.find(c => c >= 800 && c <= 1400) || 0;
-const f4ShellKeySet = new Set();
-for (let r = p4End; r < f4End; r++) {
+const stridesCubic = Array.from(lodInfoCubic.levelStride);
+const idxS4 = stridesCubic.indexOf(4);
+const idxS2 = stridesCubic.indexOf(2);
+const p4End = idxS4 >= 0 ? endsCubic[idxS4] : 0;
+const p2End = idxS2 >= 0 ? endsCubic[idxS2] : 0;
+const s2ShellKeySet = new Set();
+for (let r = p4End; r < p2End; r++) {
   const p = peaksCubic[lodInfoCubic.order[r]];
-  f4ShellKeySet.add(`${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+  s2ShellKeySet.add(`${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
 }
 let emergingShellCount = 0;
 let emergingShellMeanGz = 0.0;
-for (let yProbe = 60; yProbe <= 540; yProbe += 16) {
-  for (let xProbe = 60; xProbe <= 540; xProbe += 16) {
+let emergingEvenSumCount = 0;
+for (let yProbe = 60; yProbe <= 540; yProbe += 12) {
+  for (let xProbe = 60; xProbe <= 540; xProbe += 12) {
     const hitP = nodalCtrl.findNearestPeak3D(xProbe, yProbe);
     if (hitP && Array.isArray(hitP.hkl)) {
       const k = `${hitP.hkl[0]},${hitP.hkl[1]},${hitP.hkl[2]}`;
-      if (f4ShellKeySet.has(k)) {
-        f4ShellKeySet.delete(k);
+      if (s2ShellKeySet.has(k)) {
+        s2ShellKeySet.delete(k);
         emergingShellCount += 1;
         emergingShellMeanGz += hitP.hkl[2] * 0.05;
+        if ((((hitP.hkl[0] >> 1) + (hitP.hkl[1] >> 1) + (hitP.hkl[2] >> 1)) & 1) === 0) {
+          emergingEvenSumCount += 1;
+        }
       }
     }
   }
 }
 if (emergingShellCount > 0) emergingShellMeanGz /= emergingShellCount;
+const emergingParityRatio = emergingShellCount > 0 ? (emergingEvenSumCount / emergingShellCount) : 0.0;
 
-// Verify 100% crystallographic Bravais sublattice purity on zoomed-out shells (NO random galaxy scatter!)
-let p4Violations = 0;
-for (let r = 0; r < p4End; r++) {
-  const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
-  if ((hkl[0] % 4) !== 0 || (hkl[1] % 4) !== 0 || (hkl[2] % 4) !== 0) p4Violations += 1;
-}
-let f4Violations = 0;
-for (let r = 0; r < f4End; r++) {
-  const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
-  if (
-    (hkl[0] % 2) !== 0 ||
-    (hkl[1] % 2) !== 0 ||
-    (hkl[2] % 2) !== 0 ||
-    ((((hkl[0] >> 1) + (hkl[1] >> 1) + (hkl[2] >> 1)) & 1) !== 0)
-  ) {
-    f4Violations += 1;
+// Verify 100% pure integer-dyadic sublattice law (h ≡ 0 mod S, k ≡ 0 mod S, l ≡ 0 mod S, S = 2^e, NO fractal parity tiers!)
+let dyadicViolations = 0;
+let prevEnd = 0;
+for (let sh = 0; sh < endsCubic.length; sh++) {
+  const S = stridesCubic[sh];
+  if (S <= 0 || (S & (S - 1)) !== 0) dyadicViolations += 1;
+  for (let r = 0; r < endsCubic[sh]; r++) {
+    const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
+    if ((hkl[0] % S) !== 0 || (hkl[1] % S) !== 0 || (hkl[2] % S) !== 0) dyadicViolations += 1;
   }
+  prevEnd = endsCubic[sh];
 }
 
-// Also verify anisotropic reciprocal-axis coarsening: for a=16, b=32, c=64 Å (|a*| = 2|b*| = 4|c*|),
-// coarse pure-box rules prune l 4x more aggressively than h and 2x more than k so reciprocal spacing stays balanced!
+// Verify isotropic powers-of-two point-group symmetry preservation across all unit cells (shrinking real-space cell by 1/S)
 const anisoRules = buildReciprocalSublatticeChain(
   [[1.0 / 16.0, 0.0, 0.0], [0.0, 1.0 / 32.0, 0.0], [0.0, 0.0, 1.0 / 64.0]],
   16, 32, 64
 );
-const anisoCoarseBox = anisoRules.find(r => r.kind === 0 && r.eh >= 2 && r.eh <= 3);
-const anisoBalanced = Boolean(
-  anisoCoarseBox &&
-  anisoCoarseBox.el === anisoCoarseBox.eh + 2 &&
-  anisoCoarseBox.ek === anisoCoarseBox.eh + 1
+const pureIsotropicDyadic = anisoRules.length >= 6 && anisoRules.every(
+  r => r.kind === 0 && r.eh === r.ek && r.ek === r.el && r.stride === (1 << r.exp)
 );
 
 // 3. Simplified Morse Peak Highlights in 3D (Peaks OFF to inspect Morse spots cleanly!):
@@ -4942,7 +4941,7 @@ const virtInHornTotal = virtPoolBefore.filter(p => p && p._inEwaldHorn === true)
 const virtLodBeforeRot = getRecip3DLodInfo();
 
 const virtGonioZoomCounts = [];
-for (const vz of [0.10, 0.14, 0.22]) {
+for (const vz of [0.12, 0.17, 0.25]) {
   state.recip3dZoom = vz;
   stereoFills.length = 0;
   nodalCtrl.invalidate3D();
@@ -4985,11 +4984,12 @@ console.log(JSON.stringify({
   hasSoftFadeSpotsAt014,
   emergingShellCount,
   emergingShellMeanGz,
+  emergingParityRatio,
+  stridesCubic,
   p4End,
-  f4End,
-  p4Violations,
-  f4Violations,
-  anisoBalanced,
+  p2End,
+  dyadicViolations,
+  pureIsotropicDyadic,
   initialSummary,
   hasGreenCircleStroke,
   hasCrosshairTickStroke,
@@ -5025,8 +5025,8 @@ console.log(JSON.stringify({
     assert out["wulffRotPopTotal"] == 0
     assert out["wulffZoomDisappeared"] == 0
 
-    # 2. Full radial 3D coverage out to the blue detector wireframe + smooth perspective-guided Bravais zoom
-    assert out["spotsCountYaw0"] > 550
+    # 2. Full radial 3D coverage out to the blue detector wireframe + smooth dyadic coherence-window zoom
+    assert out["spotsCountYaw0"] > 280
     assert (
         abs(out["spotsCountYaw0"] - out["spotsCountYawRot"])
         <= 0.05 * out["spotsCountYaw0"]
@@ -5044,11 +5044,13 @@ console.log(JSON.stringify({
     assert out["hasSoftFadeSpotsAt014"] is True
     assert out["emergingShellCount"] >= 15
     assert out["emergingShellMeanGz"] > 0.15
+    # Both even-sum and odd-sum cosets of (2Z)^3 \ (4Z)^3 appear together (no fractal parity checkerboard!)
+    assert 0.20 < out["emergingParityRatio"] < 0.80
+    assert out["stridesCubic"] == [16, 8, 4, 2, 1]
     assert out["p4End"] > 200
-    assert out["f4End"] > 900
-    assert out["p4Violations"] == 0
-    assert out["f4Violations"] == 0
-    assert out["anisoBalanced"] is True
+    assert out["p2End"] > 1800
+    assert out["dyadicViolations"] == 0
+    assert out["pureIsotropicDyadic"] is True
 
     # 3. Simplified Morse highlight: only peaks satisfying d >= d_min & lam limits are in summary (total = 3, no (14,0,-14) stub);
     #    no green circle, no crosshair ticks, no 45° rotated square; in-view (6,0,-6) (Re>0) filled in bright yellow (#fde047)!

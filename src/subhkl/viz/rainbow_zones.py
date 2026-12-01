@@ -17105,84 +17105,56 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return pObj;
   }}
 
-  // Build a nested hierarchy of crystallographic 3D Bravais sublattices L_0 ⊂ L_1 ⊂ ... ⊂ L_(M-1) = Z^3
-  // matched to the reciprocal basis lengths (|a*|, |b*|, |c*|). Coarsens the densest reciprocal axis first
-  // so anisotropic cells gain balanced spacing, and uses symmetric 2D/3D centered Bravais sublattices
-  // ((u + v) mod 2 == 0, (u + v + w) mod 2 == 0) when axes have comparable spacing so cubic/tetragonal/hexagonal
-  // symmetry is preserved at every zoom level.
-  function buildReciprocalSublatticeChain(ub, maxH, maxK, maxL) {{
-    const gA = ub ? Math.max(1e-6, Math.hypot(ub[0][0], ub[1][0], ub[2][0])) : 1.0;
-    const gB = ub ? Math.max(1e-6, Math.hypot(ub[0][1], ub[1][1], ub[2][1])) : 1.0;
-    const gC = ub ? Math.max(1e-6, Math.hypot(ub[0][2], ub[1][2], ub[2][2])) : 1.0;
-    const gAxis = [gA, gB, gC];
-    const lims = [
-      Math.max(1, Math.min(16384, maxH | 0)),
-      Math.max(1, Math.min(16384, maxK | 0)),
-      Math.max(1, Math.min(16384, maxL | 0)),
-    ];
-    const e = [0, 0, 0];
-    const makeRule = (eh, ek, el, kind, a0, a1) => ({{
-      eh,
-      ek,
-      el,
-      mH: (1 << eh) - 1,
-      mK: (1 << ek) - 1,
-      mL: (1 << el) - 1,
-      kind,
-      a0,
-      a1,
-      density: 1.0 / (Math.pow(2.0, eh + ek + el) * (kind !== 0 ? 2.0 : 1.0)),
-    }});
-
-    const fineToCoarse = [makeRule(0, 0, 0, 0, 0, 1)];
-    for (let iter = 0; iter < 16; iter++) {{
-      const active = [];
-      for (let a = 0; a < 3; a++) {{
-        if (e[a] < 14 && (1 << e[a]) <= lims[a]) active.push(a);
-      }}
-      if (active.length === 0) break;
-      let minStep = Infinity;
-      for (let i = 0; i < active.length; i++) {{
-        const stp = (1 << e[active[i]]) * gAxis[active[i]];
-        if (stp < minStep) minStep = stp;
-      }}
-      const sel = [];
-      for (let i = 0; i < active.length; i++) {{
-        const a = active[i];
-        if ((1 << e[a]) * gAxis[a] <= minStep * 1.45) sel.push(a);
-      }}
-      if (sel.length === 2) {{
-        fineToCoarse.push(makeRule(e[0], e[1], e[2], 2, sel[0], sel[1]));
-      }} else if (sel.length === 3) {{
-        fineToCoarse.push(makeRule(e[0], e[1], e[2], 3, 0, 1));
-      }}
-      for (let i = 0; i < sel.length; i++) e[sel[i]] += 1;
-      fineToCoarse.push(makeRule(e[0], e[1], e[2], 0, 0, 1));
+  // Build a nested hierarchy of isotropic integer-dyadic sublattices L_e = (2^e Z)^3 (coarsest -> finest),
+  // restricting each tier to h ≡ 0 (mod S), k ≡ 0 (mod S), l ≡ 0 (mod S) with S = 2^e.
+  // Stepping by powers of 2 preserves exact point-group symmetry across all crystal systems and maps
+  // physically to shrinking the real-space unit cell by 1 / S(z) (coherence window L_coh(z) = 2π / Δq(z)).
+  function buildReciprocalSublatticeChain(_ub, maxH, maxK, maxL) {{
+    const maxIdx = Math.max(
+      1,
+      Math.min(16384, Math.max(Math.abs(maxH | 0), Math.abs(maxK | 0), Math.abs(maxL | 0)))
+    );
+    const maxExp = Math.min(14, 31 - Math.clz32(maxIdx));
+    const rules = [];
+    for (let e = maxExp; e >= 0; e--) {{
+      const stride = 1 << e;
+      const mask = stride - 1;
+      rules.push({{
+        exp: e,
+        stride,
+        eh: e,
+        ek: e,
+        el: e,
+        mH: mask,
+        mK: mask,
+        mL: mask,
+        kind: 0,
+        a0: 0,
+        a1: 1,
+        density: 1.0 / Math.pow(8.0, e),
+      }});
     }}
-    fineToCoarse.reverse();
-    return fineToCoarse;
+    return rules;
+  }}
+
+  function hklDyadicExponent(h, k, l) {{
+    const m = Math.abs(h | 0) | Math.abs(k | 0) | Math.abs(l | 0);
+    if (m <= 0) return 14;
+    const lowbit = m & -m;
+    return Math.min(14, 31 - Math.clz32(lowbit));
   }}
 
   function testHklInSublatticeRule(h, k, l, r) {{
-    if ((h & r.mH) !== 0 || (k & r.mK) !== 0 || (l & r.mL) !== 0) return false;
-    if (r.kind === 0) return true;
-    if (r.kind === 3) {{
-      return (((h >> r.eh) + (k >> r.ek) + (l >> r.el)) & 1) === 0;
-    }}
-    const v0 = r.a0 === 0 ? (h >> r.eh) : (r.a0 === 1 ? (k >> r.ek) : (l >> r.el));
-    const v1 = r.a1 === 0 ? (h >> r.eh) : (r.a1 === 1 ? (k >> r.ek) : (l >> r.el));
-    return ((v0 + v1) & 1) === 0;
+    return ((h & r.mH) === 0) && ((k & r.mK) === 0) && ((l & r.mL) === 0);
   }}
 
-  // O(1) average (~2 bitwise checks) classification into coarsest containing Bravais sublattice tier [0 .. M-1]
+  // O(1) bitwise classification into coarsest containing integer-dyadic sublattice tier [0 .. maxExp]
   function classifyHklSublatticeTier(h, k, l, rules) {{
     const last = rules.length - 1;
-    let tier = last;
-    for (let t = last - 1; t >= 0; t--) {{
-      if (testHklInSublatticeRule(h, k, l, rules[t])) tier = t;
-      else break;
-    }}
-    return tier;
+    if (last <= 0) return 0;
+    const maxExp = rules[0].exp;
+    const exp = Math.min(maxExp, hklDyadicExponent(h, k, l));
+    return maxExp - exp;
   }}
 
   function selectPoolIndicesBySublattice(pool, nActive, lamMin, maxCount, ub, keepMorse) {{
@@ -26818,9 +26790,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return _wulffPoolCache;
   }}
 
-  // Build a crystallographic 3D Bravais sublattice hierarchy LOD over (h, k, l) along reciprocal lattice
-  // directions (a*, b*, c*) so zoomed-out views display clean, periodic crystal superlattices across the
-  // entire accessible sphere (min(1/d_min, 2/lam_min)) rather than galaxy-like random scatter.
+  // Build an integer-dyadic sublattice hierarchy LOD (S = 2^e, h ≡ k ≡ l ≡ 0 mod S) over (h, k, l)
+  // so 3D zoom evaluates screen pixel footprint Δq(z) = z tan(Δθ) relative to a* (real-space coherence
+  // window L_coh(z) = 2π / Δq(z)), preserving exact point-group symmetry with zero fractal parity tiers.
   function buildRecip3DSpatialLod(uniquePeaks, ub, indexByHklKey) {{
     const n = Array.isArray(uniquePeaks) ? uniquePeaks.length : 0;
     if (n === 0 || !ub) {{
@@ -26829,7 +26801,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         rankOfIdx: new Int32Array(0),
         mateIdx: new Int32Array(0),
         levelEnds: new Int32Array(0),
-        levelInvSqrtN: new Float32Array(0),
+        levelStride: new Int32Array(0),
+        aStar: 0.05,
         gx: new Float32Array(0),
         gy: new Float32Array(0),
         gz: new Float32Array(0),
@@ -26847,6 +26820,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const b00 = ub[0][0], b01 = ub[0][1], b02 = ub[0][2];
     const b10 = ub[1][0], b11 = ub[1][1], b12 = ub[1][2];
     const b20 = ub[2][0], b21 = ub[2][1], b22 = ub[2][2];
+    const gA = Math.hypot(b00, b10, b20);
+    const gB = Math.hypot(b01, b11, b21);
+    const gC = Math.hypot(b02, b12, b22);
+    const detUb = Math.abs(
+      b00 * (b11 * b22 - b12 * b21) -
+      b01 * (b10 * b22 - b12 * b20) +
+      b02 * (b10 * b21 - b11 * b20)
+    );
+    const aStar = detUb > 1e-12
+      ? Math.cbrt(detUb)
+      : Math.max(1e-5, (gA + gB + gC) / 3.0);
     let maxGMag = 0.0;
     let maxH = 1, maxK = 1, maxL = 1;
     let pairedCount = 0;
@@ -26891,7 +26875,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         rankOfIdx,
         mateIdx,
         levelEnds: new Int32Array([n]),
-        levelInvSqrtN: new Float32Array([1.0 / Math.sqrt(Math.max(1, n))]),
+        levelStride: new Int32Array([1]),
+        aStar,
         gx,
         gy,
         gz,
@@ -26918,6 +26903,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const order = new Int32Array(n);
     const rankOfIdx = new Int32Array(n);
     const endsList = [];
+    const stridesList = [];
     let outPos = 0;
 
     for (let t = 0; t < numTiers; t++) {{
@@ -26934,20 +26920,19 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         order[outPos++] = idx;
       }}
       endsList.push(outPos);
+      stridesList.push(rules[t].stride);
     }}
 
     const levelEnds = new Int32Array(endsList);
-    const levelInvSqrtN = new Float32Array(endsList.length);
-    for (let s = 0; s < endsList.length; s++) {{
-      levelInvSqrtN[s] = 1.0 / Math.sqrt(Math.max(1, endsList[s]));
-    }}
+    const levelStride = new Int32Array(stridesList);
 
     return {{
       order,
       rankOfIdx,
       mateIdx,
       levelEnds,
-      levelInvSqrtN,
+      levelStride,
+      aStar,
       gx,
       gy,
       gz,

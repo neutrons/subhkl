@@ -4875,10 +4875,18 @@ def get_nodal_surfaces_js() -> str:
           }
           return true;
         };
-        const sLoLod = (isExp ? 0.0148 : 0.029) * Math.max(260.0, Math.min(w, h));
-        const sHiLod = sLoLod * 1.55;
-        const invSpanLod = 1.0 / (sHiLod - sLoLod);
-        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, mHit, hkKey, shellScalePx = 0.0, mustKeep = true) => {
+        // Screen-space pixel footprint Δq(z) = z tan(Δθ) relative to a* (coherence length L_coh(z) = 2π / Δq(z)):
+        // Integer dyadic sublattice stride S(z) = 2^max(0, floor(log2(Δq(z) / a*))) renders only h ≡ k ≡ l ≡ 0 (mod S),
+        // with a smooth log2 cross-fade over wFadeOctaves so foreground lattice planes glide continuously into view.
+        const tauPx = isExp ? 62.0 : 47.0;
+        const wFadeOctaves = 0.55;
+        const fadeHiRatio = Math.pow(2.0, wFadeOctaves);
+        const invWFadeOctaves = 1.0 / wFadeOctaves;
+        let dqPerEyeDistOverAStar = tauPx / Math.max(
+          1e-9,
+          Math.max(1e-5, liveRoi ? liveRoi.meanGStar : computeMeanGStarFromUb(ub)) * invScale * projScale * camKD
+        );
+        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, mHit, hkKey, shellStride = 0, mustKeep = true) => {
           const dx = (gx - c0) * invScale;
           const dy = (gy - c1) * invScale;
           const dz = (gz - c2) * invScale;
@@ -4888,13 +4896,13 @@ def get_nodal_surfaces_js() -> str:
           const px = r00 * dx + r01 * dy + r02 * dz;
           const py = r10 * dx + r11 * dy + r12 * dz;
           let lodFade = 1.0;
-          if (!mustKeep && shellScalePx > 0.0) {
+          if (!mustKeep && shellStride > 0) {
             const rEye = Math.hypot(px, py, eyeDist);
-            const roiBoost = (hasRoi && inRoi) ? 1.28 : 1.0;
-            const d2dPx = shellScalePx * (camKD / Math.max(0.28, rEye)) * roiBoost;
-            if (d2dPx <= sLoLod) return false;
-            if (d2dPx < sHiLod) {
-              const t01 = (d2dPx - sLoLod) * invSpanLod;
+            const dqOverAStar = dqPerEyeDistOverAStar * rEye;
+            const twoS = 2.0 * shellStride;
+            if (dqOverAStar >= twoS) return false;
+            if (dqOverAStar * fadeHiRatio > twoS) {
+              const t01 = Math.log2(twoS / Math.max(1e-9, dqOverAStar)) * invWFadeOctaves;
               lodFade = t01 * t01 * (3.0 - 2.0 * t01);
             }
           }
@@ -4928,24 +4936,22 @@ def get_nodal_surfaces_js() -> str:
             : ((deps.getWulffVisiblePool(w, h) || {}).visiblePeaks || []);
           const lodInfo = (typeof deps.getRecip3DLodInfo === "function") ? deps.getRecip3DLodInfo() : null;
           const hasLatticeLod = Boolean(lodInfo && lodInfo.order && lodInfo.order.length === peaks.length);
+          if (hasLatticeLod && lodInfo.aStar > 1e-6) {
+            dqPerEyeDistOverAStar = tauPx / Math.max(1e-9, lodInfo.aStar * invScale * projScale * camKD);
+          }
           const gMaxPool = (hasLatticeLod && lodInfo.maxGMag > 1e-6)
             ? lodInfo.maxGMag
             : (1.0 / Math.max(0.25, Number(st.dMin) || 1.5));
-          // Perspective-guided smooth Bravais sublattice LOD:
-          // - Base crystal skeleton (coarsest ~180–260 reflections) stays at lodFade = 1 across 100% of the sphere.
-          // - Each finer Bravais sublattice shell evaluates its local perspective 2D projected spacing
-          //   d2dPx = (sqrt(pi) * sphereRadPx0 / sqrt(N_shell)) * (camKD / rEye), so foreground (near-camera)
-          //   lattice planes smoothly fade in first and sweep continuously to the far side as you zoom in!
-          const sphereRadPx0 = Rpx * zoom * (gMaxPool * invScale);
           const pairedRatio = hasLatticeLod ? (lodInfo.pairedRatio || 0.0) : 0.0;
           const friedelMult = st.showWulffFriedel ? Math.max(1.0, 2.0 - pairedRatio) : 1.0;
-          const baseMinCount = Math.round((isExp ? 220 : 160) / friedelMult);
+          const baseMinCount = Math.max(24, Math.round((isExp ? 160 : 100) / friedelMult));
           const cMag = Math.hypot(c0, c1, c2);
           const minEyeDist = Math.max(0.28, camD - (gMaxPool + cMag) * invScale);
-          const maxPerspEye = (camKD / minEyeDist) * (hasRoi ? 1.28 : 1.0);
-          const sqrtPiOverFr = Math.sqrt(Math.PI / friedelMult);
+          const maxEyeDist = camD + (gMaxPool + cMag) * invScale;
+          const minDqOverAStar = dqPerEyeDistOverAStar * minEyeDist;
+          const maxDqOverAStar = dqPerEyeDistOverAStar * maxEyeDist;
 
-          const emitPeakByIdx = (idx, shellScalePx) => {
+          const emitPeakByIdx = (idx, shellStride) => {
             const p = peaks[idx];
             if (!p || emittedPeakSet.has(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
             const hk = p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`;
@@ -4958,20 +4964,20 @@ def get_nodal_surfaces_js() -> str:
             const gz = hasLatticeLod ? lodInfo.gz[idx] : (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
             const inRoi = isInsideRoiFast(gx, gy, gz);
             let emittedDirect = false;
-            if (tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, mHit, hk, shellScalePx, mustKeep)) {
+            if (tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, mHit, hk, shellStride, mustKeep)) {
               emittedDirect = true;
               if (mHit) emittedMorseKeys.add(hk);
             }
 
             if (st.showWulffFriedel) {
               // When (-h,-k,-l) is already an explicit reflection in peaks (e.g. All-Peaks / Planning),
-              // let its own entry in the same Bravais shell evaluate its own true perspective depth!
+              // let its own entry in the same dyadic sublattice shell evaluate its own true perspective depth z!
               const mIdx = hasLatticeLod && lodInfo.mateIdx ? lodInfo.mateIdx[idx] : -1;
               if (mIdx < 0) {
                 const inRoiF = isInsideRoiFast(-gx, -gy, -gz);
                 const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
                 const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
-                if (tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey, shellScalePx, Boolean(mHitF))) {
+                if (tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey, shellStride, Boolean(mHitF))) {
                   if (mHitF) emittedMorseKeys.add(fKey);
                 }
               }
@@ -4982,7 +4988,7 @@ def get_nodal_surfaces_js() -> str:
           if (hasLatticeLod && lodInfo.levelEnds && lodInfo.levelEnds.length > 0) {
             const ord = lodInfo.order;
             const ends = lodInfo.levelEnds;
-            const invSqrtArr = lodInfo.levelInvSqrtN;
+            const strides = lodInfo.levelStride;
             let baseSkeletonLvl = 0;
             while (baseSkeletonLvl + 1 < ends.length && ends[baseSkeletonLvl] < baseMinCount) {
               baseSkeletonLvl++;
@@ -4991,21 +4997,20 @@ def get_nodal_surfaces_js() -> str:
             let startRank = 0;
             for (let sh = 0; sh < ends.length; sh++) {
               const endRank = ends[sh];
-              let shellScalePx = 0.0;
+              let shellStride = 0;
               if (peaks.length > 600 && sh > baseSkeletonLvl) {
-                const invSq = invSqrtArr ? invSqrtArr[sh] : (1.0 / Math.sqrt(Math.max(1, endRank)));
-                shellScalePx = sqrtPiOverFr * sphereRadPx0 * invSq;
-                // O(1) whole-shell culling when even the frontmost crystal nose cannot cross sLoLod
-                if (shellScalePx * maxPerspEye <= sLoLod) {
+                shellStride = (strides && strides[sh] > 0) ? strides[sh] : 1;
+                // O(1) whole-shell early exit when even the frontmost crystal plane has S(z_min) > shellStride
+                if (minDqOverAStar >= 2.0 * shellStride) {
                   stoppedBeforeFull = true;
                   break;
                 }
-                if (shellScalePx * (camKD / Math.max(0.28, camD + (gMaxPool + cMag) * invScale)) < sHiLod) {
+                if (maxDqOverAStar * fadeHiRatio > 2.0 * shellStride) {
                   stoppedBeforeFull = true;
                 }
               }
               for (let r = startRank; r < endRank; r++) {
-                emitPeakByIdx(ord[r], shellScalePx);
+                emitPeakByIdx(ord[r], shellStride);
               }
               startRank = endRank;
             }
