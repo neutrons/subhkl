@@ -1139,12 +1139,11 @@ def test_signed_dnp_intensity_ref_contrast_and_fullrange_3d_refresh(tmp_path: Pa
 
 
 def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
-    """Antinodal regions carry Re(W) scalars, discrete Bragg antinodes rank by Poisson SNR |Re(F₀*·ΔF)|/|F₀| (or |Re(F)|), and slider filters live."""
-    # 1. Exact synthetic discrete Bragg SNR test:
-    #    Compare two reflections with IDENTICAL raw interference product Re(F₀* ΔF) = +20.0:
-    #      - Reflection A at (1, 0, 0): F₀ = 2.0, ΔF = +10.0  -> Re(F₀* ΔF) = +20.0, Poisson SNR = +20.0 / 2.0 = +10.0
-    #      - Reflection B at (0, 2, 0): F₀ = 200.0, ΔF = +0.1 -> Re(F₀* ΔF) = +20.0, Poisson SNR = +20.0 / 200.0 = +0.10
-    #      - Reflection C at (0, 0, 1): F₀ = 5.0, ΔF = -8.0   -> Re(F₀* ΔF) = -40.0, Poisson SNR = -40.0 / 5.0 = -8.0
+    """Antinodal regions carry Re(W) scalars, discrete Bragg antinodes rank by spin-flip |Re(F₀*·ΔF)| (or |Re(F)|), and slider filters live."""
+    # 1. Exact synthetic discrete Bragg spin-flip interference test:
+    #      - Reflection A at (1, 0, 0): F₀ = 2.0, ΔF = +10.0   -> Re(F₀* ΔF) = +20.0
+    #      - Reflection B at (0, 2, 0): F₀ = 200.0, ΔF = +0.25 -> Re(F₀* ΔF) = +50.0
+    #      - Reflection C at (0, 0, 1): F₀ = 5.0, ΔF = -8.0    -> Re(F₀* ΔF) = -40.0
     f0_int = np.zeros((5, 5, 5), dtype=np.complex128)
     occ0 = np.zeros((5, 5, 5), dtype=bool)
     f1_int = np.zeros((5, 5, 5), dtype=np.complex128)
@@ -1152,15 +1151,15 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
 
     # Index offset is h_lim = 2 -> (h+2, k+2, l+2)
     f0_int[3, 2, 2] = 2.0 + 0.0j
-    f1_int[3, 2, 2] = 12.0 + 0.0j  # ΔF = +10.0
+    f1_int[3, 2, 2] = 12.0 + 0.0j  # ΔF = +10.0 -> Re(F₀* ΔF) = +20.0
     occ0[3, 2, 2] = occ1[3, 2, 2] = True
 
     f0_int[2, 4, 2] = 200.0 + 0.0j
-    f1_int[2, 4, 2] = 200.1 + 0.0j  # ΔF = +0.1
+    f1_int[2, 4, 2] = 200.25 + 0.0j  # ΔF = +0.25 -> Re(F₀* ΔF) = +50.0
     occ0[2, 4, 2] = occ1[2, 4, 2] = True
 
     f0_int[2, 2, 3] = 5.0 + 0.0j
-    f1_int[2, 2, 3] = -3.0 + 0.0j  # ΔF = -8.0
+    f1_int[2, 2, 3] = -3.0 + 0.0j  # ΔF = -8.0 -> Re(F₀* ΔF) = -40.0
     occ0[2, 2, 3] = occ1[2, 2, 3] = True
 
     prim_syn = {
@@ -1185,18 +1184,18 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         ub_matrix=ub_syn,
         g_max=0.5,
     )
-    assert bragg_het["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)/|F₀|"
+    assert bragg_het["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
     assert bragg_het["bragg_antinodes_count"] == 3
     rows_het = np.frombuffer(
         base64.b64decode(bragg_het["bragg_antinodes_b64"]), dtype="<f4"
     ).reshape(-1, 4)
-    # Sorted descending by |SNR|: (1,0,0) [+10.0], (0,0,1) [-8.0], (0,2,0) [+0.10]
-    assert [int(x) for x in rows_het[0, :3]] == [1, 0, 0]
-    assert np.isclose(rows_het[0, 3], 10.0, atol=1e-5)
+    # Sorted descending by |Re(F₀*·ΔF)|: (0,2,0) [+50.0], (0,0,1) [-40.0], (1,0,0) [+20.0]
+    assert [int(x) for x in rows_het[0, :3]] == [0, 2, 0]
+    assert np.isclose(rows_het[0, 3], 50.0, atol=1e-4)
     assert [int(x) for x in rows_het[1, :3]] == [0, 0, 1]
-    assert np.isclose(rows_het[1, 3], -8.0, atol=1e-5)
-    assert [int(x) for x in rows_het[2, :3]] == [0, 2, 0]
-    assert np.isclose(rows_het[2, 3], 0.10, atol=1e-5)
+    assert np.isclose(rows_het[1, 3], -40.0, atol=1e-4)
+    assert [int(x) for x in rows_het[2, :3]] == [1, 0, 0]
+    assert np.isclose(rows_het[2, 3], 20.0, atol=1e-4)
 
     # Without Ref F₀ ("single" mode), ranking falls back cleanly to signed Re(F(h))
     bragg_single = _compute_discrete_bragg_antinodes(
@@ -1212,7 +1211,7 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         base64.b64decode(bragg_single["bragg_antinodes_b64"]), dtype="<f4"
     ).reshape(-1, 4)
     assert [int(x) for x in rows_single[0, :3]] == [0, 2, 0]
-    assert np.isclose(rows_single[0, 3], 200.1, atol=1e-4)
+    assert np.isclose(rows_single[0, 3], 200.25, atol=1e-4)
 
     # 2. End-to-end heterodyne tautomer payload + UI + NodeJS live percentile slider
     f_delta = tmp_path / "his_delta.mtz"
@@ -1253,7 +1252,7 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
     assert len(nd["antinode_log_tail_quantiles"]) == 251
     assert nd["bragg_antinodes_count"] > 20
     assert len(nd["bragg_antinodes_b64"]) > 0
-    assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)/|F₀|"
+    assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
     assert len(nd["bragg_antinode_quantiles"]) == 101
     assert len(nd["bragg_antinode_tail_quantiles"]) == 101
     assert len(nd["bragg_antinode_apex_quantiles"]) == 101
@@ -1424,7 +1423,7 @@ def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
         < out["st9995"]["tau"]
         < out["st100"]["tau"]
     )
-    # Friedel mates (h,k,l) and (-h,-k,-l) share identical |Re(F₀*·ΔF)|/|F₀|, so at ~1130 reflections
+    # Friedel mates (h,k,l) and (-h,-k,-l) share identical |Re(F₀*·ΔF)|, so at ~1130 reflections
     # the top-2 tie makes 99.95% <= 100% while 0% < 80% < 96.25% < 99.95% <= 100%.
     assert (
         0.0
@@ -1522,7 +1521,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     }};
     const window = makeEl();
     const hasPhasedMtz = true;
-    const metricLbl = "Re(F₀*·ΔF)/|F₀|";
+    const metricLbl = "Re(F₀*·ΔF)";
     const state = {{
       showAntinodes: true,
       stereoViewMode: "recip3d",
@@ -1875,7 +1874,7 @@ def test_detector_bragg_antinodes_full_sphere_mapping(tmp_path):
     assert out["nOffscreen"] == 0
     assert out["totalMatchedOffscreen"] == out["nPct0"]
     assert out["onScreenMatchedOffscreen"] == 0
-    assert out["metricLabel"] == "Re(F₀*·ΔF)/|F₀|"
+    assert out["metricLabel"] == "Re(F₀*·ΔF)"
     assert out["hasBestPeak"] is True
     assert out["allHklsCount"] == nd["bragg_antinodes_count"]
     assert 512 <= out["topHklsCount"] <= 2048
@@ -1908,7 +1907,7 @@ def test_detector_bragg_antinodes_full_sphere_mapping(tmp_path):
     const synNd = {{
       has_phases: true,
       d_min: 1.6,
-      bragg_antinodes_metric_label: "Re(F₀*·ΔF)/|F₀|",
+      bragg_antinodes_metric_label: "Re(F₀*·ΔF)",
       bragg_antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
       bragg_antinodes_count: 2,
       bragg_antinodes_b64: b64,
@@ -3226,7 +3225,7 @@ def test_all_peaks_bragg_visibility_and_interactive_3d_roi_resize(tmp_path: Path
             "mean_g_star": 0.10,
         },
         "antinode_quantiles": [float(i) for i in range(101)],
-        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)/|F₀|",
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
         "bragg_antinode_quantiles": [float(i) for i in range(101)],
         "bragg_antinodes_count": 2,
         "bragg_antinodes_b64": antinodes_b64,
@@ -3706,7 +3705,7 @@ def test_all_peaks_lod_and_solid_dashed_roi_boundary_resize(tmp_path: Path):
         },
         "antinode_quantiles": [float(i) for i in range(101)],
         "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
-        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)/|F₀|",
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
         "bragg_antinode_quantiles": [float(i) for i in range(101)],
         "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
         "bragg_antinodes_count": 2,
@@ -4124,7 +4123,7 @@ def test_pop_free_all_peaks_lod_and_bragg_antinode_highlights(tmp_path: Path):
         },
         "antinode_quantiles": [float(i) for i in range(101)],
         "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
-        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)/|F₀|",
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
         "bragg_antinode_quantiles": [float(i) for i in range(101)],
         "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
         "bragg_antinodes_count": 4,

@@ -915,8 +915,9 @@ def _compute_discrete_bragg_antinodes(
     """Evaluate signed discrete Bragg antinode scores directly at integer Miller indices (h, k, l) in d >= d_min.
 
     When a phased reference F_0 is loaded in heterodyne interference mode ("delta" or "product"), ranks each
-    Bragg reflection by its signed Poisson-noise-normalized DNP signal Re(F_0*(h) * Delta F(h)) / |F_0(h)|
-    (or Re(F_0*(h) * F(h)) / |F_0(h)| in "product" mode). Without F_0 ("single" mode), uses Re(F(h)).
+    Bragg reflection directly by its signed spin-flip interference amplitude Re(F_0*(h) * Delta F(h))
+    (or Re(F_0*(h) * F(h)) in "product" mode), matching the continuous 3D Re[W] antinode field.
+    Without F_0 ("single" mode), uses Re(F(h)).
     """
     f_int = primary_field["F_int"]
     occ_f = primary_field.get("occ_int")
@@ -964,17 +965,15 @@ def _compute_discrete_bragg_antinodes(
         ]
 
         mode = str(heterodyne_mode or "delta").lower()
-        abs_f0 = np.abs(f0_crop)
+        valid_occ = occ0_crop & occf_crop
         if mode == "product":
-            valid_occ = occ0_crop & occf_crop & (abs_f0 > 1e-8)
             signed_grid = np.where(
                 valid_occ,
-                np.real(np.conj(f0_crop) * f_crop) / np.maximum(abs_f0, 1e-8),
+                np.real(np.conj(f0_crop) * f_crop),
                 0.0,
             )
-            metric_label = "Re(F₀*·F)/|F₀|"
+            metric_label = "Re(F₀*·F)"
         elif mode == "diff":
-            valid_occ = occ0_crop & occf_crop
             signed_grid = np.where(
                 valid_occ,
                 np.real(float(f_to_f0_scale) * f_crop - f0_crop),
@@ -982,14 +981,13 @@ def _compute_discrete_bragg_antinodes(
             )
             metric_label = "Re(ΔF)"
         else:
-            valid_occ = occ0_crop & occf_crop & (abs_f0 > 1e-8)
             df_crop = float(f_to_f0_scale) * f_crop - f0_crop
             signed_grid = np.where(
                 valid_occ,
-                np.real(np.conj(f0_crop) * df_crop) / np.maximum(abs_f0, 1e-8),
+                np.real(np.conj(f0_crop) * df_crop),
                 0.0,
             )
-            metric_label = "Re(F₀*·ΔF)/|F₀|"
+            metric_label = "Re(F₀*·ΔF)"
 
     ub = np.asarray(ub_matrix, dtype=np.float64)
     ijk = np.argwhere(valid_occ)
