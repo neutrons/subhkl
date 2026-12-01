@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import base64
 import os
-import re
 from collections import OrderedDict
 from typing import Any
 
@@ -59,19 +58,17 @@ _GLOBAL_BRAGG_ANTINODE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = (
     OrderedDict()
 )
 _MAX_FIELD_CACHE_ENTRIES = 12
-_SUBSTRUCTURE_NAME_RE = re.compile(
-    r"(?:only[_-]?h|[_-]h[_-]|substruct|fofc|delfwt|diff[_-]?map)", re.IGNORECASE
-)
 _VALID_HETERODYNE_MODES = ("delta", "diff", "product", "single")
 
 
 def infer_default_heterodyne_mode(
-    primary_name: str | None,
+    primary_name: str | None = None,
     *,
     primary_field: dict[str, Any] | None = None,
     ref_field: dict[str, Any] | None = None,
 ) -> str:
-    """Return 'product' when primary .mtz is an isolated substructure map, else 'delta' [F0*(F - F0)]."""
+    """Return 'delta' [F0*(F - F0)] when primary and ref have comparable amplitude scales, else 'product' [F0*F]."""
+    del primary_name
     if primary_field is not None and ref_field is not None:
         q75_f = float(primary_field.get("q75_f") or 0.0)
         q75_0 = float(ref_field.get("q75_f") or 0.0)
@@ -81,9 +78,7 @@ def infer_default_heterodyne_mode(
             # must subtract F_0 first; otherwise |F_0|^2 > 0 dominates Re(F_0* F) everywhere.
             if 0.65 <= ratio <= 1.50:
                 return "delta"
-    if primary_name and _SUBSTRUCTURE_NAME_RE.search(str(primary_name)):
-        return "product"
-    return "delta"
+    return "product"
 
 
 def detect_mtz_f_and_phase_columns(mtz: Any) -> tuple[Any | None, Any | None]:
@@ -454,7 +449,7 @@ def _compute_discrete_bragg_antinodes(
             hmax_0[2] - q_lo[2] : hmax_0[2] + q_lo[2] + 1,
         ]
 
-        mode = str(heterodyne_mode or "delta").lower()
+        mode = str(heterodyne_mode or "product").lower()
         valid_occ = occ0_crop & occf_crop
         if mode == "product":
             z_grid = np.where(valid_occ, np.conj(f0_crop) * f_crop, 0.0j)
@@ -556,7 +551,7 @@ def compute_nodal_surfaces_payload(
     d_min: float = 1.5,
     space_group_override: str | None = None,
     ref_mtz_path: str | os.PathLike[str] | None = None,
-    heterodyne_mode: str = "delta",
+    heterodyne_mode: str = "auto",
     **_ignored_kwargs: Any,
 ) -> dict[str, Any]:
     """Compute discrete Bragg spin-flip interference antinode scores across the full resolution sphere (d >= d_min)."""
@@ -611,7 +606,7 @@ def compute_nodal_surfaces_payload(
                     "showing single-MTZ Bragg antinodes."
                 )
 
-    req_het = str(heterodyne_mode or "delta").lower()
+    req_het = str(heterodyne_mode or "auto").lower()
     if req_het == "auto":
         req_het = infer_default_heterodyne_mode(
             primary.get("name"),
@@ -713,7 +708,7 @@ def process_nodal_surfaces_api_request(
     *,
     mtz_path: str | None,
     ref_mtz_path: str | None,
-    heterodyne_mode: str = "delta",
+    heterodyne_mode: str = "product",
     payload: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int, str | None, str]:
     """Process a `POST /api/nodal_surfaces` request and return `(response_doc, status_code, next_ref_path, next_het_mode)`."""
@@ -741,9 +736,9 @@ def process_nodal_surfaces_api_request(
     elif raw_req_het == "auto" or (is_new_ref and not raw_req_het):
         next_het = "auto"
     else:
-        next_het = str(raw_req_het or heterodyne_mode or "delta").lower()
+        next_het = str(raw_req_het or heterodyne_mode or "product").lower()
         if next_het not in _VALID_HETERODYNE_MODES:
-            next_het = "delta"
+            next_het = "product"
 
     if not mtz_path or not os.path.isfile(mtz_path):
         return (
@@ -823,7 +818,7 @@ def process_nodal_surfaces_api_request(
         payload["ref_mtz_overlay_name"] = ref_base_name
     resolved_het = str(nodal_data.get("heterodyne_mode") or next_het)
     if resolved_het not in _VALID_HETERODYNE_MODES:
-        resolved_het = "delta"
+        resolved_het = "product"
     if not nodal_data.get("has_phases"):
         if req_json.get("ref_mtz_path") or req_json.get("clear_ref_mtz"):
             return (
@@ -2227,7 +2222,7 @@ def get_nodal_surfaces_js() -> str:
       const reqSeq = ++fetchInFlight;
       last3DRenderSig = "";
       const body = Object.assign({
-        heterodyne_mode: st.heterodyneMode || "delta",
+        heterodyne_mode: st.heterodyneMode || "product",
       }, extraBody || {});
       try {
         const r = await fetch("api/nodal_surfaces", {

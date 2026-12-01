@@ -2538,7 +2538,7 @@ def apply_mtz_to_payload(
     *,
     select_mtz_color: bool = True,
     ref_mtz_path: str | os.PathLike | None = None,
-    heterodyne_mode: str = "delta",
+    heterodyne_mode: str = "auto",
     compute_nodal: bool = True,
     update_sample_peaks: bool = True,
 ) -> dict[str, Any]:
@@ -18081,7 +18081,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     antinodePercentile: 0.9995,    // 0.00 .. 1.00 global top-percentile cutoff τ(p) (default 99.95% inside 0.999–1.0)
     heterodyneMode: (DATA && DATA.nodal_data && DATA.nodal_data.heterodyne_mode)
       ? String(DATA.nodal_data.heterodyne_mode)
-      : "delta",                   // "delta" [F0*(F-F0)] | "diff" [F-F0] | "product" [F0*F] | "single" [F]
+      : "product",                 // "product" [F0*F] | "delta" [F0*(F-F0)] | "diff" [F-F0] | "single" [F]
     histMetric: "cc_half",        // "cc_half" | "completeness" | "isigi"
     hoveredHistBin: null,         // 0..nBins-1 when hovering #canvas-hist resolution bar
     lamMin: Number(wlRange[0]),
@@ -27784,7 +27784,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
     if (selHet) {{
       selHet.classList.toggle("hidden", !(hasRef && hasPhasedMtz));
-      const wantHet = state.heterodyneMode || (nd && nd.heterodyne_mode) || "delta";
+      const wantHet = state.heterodyneMode || (nd && nd.heterodyne_mode) || "product";
       selHet.value = wantHet;
     }}
   }}

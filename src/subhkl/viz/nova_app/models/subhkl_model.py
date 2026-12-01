@@ -197,7 +197,7 @@ class SubhklGalaxyModel:
         self.mtz_overlay_path: str | None = None
         self.mtz_overlay_info: dict[str, Any] | None = None
         self.ref_mtz_overlay_path: str | None = None
-        self.heterodyne_mode: str = "delta"
+        self.heterodyne_mode: str = "product"
         self.last_job_result: dict[str, Any] = {}
         self.refresh_payload()
 

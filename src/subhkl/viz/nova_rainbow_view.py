@@ -10399,7 +10399,7 @@ class RainbowZonesViewModel:
         self.mtz_overlay_path: str | None = None
         self.mtz_overlay_info: dict[str, Any] | None = None
         self.ref_mtz_overlay_path: str | None = None
-        self.heterodyne_mode: str = "delta"
+        self.heterodyne_mode: str = "product"
         if payload is not None:
             self.payload = payload
         elif self.replay_h5 is not None:

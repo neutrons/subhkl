@@ -479,7 +479,23 @@ def test_heterodyne_physical_scale_cancellation_and_onlyh_auto_mode(tmp_path: Pa
     from subhkl.viz.nodal_surfaces import infer_default_heterodyne_mode
 
     assert infer_default_heterodyne_mode("5VNQ_onlyH_2.18.mtz") == "product"
-    assert infer_default_heterodyne_mode("5vnq_all.mtz") == "delta"
+    assert infer_default_heterodyne_mode("polarized_substructure.mtz") == "product"
+    assert (
+        infer_default_heterodyne_mode(
+            "polarized_substructure.mtz",
+            primary_field={"q75_f": 6.0},
+            ref_field={"q75_f": 95.0},
+        )
+        == "product"
+    )
+    assert (
+        infer_default_heterodyne_mode(
+            "5vnq_all.mtz",
+            primary_field={"q75_f": 100.0},
+            ref_field={"q75_f": 92.0},
+        )
+        == "delta"
+    )
 
     heavy_mtz = tmp_path / "5vnq_heavy.mtz"
     all_mtz = tmp_path / "5vnq_all.mtz"
@@ -567,8 +583,15 @@ def test_single_proton_his31_delta_auto_mode_and_pure_diff_mode(tmp_path: Path):
     """'HIS31_delta' residue filenames must default to 'delta' (not 'product'), and 'diff' isolates pure F - F0."""
     from subhkl.viz.nodal_surfaces import infer_default_heterodyne_mode
 
-    assert infer_default_heterodyne_mode("5vnq_no_HIS31_delta.mtz") == "delta"
-    assert infer_default_heterodyne_mode("5vnq_no_HIS31_epsilon.mtz") == "delta"
+    assert (
+        infer_default_heterodyne_mode(
+            "5vnq_no_HIS31_delta.mtz",
+            primary_field={"q75_f": 98.5},
+            ref_field={"q75_f": 100.0},
+        )
+        == "delta"
+    )
+    assert infer_default_heterodyne_mode("unmatched_scale_map.mtz") == "product"
 
     full_mtz = tmp_path / "5vnq.mtz"
     no_his_delta_mtz = tmp_path / "5vnq_no_HIS31_delta.mtz"
