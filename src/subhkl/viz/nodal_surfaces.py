@@ -60,7 +60,9 @@ _PHI_LABEL_PRIORITY: tuple[str, ...] = (
 
 _PHASED_FIELD_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _GLOBAL_VORTEX_CACHE: OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = OrderedDict()
-_GLOBAL_MORSE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_GLOBAL_BRAGG_ANTINODE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = (
+    OrderedDict()
+)
 _BRICK_PAYLOAD_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _MAX_FIELD_CACHE_ENTRIES = 10
 _MAX_BRICK_CACHE_ENTRIES = 16
@@ -311,6 +313,7 @@ def load_phased_structure_factor_field(
         "hmax": [int(x) for x in hmax],
         "dims": dims,
         "F_int": F_int,
+        "occ_int": (occ | missing_mate),
         "rho": rho,
         "x_coords": x_coords,
         "asu_amp_map": asu_amp_map,
@@ -864,599 +867,195 @@ def _trilinear_sample_volume(vol: np.ndarray, pts_idx: np.ndarray) -> np.ndarray
     return np.asarray(c0 * (1.0 - tz) + c1 * tz, dtype=np.float64)
 
 
-_NEIGHBOR_INT_OFFSETS_5 = np.stack(
-    np.meshgrid(
-        np.arange(-2, 3, dtype=np.float64),
-        np.arange(-2, 3, dtype=np.float64),
-        np.arange(-2, 3, dtype=np.float64),
-        indexing="ij",
-    ),
-    axis=-1,
-).reshape(-1, 3)
+def _compute_quantile_tables(abs_vals: np.ndarray) -> dict[str, list[float]]:
+    """Build full [0..1], tail [0.90..1], apex [0.99..1], and log-tail [1-10^-1..1-10^-6] quantile tables."""
+    clean = np.asarray(abs_vals, dtype=np.float64)
+    clean = clean[np.isfinite(clean) & (clean >= 0.0)]
+    if clean.size == 0:
+        return {
+            "quantiles": [0.0] * 101,
+            "tail_quantiles": [0.0] * 101,
+            "apex_quantiles": [0.0] * 101,
+            "log_tail_quantiles": [0.0] * 251,
+        }
+    top_abs = float(np.max(clean))
+    q_full = [
+        round(float(x), 5) for x in np.quantile(clean, np.linspace(0.0, 1.0, 101))
+    ]
+    q_full[-1] = round(max(q_full[-1], top_abs), 5)
+    q_tail = [
+        round(float(x), 5) for x in np.quantile(clean, np.linspace(0.90, 1.0, 101))
+    ]
+    q_tail[-1] = round(max(q_tail[-1], top_abs), 5)
+    q_apex = [
+        round(float(x), 5) for x in np.quantile(clean, np.linspace(0.99, 1.0, 101))
+    ]
+    q_apex[-1] = round(max(q_apex[-1], top_abs), 5)
+    log_k = np.linspace(1.0, 6.0, 251)
+    q_log_tail = [
+        round(float(x), 5) for x in np.quantile(clean, 1.0 - np.power(10.0, -log_k))
+    ]
+    return {
+        "quantiles": q_full,
+        "tail_quantiles": q_tail,
+        "apex_quantiles": q_apex,
+        "log_tail_quantiles": q_log_tail,
+    }
 
 
-def extract_morse_maxima_3d(
-    Z: np.ndarray,
-    h0: np.ndarray,
-    h1: np.ndarray,
-    h2: np.ndarray,
-    ub_matrix: np.ndarray,
-    *,
-    mean_g_star: float = 0.05,
-    g_max: float | None = None,
-    roi_center_g: np.ndarray | None = None,
-    roi_radius_g: float | None = None,
-    max_extrema: int = 240,
-    bragg_mahal_cap: float | None = None,
-) -> list[dict[str, Any]]:
-    """Extract sub-voxel 3D Morse maxima of `|Re(W)|` (`∇Re W = 0` with definite Hessian) and 3D capsule geometry.
-
-    Positive antinodal maxima (`Re W > 0`) require a strictly negative-definite 3x3 Hessian (Morse index 3),
-    while negative antinodal extrema (`Re W < 0`, local maxima of `-Re W`) require a strictly positive-definite
-    Hessian (Morse index 0 of `Re W`), rejecting all saddle points. Principal curvatures of the reciprocal-space
-    Hessian `H_G = UB^{-T} H_h UB^{-1}` orient each 3D capsule along the softest-decay ridge eigenvector and
-    yield the exact dimensionless Miller-space Mahalanobis precision tensor `P_h = -∇_h^2 Re(W) / Re(W)`
-    (satisfying `(h - h*)^T P_h (h - h*) == (G - G*)^T Σ_G^{-1} (G - G*)`).
-    """
-    u = np.asarray(Z.real, dtype=np.float64)
-    v_im = np.asarray(Z.imag, dtype=np.float64)
-    if u.ndim != 3 or min(u.shape) < 3:
-        return []
-    g0, g1, g2 = u.shape
-    u_abs_max = float(np.max(np.abs(u)))
-    if not np.isfinite(u_abs_max) or u_abs_max <= 1e-12:
-        return []
-
-    u_c = u[1:-1, 1:-1, 1:-1]
-    max_nb = np.full_like(u_c, -np.inf)
-    min_nb = np.full_like(u_c, np.inf)
-    for di in (-1, 0, 1):
-        for dj in (-1, 0, 1):
-            for dk in (-1, 0, 1):
-                if di == 0 and dj == 0 and dk == 0:
-                    continue
-                nb = u[
-                    1 + di : g0 - 1 + di,
-                    1 + dj : g1 - 1 + dj,
-                    1 + dk : g2 - 1 + dk,
-                ]
-                np.maximum(max_nb, nb, out=max_nb)
-                np.minimum(min_nb, nb, out=min_nb)
-
-    floor_val = 1e-5 * u_abs_max
-    cand_mask = ((u_c > floor_val) & (u_c >= max_nb)) | (
-        (u_c < -floor_val) & (u_c <= min_nb)
-    )
-    cand_ijk = np.argwhere(cand_mask) + 1
-    if len(cand_ijk) == 0:
-        return []
-
-    dh0 = float(h0[1] - h0[0]) if len(h0) > 1 else 1.0
-    dh1 = float(h1[1] - h1[0]) if len(h1) > 1 else 1.0
-    dh2 = float(h2[1] - h2[0]) if len(h2) > 1 else 1.0
-    inv_dh = np.array(
-        [
-            1.0 / max(abs(dh0), 1e-12),
-            1.0 / max(abs(dh1), 1e-12),
-            1.0 / max(abs(dh2), 1e-12),
-        ],
-        dtype=np.float64,
-    )
-
-    ub = np.asarray(ub_matrix, dtype=np.float64)
-    ub_inv = np.linalg.inv(ub)
-    ub_inv_t = ub_inv.T
-    g_scale = max(float(mean_g_star), 1e-5)
-    vox_step_g = float(
-        np.linalg.norm(ub @ np.array([abs(dh0), abs(dh1), abs(dh2)], dtype=np.float64))
-    )
-
-    ii = cand_ijk[:, 0]
-    jj = cand_ijk[:, 1]
-    kk = cand_ijk[:, 2]
-    h_coarse = np.column_stack([h0[ii], h1[jj], h2[kk]])
-    g_coarse = h_coarse @ ub.T
-    keep_pre = np.ones(len(cand_ijk), dtype=bool)
-    if g_max is not None and g_max > 0.0:
-        keep_pre &= np.linalg.norm(g_coarse, axis=1) <= float(g_max) * 1.03 + vox_step_g
-    if roi_center_g is not None and roi_radius_g is not None and roi_radius_g > 0.0:
-        keep_pre &= (
-            np.linalg.norm(g_coarse - np.asarray(roi_center_g)[None, :], axis=1)
-            <= float(roi_radius_g) * 1.03 + vox_step_g
-        )
-    if not np.any(keep_pre):
-        return []
-    ii = ii[keep_pre]
-    jj = jj[keep_pre]
-    kk = kk[keep_pre]
-
-    u0 = u[ii, jj, kk]
-    sgn = np.where(u0 > 0.0, 1.0, -1.0)
-
-    gx2 = 0.5 * (u[ii + 1, jj, kk] - u[ii - 1, jj, kk])
-    gy2 = 0.5 * (u[ii, jj + 1, kk] - u[ii, jj - 1, kk])
-    gz2 = 0.5 * (u[ii, jj, kk + 1] - u[ii, jj, kk - 1])
-    hxx2 = u[ii + 1, jj, kk] - 2.0 * u0 + u[ii - 1, jj, kk]
-    hyy2 = u[ii, jj + 1, kk] - 2.0 * u0 + u[ii, jj - 1, kk]
-    hzz2 = u[ii, jj, kk + 1] - 2.0 * u0 + u[ii, jj, kk - 1]
-
-    in4_x = (ii >= 2) & (ii <= g0 - 3)
-    in4_y = (jj >= 2) & (jj <= g1 - 3)
-    in4_z = (kk >= 2) & (kk <= g2 - 3)
-    if np.any(in4_x):
-        ix = ii[in4_x]
-        jx = jj[in4_x]
-        kx = kk[in4_x]
-        gx2[in4_x] = (
-            -u[ix + 2, jx, kx]
-            + 8.0 * u[ix + 1, jx, kx]
-            - 8.0 * u[ix - 1, jx, kx]
-            + u[ix - 2, jx, kx]
-        ) / 12.0
-        hxx2[in4_x] = (
-            -u[ix + 2, jx, kx]
-            + 16.0 * u[ix + 1, jx, kx]
-            - 30.0 * u[ix, jx, kx]
-            + 16.0 * u[ix - 1, jx, kx]
-            - u[ix - 2, jx, kx]
-        ) / 12.0
-    if np.any(in4_y):
-        iy = ii[in4_y]
-        jy = jj[in4_y]
-        ky = kk[in4_y]
-        gy2[in4_y] = (
-            -u[iy, jy + 2, ky]
-            + 8.0 * u[iy, jy + 1, ky]
-            - 8.0 * u[iy, jy - 1, ky]
-            + u[iy, jy - 2, ky]
-        ) / 12.0
-        hyy2[in4_y] = (
-            -u[iy, jy + 2, ky]
-            + 16.0 * u[iy, jy + 1, ky]
-            - 30.0 * u[iy, jy, ky]
-            + 16.0 * u[iy, jy - 1, ky]
-            - u[iy, jy - 2, ky]
-        ) / 12.0
-    if np.any(in4_z):
-        iz = ii[in4_z]
-        jz = jj[in4_z]
-        kz = kk[in4_z]
-        gz2[in4_z] = (
-            -u[iz, jz, kz + 2]
-            + 8.0 * u[iz, jz, kz + 1]
-            - 8.0 * u[iz, jz, kz - 1]
-            + u[iz, jz, kz - 2]
-        ) / 12.0
-        hzz2[in4_z] = (
-            -u[iz, jz, kz + 2]
-            + 16.0 * u[iz, jz, kz + 1]
-            - 30.0 * u[iz, jz, kz]
-            + 16.0 * u[iz, jz, kz - 1]
-            - u[iz, jz, kz - 2]
-        ) / 12.0
-
-    hxy = 0.25 * (
-        u[ii + 1, jj + 1, kk]
-        - u[ii + 1, jj - 1, kk]
-        - u[ii - 1, jj + 1, kk]
-        + u[ii - 1, jj - 1, kk]
-    )
-    hxz = 0.25 * (
-        u[ii + 1, jj, kk + 1]
-        - u[ii + 1, jj, kk - 1]
-        - u[ii - 1, jj, kk + 1]
-        + u[ii - 1, jj, kk - 1]
-    )
-    hyz = 0.25 * (
-        u[ii, jj + 1, kk + 1]
-        - u[ii, jj + 1, kk - 1]
-        - u[ii, jj - 1, kk + 1]
-        + u[ii, jj - 1, kk - 1]
-    )
-
-    g_xi = np.column_stack([gx2, gy2, gz2])
-    n_c = len(ii)
-    h_xi = np.empty((n_c, 3, 3), dtype=np.float64)
-    h_xi[:, 0, 0] = hxx2
-    h_xi[:, 1, 1] = hyy2
-    h_xi[:, 2, 2] = hzz2
-    h_xi[:, 0, 1] = h_xi[:, 1, 0] = hxy
-    h_xi[:, 0, 2] = h_xi[:, 2, 0] = hxz
-    h_xi[:, 1, 2] = h_xi[:, 2, 1] = hyz
-
-    eig_tol = 1e-8 * u_abs_max
-    m_xi = -sgn[:, None, None] * h_xi
-    evals_xi = np.linalg.eigvalsh(m_xi)
-    def_mask = evals_xi[:, 0] > eig_tol
-    if not np.any(def_mask):
-        return []
-
-    ii = ii[def_mask]
-    jj = jj[def_mask]
-    kk = kk[def_mask]
-    u0 = u0[def_mask]
-    sgn = sgn[def_mask]
-    g_xi = g_xi[def_mask]
-    h_xi = h_xi[def_mask]
-    m_xi = m_xi[def_mask]
-
-    d_xi = -np.linalg.solve(h_xi, g_xi[..., None])[..., 0]
-    u_star = u0 + 0.5 * np.sum(g_xi * d_xi, axis=1)
-    step_ok = (np.max(np.abs(d_xi), axis=1) <= 0.85) & (sgn * u_star > floor_val)
-    if not np.any(step_ok):
-        return []
-
-    ii = ii[step_ok]
-    jj = jj[step_ok]
-    kk = kk[step_ok]
-    sgn = sgn[step_ok]
-    d_xi = d_xi[step_ok]
-    u_star = u_star[step_ok]
-    m_xi = m_xi[step_ok]
-
-    vox_pos = np.column_stack([ii + d_xi[:, 0], jj + d_xi[:, 1], kk + d_xi[:, 2]])
-    h_star = np.column_stack(
-        [
-            h0[ii] + d_xi[:, 0] * dh0,
-            h1[jj] + d_xi[:, 1] * dh1,
-            h2[kk] + d_xi[:, 2] * dh2,
-        ]
-    )
-    g_star = h_star @ ub.T
-    g_norm = np.linalg.norm(g_star, axis=1)
-
-    geom_ok = g_norm > 1e-6
-    if g_max is not None and g_max > 0.0:
-        geom_ok &= g_norm <= float(g_max) * 1.02
-    if roi_center_g is not None and roi_radius_g is not None and roi_radius_g > 0.0:
-        geom_ok &= (
-            np.linalg.norm(g_star - np.asarray(roi_center_g)[None, :], axis=1)
-            <= float(roi_radius_g) * 1.02
-        )
-    if not np.any(geom_ok):
-        return []
-
-    ii = ii[geom_ok]
-    jj = jj[geom_ok]
-    kk = kk[geom_ok]
-    sgn = sgn[geom_ok]
-    d_xi = d_xi[geom_ok]
-    u_star = u_star[geom_ok]
-    m_xi = m_xi[geom_ok]
-    vox_pos = vox_pos[geom_ok]
-    h_star = h_star[geom_ok]
-    g_star = g_star[geom_ok]
-
-    abs_u = np.abs(u_star)
-    m_h = m_xi * (inv_dh[None, :, None] * inv_dh[None, None, :])
-    m_h = 0.5 * (m_h + np.swapaxes(m_h, -1, -2))
-    prec_h = m_h / np.maximum(abs_u, 1e-12)[:, None, None]
-
-    base_hkl = np.round(h_star)
-    cand_hkl = base_hkl[:, None, :] + _NEIGHBOR_INT_OFFSETS_5[None, :, :]
-    delta_h = cand_hkl - h_star[:, None, :]
-    d2_all = np.einsum("nki,nij,nkj->nk", delta_h, prec_h, delta_h)
-    best_k = np.argmin(d2_all, axis=1)
-    min_d2 = np.maximum(0.0, d2_all[np.arange(len(h_star)), best_k])
-    min_mahal = np.sqrt(min_d2)
-    nearest_hkl_arr = np.round(cand_hkl[np.arange(len(h_star)), best_k]).astype(
-        np.int32
-    )
-
-    if bragg_mahal_cap is not None and bragg_mahal_cap > 0.0:
-        m_ok = min_mahal <= float(bragg_mahal_cap)
-        if not np.any(m_ok):
-            return []
-        ii = ii[m_ok]
-        jj = jj[m_ok]
-        kk = kk[m_ok]
-        sgn = sgn[m_ok]
-        d_xi = d_xi[m_ok]
-        u_star = u_star[m_ok]
-        abs_u = abs_u[m_ok]
-        m_h = m_h[m_ok]
-        prec_h = prec_h[m_ok]
-        vox_pos = vox_pos[m_ok]
-        h_star = h_star[m_ok]
-        g_star = g_star[m_ok]
-        min_mahal = min_mahal[m_ok]
-        nearest_hkl_arr = nearest_hkl_arr[m_ok]
-
-    im_grad = np.column_stack(
-        [
-            0.5 * (v_im[ii + 1, jj, kk] - v_im[ii - 1, jj, kk]),
-            0.5 * (v_im[ii, jj + 1, kk] - v_im[ii, jj - 1, kk]),
-            0.5 * (v_im[ii, jj, kk + 1] - v_im[ii, jj, kk - 1]),
-        ]
-    )
-    im_star = v_im[ii, jj, kk] + np.sum(im_grad * d_xi, axis=1)
-
-    m_g = np.einsum("ai,nij,bj->nab", ub_inv_t, m_h, ub_inv)
-    m_g = 0.5 * (m_g + np.swapaxes(m_g, -1, -2))
-    kap, vecs = np.linalg.eigh(m_g)
-
-    # Exact 1σ principal semi-axes s_m = sqrt(|u_*| / kap_m) in sample reciprocal space (Å^-1),
-    # ordered s0 >= s1 >= s2 along eigenvectors vecs[:, :, 0..2], with gentle near-saddle bounds.
-    s2_raw = np.sqrt(abs_u / np.maximum(kap[:, 2], 1e-12))
-    s1_raw = np.sqrt(abs_u / np.maximum(kap[:, 1], 1e-12))
-    s0_raw = np.sqrt(abs_u / np.maximum(kap[:, 0], 1e-12))
-    s2_all = np.clip(s2_raw, 0.035 * g_scale, 0.95 * g_scale)
-    s1_all = np.clip(s1_raw, s2_all, np.minimum(1.10 * g_scale, 3.8 * s2_all))
-    s0_all = np.clip(s0_raw, s1_all, np.minimum(1.25 * g_scale, 4.2 * s2_all))
-
-    r_perp_all = np.sqrt(s1_all * s2_all)
-    aspect_all = np.clip(s0_all / np.maximum(r_perp_all, 1e-9), 1.0, 4.2)
-    r_cap_all = r_perp_all
-    half_len_all = np.maximum(0.0, s0_all - r_perp_all)
-    dhkl_all = np.linalg.norm(
-        h_star - nearest_hkl_arr.astype(np.float64),
-        axis=1,
-    )
-
-    def _canonical_sign(v: np.ndarray) -> np.ndarray:
-        out = v.copy()
-        for comp in out:
-            if abs(float(comp)) > 1e-6:
-                if comp < 0.0:
-                    out = -out
-                break
-        return out
-
-    order = np.argsort(-abs_u)
-    kept: list[dict[str, Any]] = []
-    vox_buckets: dict[tuple[int, int, int], list[np.ndarray]] = {}
-    for idx in order:
-        vp = vox_pos[idx]
-        bk = (math.floor(vp[0]), math.floor(vp[1]), math.floor(vp[2]))
-        dup = False
-        for b0 in (bk[0] - 1, bk[0], bk[0] + 1):
-            for b1 in (bk[1] - 1, bk[1], bk[1] + 1):
-                for b2 in (bk[2] - 1, bk[2], bk[2] + 1):
-                    lst = vox_buckets.get((b0, b1, b2))
-                    if lst is not None and any(
-                        float(np.linalg.norm(vp - prev)) < 0.48 for prev in lst
-                    ):
-                        dup = True
-                        break
-                if dup:
-                    break
-            if dup:
-                break
-        if dup:
-            continue
-        vox_buckets.setdefault(bk, []).append(vp)
-
-        v0 = vecs[idx, :, 0].copy()
-        n0 = float(np.linalg.norm(v0))
-        v0 = v0 / n0 if n0 > 1e-12 else np.array([1.0, 0.0, 0.0])
-        v0 = _canonical_sign(v0)
-
-        v1 = vecs[idx, :, 1].copy()
-        v1 = v1 - float(np.dot(v1, v0)) * v0
-        n1 = float(np.linalg.norm(v1))
-        if n1 > 1e-12:
-            v1 = v1 / n1
-        else:
-            ref = (
-                np.array([0.0, 1.0, 0.0])
-                if abs(float(v0[1])) < 0.85
-                else np.array([1.0, 0.0, 0.0])
-            )
-            v1 = ref - float(np.dot(ref, v0)) * v0
-            v1 = v1 / max(float(np.linalg.norm(v1)), 1e-12)
-        v1 = _canonical_sign(v1)
-        v2 = np.cross(v0, v1)
-        n2 = float(np.linalg.norm(v2))
-        v2 = v2 / n2 if n2 > 1e-12 else np.array([0.0, 0.0, 1.0])
-
-        ph = prec_h[idx]
-        kept.append(
-            {
-                "pos_g": [round(float(x), 5) for x in g_star[idx]],
-                "hkl_cont": [round(float(x), 4) for x in h_star[idx]],
-                "nearest_hkl": [int(x) for x in nearest_hkl_arr[idx]],
-                "dhkl": round(float(dhkl_all[idx]), 3),
-                "min_mahal": round(float(min_mahal[idx]), 3),
-                "re_val": round(float(u_star[idx]), 5),
-                "im_val": round(float(im_star[idx]), 5),
-                "abs_val": round(float(abs_u[idx]), 5),
-                "sign": 1 if sgn[idx] > 0 else -1,
-                "prec_h": [
-                    float(f"{ph[0, 0]:.6g}"),
-                    float(f"{ph[1, 1]:.6g}"),
-                    float(f"{ph[2, 2]:.6g}"),
-                    float(f"{ph[0, 1]:.6g}"),
-                    float(f"{ph[0, 2]:.6g}"),
-                    float(f"{ph[1, 2]:.6g}"),
-                ],
-                "axis_g": [round(float(x), 5) for x in v0],
-                "axes_g": [
-                    [round(float(x), 5) for x in v0],
-                    [round(float(x), 5) for x in v1],
-                    [round(float(x), 5) for x in v2],
-                ],
-                "semi_1sigma_g": [
-                    round(float(s0_all[idx]), 5),
-                    round(float(s1_all[idx]), 5),
-                    round(float(s2_all[idx]), 5),
-                ],
-                "radius_g": round(float(r_cap_all[idx]), 5),
-                "half_len_g": round(float(half_len_all[idx]), 5),
-                "aspect": round(float(aspect_all[idx]), 3),
-            }
-        )
-        if len(kept) >= max_extrema:
-            break
-    return kept
-
-
-def _upsample_field_zero_padded_fft(
-    field: dict[str, Any],
-    oversample: int,
-) -> tuple[np.ndarray, list[int]]:
-    """Evaluate exact Whittaker-Shannon interpolated F(q / K) across [-hmax, +hmax] via zero-padded 3D FFT."""
-    rho = field["rho"]
-    dims = tuple(int(x) for x in field["dims"])
-    hmax = [int(x) for x in field["hmax"]]
-    k_up = max(2, int(oversample))
-    m_shape = (k_up * dims[0], k_up * dims[1], k_up * dims[2])
-    pad = np.zeros(m_shape, dtype=np.complex128)
-    s0 = np.arange(-hmax[0], dims[0] - hmax[0]) % m_shape[0]
-    s1 = np.arange(-hmax[1], dims[1] - hmax[1]) % m_shape[1]
-    s2 = np.arange(-hmax[2], dims[2] - hmax[2]) % m_shape[2]
-    pad[np.ix_(s0, s1, s2)] = rho
-    f_shifted = np.fft.fftshift(np.fft.ifftn(pad) * float(np.prod(m_shape)))
-    centers = [m_shape[0] // 2, m_shape[1] // 2, m_shape[2] // 2]
-    return f_shifted, centers
-
-
-def _pack_detector_morse_b64(records: list[dict[str, Any]]) -> tuple[int, str]:
-    """Pack Morse extrema into a compact base64 Float32Array (15 floats/row) for fast full-detector matching."""
-    n = len(records)
-    if n == 0:
-        return 0, ""
-    buf = np.empty((n, 15), dtype="<f4")
-    for idx, r in enumerate(records):
-        hc = r["hkl_cont"]
-        ph = r["prec_h"]
-        ax = r["axis_g"]
-        buf[idx, 0] = hc[0]
-        buf[idx, 1] = hc[1]
-        buf[idx, 2] = hc[2]
-        buf[idx, 3] = r["re_val"]
-        buf[idx, 4] = r["im_val"]
-        buf[idx, 5] = ph[0]
-        buf[idx, 6] = ph[1]
-        buf[idx, 7] = ph[2]
-        buf[idx, 8] = ph[3]
-        buf[idx, 9] = ph[4]
-        buf[idx, 10] = ph[5]
-        buf[idx, 11] = ax[0]
-        buf[idx, 12] = ax[1]
-        buf[idx, 13] = ax[2]
-        buf[idx, 14] = r["aspect"]
-    return n, base64.b64encode(buf.tobytes()).decode("ascii")
-
-
-def _compute_full_sphere_detector_morse(
+def _compute_discrete_bragg_antinodes(
     primary_field: dict[str, Any],
     ref_field: dict[str, Any] | None,
     *,
     heterodyne_mode: str,
     f_to_f0_scale: float,
     ub_matrix: np.ndarray,
-    mean_g_star: float,
     g_max: float,
 ) -> dict[str, Any]:
-    """Extract Bragg-proximal 3D Morse extrema and Im=0 |Re W| quantiles across the entire d >= d_min sphere."""
-    max_dim = max(int(x) for x in primary_field["dims"])
+    """Evaluate signed discrete Bragg antinode scores directly at integer Miller indices (h, k, l) in d >= d_min.
+
+    When a phased reference F_0 is loaded in heterodyne interference mode ("delta" or "product"), ranks each
+    Bragg reflection by its signed Poisson-noise-normalized DNP signal Re(F_0*(h) * Delta F(h)) / |F_0(h)|
+    (or Re(F_0*(h) * F(h)) / |F_0(h)| in "product" mode). Without F_0 ("single" mode), uses Re(F(h)).
+    """
+    f_int = primary_field["F_int"]
+    occ_f = primary_field.get("occ_int")
+    if occ_f is None:
+        occ_f = np.abs(f_int) > 1e-12
+    hmax_f = [int(x) for x in primary_field["hmax"]]
+
     use_het = (
         ref_field is not None
         and bool(ref_field.get("has_phases"))
         and heterodyne_mode != "single"
     )
-    if use_het and ref_field is not None:
-        max_dim = max(max_dim, *(int(x) for x in ref_field["dims"]))
-
-    k_up = 4 if max_dim <= 25 else (3 if max_dim <= 47 else 2)
-    f_sub, c_f = _upsample_field_zero_padded_fft(primary_field, k_up)
     if not use_het or ref_field is None:
-        z_full = f_sub
-        c_z = c_f
+        q_lo = hmax_f
+        valid_occ = occ_f
+        signed_grid = np.where(valid_occ, np.real(f_int), 0.0)
+        metric_label = "Re(F)"
     else:
-        f0_sub, c_0 = _upsample_field_zero_padded_fft(ref_field, k_up)
-        q_lo = [min(c_f[d], c_0[d]) for d in range(3)]
-        q_hi = [
-            min(f_sub.shape[d] - c_f[d], f0_sub.shape[d] - c_0[d]) for d in range(3)
+        f0_int = ref_field["F_int"]
+        occ_0 = ref_field.get("occ_int")
+        if occ_0 is None:
+            occ_0 = np.abs(f0_int) > 1e-12
+        hmax_0 = [int(x) for x in ref_field["hmax"]]
+        q_lo = [min(hmax_f[d], hmax_0[d]) for d in range(3)]
+
+        f_crop = f_int[
+            hmax_f[0] - q_lo[0] : hmax_f[0] + q_lo[0] + 1,
+            hmax_f[1] - q_lo[1] : hmax_f[1] + q_lo[1] + 1,
+            hmax_f[2] - q_lo[2] : hmax_f[2] + q_lo[2] + 1,
         ]
-        f_crop = f_sub[
-            c_f[0] - q_lo[0] : c_f[0] + q_hi[0],
-            c_f[1] - q_lo[1] : c_f[1] + q_hi[1],
-            c_f[2] - q_lo[2] : c_f[2] + q_hi[2],
+        occf_crop = occ_f[
+            hmax_f[0] - q_lo[0] : hmax_f[0] + q_lo[0] + 1,
+            hmax_f[1] - q_lo[1] : hmax_f[1] + q_lo[1] + 1,
+            hmax_f[2] - q_lo[2] : hmax_f[2] + q_lo[2] + 1,
         ]
-        f0_crop = f0_sub[
-            c_0[0] - q_lo[0] : c_0[0] + q_hi[0],
-            c_0[1] - q_lo[1] : c_0[1] + q_hi[1],
-            c_0[2] - q_lo[2] : c_0[2] + q_hi[2],
+        f0_crop = f0_int[
+            hmax_0[0] - q_lo[0] : hmax_0[0] + q_lo[0] + 1,
+            hmax_0[1] - q_lo[1] : hmax_0[1] + q_lo[1] + 1,
+            hmax_0[2] - q_lo[2] : hmax_0[2] + q_lo[2] + 1,
         ]
+        occ0_crop = occ_0[
+            hmax_0[0] - q_lo[0] : hmax_0[0] + q_lo[0] + 1,
+            hmax_0[1] - q_lo[1] : hmax_0[1] + q_lo[1] + 1,
+            hmax_0[2] - q_lo[2] : hmax_0[2] + q_lo[2] + 1,
+        ]
+
         mode = str(heterodyne_mode or "delta").lower()
+        abs_f0 = np.abs(f0_crop)
         if mode == "product":
-            z_full = np.conj(f0_crop) * f_crop
+            valid_occ = occ0_crop & occf_crop & (abs_f0 > 1e-8)
+            signed_grid = np.where(
+                valid_occ,
+                np.real(np.conj(f0_crop) * f_crop) / np.maximum(abs_f0, 1e-8),
+                0.0,
+            )
+            metric_label = "Re(F₀*·F)/|F₀|"
         elif mode == "diff":
-            z_full = float(f_to_f0_scale) * f_crop - f0_crop
+            valid_occ = occ0_crop & occf_crop
+            signed_grid = np.where(
+                valid_occ,
+                np.real(float(f_to_f0_scale) * f_crop - f0_crop),
+                0.0,
+            )
+            metric_label = "Re(ΔF)"
         else:
-            z_full = np.conj(f0_crop) * (float(f_to_f0_scale) * f_crop - f0_crop)
-        c_z = q_lo
+            valid_occ = occ0_crop & occf_crop & (abs_f0 > 1e-8)
+            df_crop = float(f_to_f0_scale) * f_crop - f0_crop
+            signed_grid = np.where(
+                valid_occ,
+                np.real(np.conj(f0_crop) * df_crop) / np.maximum(abs_f0, 1e-8),
+                0.0,
+            )
+            metric_label = "Re(F₀*·ΔF)/|F₀|"
 
-    hg0 = (np.arange(z_full.shape[0], dtype=np.float64) - float(c_z[0])) / float(k_up)
-    hg1 = (np.arange(z_full.shape[1], dtype=np.float64) - float(c_z[1])) / float(k_up)
-    hg2 = (np.arange(z_full.shape[2], dtype=np.float64) - float(c_z[2])) / float(k_up)
-
-    all_sphere_morse = extract_morse_maxima_3d(
-        z_full,
-        hg0,
-        hg1,
-        hg2,
-        ub_matrix,
-        mean_g_star=mean_g_star,
-        g_max=g_max,
-        max_extrema=20000,
-        bragg_mahal_cap=None,
-    )
-    records = [r for r in all_sphere_morse if float(r["min_mahal"]) <= 3.5][:12000]
-    n_det, det_b64 = _pack_detector_morse_b64(records)
-
-    re_v = z_full.real
     ub = np.asarray(ub_matrix, dtype=np.float64)
-    step_3d = max(1, round((float(re_v.size) / 500000.0) ** (1.0 / 3.0)))
-    h0_s = hg0[::step_3d]
-    h1_s = hg1[::step_3d]
-    h2_s = hg2[::step_3d]
-    re_s = re_v[::step_3d, ::step_3d, ::step_3d]
-    hs0, hs1, hs2 = np.meshgrid(h0_s, h1_s, h2_s, indexing="ij")
-    gn_s = np.linalg.norm(
-        np.column_stack([hs0.ravel(), hs1.ravel(), hs2.ravel()]) @ ub.T,
-        axis=1,
-    )
-    in_sph_s = (gn_s > 1e-5) & (gn_s <= g_max)
-    abs_3d_sph = np.abs(re_s.ravel()[in_sph_s])
+    ijk = np.argwhere(valid_occ)
+    if len(ijk) == 0:
+        empty_q = _compute_quantile_tables(np.zeros(0, dtype=np.float64))
+        return {
+            "bragg_antinodes_count": 0,
+            "bragg_antinodes_b64": "",
+            "bragg_antinodes_metric_label": metric_label,
+            "bragg_antinode_quantiles": empty_q["quantiles"],
+            "bragg_antinode_tail_quantiles": empty_q["tail_quantiles"],
+            "bragg_antinode_apex_quantiles": empty_q["apex_quantiles"],
+            "bragg_antinode_log_tail_quantiles": empty_q["log_tail_quantiles"],
+        }
 
-    max_morse_abs = max((float(r["abs_val"]) for r in all_sphere_morse), default=0.0)
-    if abs_3d_sph.size > 0:
-        q_pool = abs_3d_sph
-    elif all_sphere_morse:
-        q_pool = np.array(
-            [float(r["abs_val"]) for r in all_sphere_morse], dtype=np.float64
-        )
+    hkl_int = ijk.astype(np.int32) - np.array(q_lo, dtype=np.int32)[None, :]
+    non_origin = np.any(hkl_int != 0, axis=1)
+    ijk = ijk[non_origin]
+    hkl_int = hkl_int[non_origin]
+
+    gn = np.linalg.norm(hkl_int.astype(np.float64) @ ub.T, axis=1)
+    in_sph = (gn > 1e-6) & (gn <= float(g_max) * 1.0001)
+    ijk = ijk[in_sph]
+    hkl_sph = hkl_int[in_sph]
+
+    if len(hkl_sph) == 0:
+        empty_q = _compute_quantile_tables(np.zeros(0, dtype=np.float64))
+        return {
+            "bragg_antinodes_count": 0,
+            "bragg_antinodes_b64": "",
+            "bragg_antinodes_metric_label": metric_label,
+            "bragg_antinode_quantiles": empty_q["quantiles"],
+            "bragg_antinode_tail_quantiles": empty_q["tail_quantiles"],
+            "bragg_antinode_apex_quantiles": empty_q["apex_quantiles"],
+            "bragg_antinode_log_tail_quantiles": empty_q["log_tail_quantiles"],
+        }
+
+    vals_sph = signed_grid[ijk[:, 0], ijk[:, 1], ijk[:, 2]].astype(np.float64)
+    q_tbls = _compute_quantile_tables(np.abs(vals_sph))
+
+    nz = np.abs(vals_sph) > 1e-12
+    hkl_nz = hkl_sph[nz]
+    vals_nz = vals_sph[nz]
+    ord_desc = np.argsort(-np.abs(vals_nz), kind="mergesort")
+    hkl_sorted = hkl_nz[ord_desc]
+    vals_sorted = vals_nz[ord_desc]
+
+    n_pack = len(vals_sorted)
+    if n_pack > 0:
+        buf = np.empty((n_pack, 4), dtype="<f4")
+        buf[:, 0] = hkl_sorted[:, 0]
+        buf[:, 1] = hkl_sorted[:, 1]
+        buf[:, 2] = hkl_sorted[:, 2]
+        buf[:, 3] = vals_sorted
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
     else:
-        q_pool = np.zeros(1, dtype=np.float64)
+        b64 = ""
 
-    top_3d_abs = max(float(np.max(q_pool)), max_morse_abs)
-    det_quantiles = [
-        round(float(x), 5) for x in np.quantile(q_pool, np.linspace(0.0, 1.0, 101))
-    ]
-    det_quantiles[-1] = round(max(det_quantiles[-1], top_3d_abs), 5)
-    det_tail_quantiles = [
-        round(float(x), 5) for x in np.quantile(q_pool, np.linspace(0.90, 1.0, 101))
-    ]
-    det_tail_quantiles[-1] = round(max(det_tail_quantiles[-1], top_3d_abs), 5)
-    det_apex_quantiles = [
-        round(float(x), 5) for x in np.quantile(q_pool, np.linspace(0.99, 1.0, 101))
-    ]
-    det_apex_quantiles[-1] = round(max(det_apex_quantiles[-1], top_3d_abs), 5)
-    # Log-spaced tail quantiles q = 10^-k for k in [1.0, 6.0] (p = 90% .. 99.9999%, 50 pts/decade)
-    log_k = np.linspace(1.0, 6.0, 251)
-    det_log_tail_quantiles = [
-        round(float(x), 5) for x in np.quantile(q_pool, 1.0 - np.power(10.0, -log_k))
-    ]
     return {
-        "all_sphere_morse": all_sphere_morse,
-        "detector_morse_count": n_det,
-        "detector_morse_b64": det_b64,
-        "detector_antinode_quantiles": det_quantiles,
-        "detector_antinode_tail_quantiles": det_tail_quantiles,
-        "detector_antinode_apex_quantiles": det_apex_quantiles,
-        "detector_antinode_log_tail_quantiles": det_log_tail_quantiles,
+        "bragg_antinodes_count": int(n_pack),
+        "bragg_antinodes_b64": b64,
+        "bragg_antinodes_metric_label": metric_label,
+        "bragg_antinode_quantiles": q_tbls["quantiles"],
+        "bragg_antinode_tail_quantiles": q_tbls["tail_quantiles"],
+        "bragg_antinode_apex_quantiles": q_tbls["apex_quantiles"],
+        "bragg_antinode_log_tail_quantiles": q_tbls["log_tail_quantiles"],
     }
 
 
@@ -1745,9 +1344,7 @@ def compute_nodal_surfaces_payload(
         im_mesh = cached_brick["im_surface"]
         re_brick = cached_brick["re_brick"]
         brick_vortices = cached_brick["brick_vortices"]
-        morse_maxima = cached_brick["morse_maxima"]
-        antinode_quantiles = cached_brick["antinode_quantiles"]
-        antinode_tail_quantiles = cached_brick["antinode_tail_quantiles"]
+        brick_q_tbls = cached_brick["brick_q_tbls"]
     else:
         h0_b = np.linspace(
             brick_center_hkl[0] - half_span_hkl[0],
@@ -1818,18 +1415,6 @@ def compute_nodal_surfaces_payload(
             roi_radius_g=brick_radius_g,
             max_polylines=320,
         )
-        morse_maxima = extract_morse_maxima_3d(
-            Z_brick,
-            h0_b,
-            h1_b,
-            h2_b,
-            ub,
-            mean_g_star=mean_g_star,
-            g_max=g_max,
-            roi_center_g=brick_center_g,
-            roi_radius_g=brick_radius_g,
-            max_extrema=240,
-        )
         re_brick = _build_re_brick_payload(
             Z_brick.real,
             h0_b,
@@ -1843,29 +1428,7 @@ def compute_nodal_surfaces_payload(
         dc_all = np.linalg.norm(pts_g_all - brick_center_g[None, :], axis=1)
         vmask = (gn_all > 1e-5) & (gn_all <= g_max) & (dc_all <= brick_radius_g)
         abs_re_valid = np.abs(Z_brick.real.ravel()[vmask])
-        max_morse_brick = max(
-            (abs(float(m["re_val"])) for m in morse_maxima),
-            default=0.0,
-        )
-        if abs_re_valid.size > 0:
-            top_brick_abs = max(float(np.max(abs_re_valid)), max_morse_brick)
-            antinode_quantiles = [
-                round(float(x), 5)
-                for x in np.quantile(abs_re_valid, np.linspace(0.0, 1.0, 101))
-            ]
-            antinode_quantiles[-1] = round(
-                max(antinode_quantiles[-1], top_brick_abs), 5
-            )
-            antinode_tail_quantiles = [
-                round(float(x), 5)
-                for x in np.quantile(abs_re_valid, np.linspace(0.90, 1.0, 101))
-            ]
-            antinode_tail_quantiles[-1] = round(
-                max(antinode_tail_quantiles[-1], top_brick_abs), 5
-            )
-        else:
-            antinode_quantiles = [0.0] * 101
-            antinode_tail_quantiles = [0.0] * 101
+        brick_q_tbls = _compute_quantile_tables(abs_re_valid)
 
         _BRICK_PAYLOAD_CACHE[brick_cache_key] = {
             "is_real_only": is_real_only,
@@ -1873,9 +1436,7 @@ def compute_nodal_surfaces_payload(
             "im_surface": im_mesh,
             "re_brick": re_brick,
             "brick_vortices": brick_vortices,
-            "morse_maxima": morse_maxima,
-            "antinode_quantiles": antinode_quantiles,
-            "antinode_tail_quantiles": antinode_tail_quantiles,
+            "brick_q_tbls": brick_q_tbls,
         }
         while len(_BRICK_PAYLOAD_CACHE) > _MAX_BRICK_CACHE_ENTRIES:
             _BRICK_PAYLOAD_CACHE.popitem(last=False)
@@ -1937,8 +1498,8 @@ def compute_nodal_surfaces_payload(
             while len(_GLOBAL_VORTEX_CACHE) > _MAX_FIELD_CACHE_ENTRIES:
                 _GLOBAL_VORTEX_CACHE.popitem(last=False)
 
-    # Full-sphere (d >= d_min) Bragg-proximal Morse extrema for 2D detector Mahalanobis mapping
-    m_cache_key = (
+    # Full-sphere (d >= d_min) discrete Bragg reflection Poisson SNR / antinode rankings
+    b_cache_key = (
         primary.get("path"),
         primary.get("q75_f"),
         ref_field.get("path") if ref_field is not None else None,
@@ -1948,23 +1509,22 @@ def compute_nodal_surfaces_payload(
         round(float(g_max), 4),
         tuple(np.round(ub.ravel(), 5).tolist()),
     )
-    cached_gm = _GLOBAL_MORSE_CACHE.get(m_cache_key)
-    if cached_gm is not None:
-        _GLOBAL_MORSE_CACHE.move_to_end(m_cache_key)
-        det_morse_info = cached_gm
+    cached_gb = _GLOBAL_BRAGG_ANTINODE_CACHE.get(b_cache_key)
+    if cached_gb is not None:
+        _GLOBAL_BRAGG_ANTINODE_CACHE.move_to_end(b_cache_key)
+        bragg_anti_info = cached_gb
     else:
-        det_morse_info = _compute_full_sphere_detector_morse(
+        bragg_anti_info = _compute_discrete_bragg_antinodes(
             primary,
             ref_field,
             heterodyne_mode=eff_het_mode,
             f_to_f0_scale=f_to_f0_scale,
             ub_matrix=ub,
-            mean_g_star=mean_g_star,
             g_max=g_max,
         )
-        _GLOBAL_MORSE_CACHE[m_cache_key] = det_morse_info
-        while len(_GLOBAL_MORSE_CACHE) > _MAX_FIELD_CACHE_ENTRIES:
-            _GLOBAL_MORSE_CACHE.popitem(last=False)
+        _GLOBAL_BRAGG_ANTINODE_CACHE[b_cache_key] = bragg_anti_info
+        while len(_GLOBAL_BRAGG_ANTINODE_CACHE) > _MAX_FIELD_CACHE_ENTRIES:
+            _GLOBAL_BRAGG_ANTINODE_CACHE.popitem(last=False)
 
     if eff_het_mode == "delta":
         formula_label = "F₀*·(F − F₀)"
@@ -1974,36 +1534,6 @@ def compute_nodal_surfaces_payload(
         formula_label = "F₀*·F"
     else:
         formula_label = "F(G)"
-
-    # Unify both 3D ROI and 2D Detector Morse extrema & thresholds onto the exact same
-    # global full-sphere zero-padded Fourier grid so 3D capsules and 2D detector pills
-    # share identical |Re(W)| values and global percentiles across all ROI modes.
-    all_sphere_morse = det_morse_info.get("all_sphere_morse") or []
-    if all_sphere_morse:
-        rad_lim = float(brick_radius_g) * 1.02
-        cx, cy, cz = (
-            float(brick_center_g[0]),
-            float(brick_center_g[1]),
-            float(brick_center_g[2]),
-        )
-        r2_lim = rad_lim * rad_lim
-        morse_from_sphere = []
-        for m in all_sphere_morse:
-            pg = m["pos_g"]
-            dx = float(pg[0]) - cx
-            dy = float(pg[1]) - cy
-            dz = float(pg[2]) - cz
-            if dx * dx + dy * dy + dz * dz <= r2_lim:
-                morse_from_sphere.append(m)
-                if len(morse_from_sphere) >= 240:
-                    break
-        if morse_from_sphere:
-            morse_maxima = morse_from_sphere
-
-    global_q = list(det_morse_info["detector_antinode_quantiles"])
-    global_tail_q = list(det_morse_info["detector_antinode_tail_quantiles"])
-    global_apex_q = list(det_morse_info["detector_antinode_apex_quantiles"])
-    global_log_tail_q = list(det_morse_info["detector_antinode_log_tail_quantiles"])
 
     return {
         "has_phases": True,
@@ -2058,17 +1588,23 @@ def compute_nodal_surfaces_payload(
         "roi_vortices": brick_vortices,
         "vortices": global_vortices,
         "vortex_shell_radius_g": round(float(shell_radius_g), 5),
-        "morse_maxima": morse_maxima,
-        "antinode_quantiles": global_q,
-        "antinode_tail_quantiles": global_tail_q,
-        "antinode_apex_quantiles": global_apex_q,
-        "antinode_log_tail_quantiles": global_log_tail_q,
-        "detector_morse_count": det_morse_info["detector_morse_count"],
-        "detector_morse_b64": det_morse_info["detector_morse_b64"],
-        "detector_antinode_quantiles": global_q,
-        "detector_antinode_tail_quantiles": global_tail_q,
-        "detector_antinode_apex_quantiles": global_apex_q,
-        "detector_antinode_log_tail_quantiles": global_log_tail_q,
+        "antinode_quantiles": list(brick_q_tbls["quantiles"]),
+        "antinode_tail_quantiles": list(brick_q_tbls["tail_quantiles"]),
+        "antinode_apex_quantiles": list(brick_q_tbls["apex_quantiles"]),
+        "antinode_log_tail_quantiles": list(brick_q_tbls["log_tail_quantiles"]),
+        "bragg_antinodes_count": bragg_anti_info["bragg_antinodes_count"],
+        "bragg_antinodes_b64": bragg_anti_info["bragg_antinodes_b64"],
+        "bragg_antinodes_metric_label": bragg_anti_info["bragg_antinodes_metric_label"],
+        "bragg_antinode_quantiles": list(bragg_anti_info["bragg_antinode_quantiles"]),
+        "bragg_antinode_tail_quantiles": list(
+            bragg_anti_info["bragg_antinode_tail_quantiles"]
+        ),
+        "bragg_antinode_apex_quantiles": list(
+            bragg_anti_info["bragg_antinode_apex_quantiles"]
+        ),
+        "bragg_antinode_log_tail_quantiles": list(
+            bragg_anti_info["bragg_antinode_log_tail_quantiles"]
+        ),
     }
 
 
@@ -2253,20 +1789,17 @@ def get_nodal_surfaces_js() -> str:
     let nodalData = deps.initialNodalData || null;
     let dataSeq = nodalData ? 1 : 0;
     let decodedCacheSig = "";
-    let decodedMeshes = { re: null, im: null, reBrick: null, antiPos: null, antiNeg: null, vortex: null, morsePos: null, morseNeg: null, morseList: [] };
+    let decodedMeshes = { re: null, im: null, reBrick: null, antiPos: null, antiNeg: null, vortex: null };
     let antiMeshCacheSig = "";
-    let morseMeshCacheSig = "";
     let glCanvas = null;
     let gl = null;
     let glProg = null;
     let glVortexProg = null;
-    let glBufs = { re: null, im: null, antiPos: null, antiNeg: null, vortex: null, morsePos: null, morseNeg: null };
+    let glBufs = { re: null, im: null, antiPos: null, antiNeg: null, vortex: null };
     let glUnavailable = false;
     let last3DRenderSig = "";
     let screenPeakHits3D = [];
-    let screenMorseHits3D = [];
-    let screenMorseHitsDet = [];
-    let screenMorseEllipsesDet = [];
+    let screenAntinodeHitsDet = [];
     let screenRoiRing3D = {
       cx: 0.0,
       cy: 0.0,
@@ -2281,22 +1814,17 @@ def get_nodal_surfaces_js() -> str:
     let roiResizeHoverArmed = false;
     let roiResizeSelected = false;
     let roiResizeDragging = false;
-    let morseRingHovered = false;
-    let morseResizeHoverArmed = false;
-    let morseResizeSelected = false;
-    let morseResizeDragging = false;
-    let morseDragAnchor = null;
     const twoTriCursorCache = new Map();
-    let activeMorseMapCacheSig = "";
-    let activeMorseMapCache = new Map();
-    let detectorMorseMap = new Map();
-    let detectorMorseRecords = [];
-    let detectorMorseHkls = [];
-    let lastDetectorMorseSummary = null;
-    let lastMorse3DSummary = { total: 0, inView: 0, byKey: {} };
-    let hoveredMorseObj = null;
+    let activeBraggMapCacheSig = "";
+    let activeBraggMapCache = new Map();
+    let braggAntinodeMap = new Map();
+    let braggAntinodeRecords = [];
+    let braggAntinodeHkls = [];
+    let topBraggAntinodeSet = new Set();
+    let topBraggAntinodeHkls = [];
+    let lastDetectorAntinodeSummary = null;
+    let lastAntinode3DSummary = { total: 0, inView: 0, byKey: {}, tau: 0.0, metricLabel: "Re(F)" };
     let roiQuantileCacheSig = "";
-    let roiSortedAbsRe = new Float32Array(0);
     let roiMaxAbsRe = 0.0;
     let roiGridMaxAbsRe = 0.0;
     let fetchInFlight = 0;
@@ -2842,210 +2370,6 @@ def get_nodal_surfaces_js() -> str:
       };
     }
 
-    function traceEllipsePath(ctx, cx, cy, rMaj, rMin, theta) {
-      if (typeof ctx.ellipse === "function") {
-        ctx.ellipse(cx, cy, rMaj, rMin, theta, 0.0, Math.PI * 2.0);
-        return;
-      }
-      const cTh = Math.cos(theta);
-      const sTh = Math.sin(theta);
-      const nPts = 24;
-      for (let i = 0; i <= nPts; i++) {
-        const a = (2.0 * Math.PI * i) / nPts;
-        const ex = rMaj * Math.cos(a);
-        const ey = rMin * Math.sin(a);
-        const px = cx + ex * cTh - ey * sTh;
-        const py = cy + ex * sTh + ey * cTh;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-    }
-
-    // Invert symmetric 3x3 precision tensor P_h = [phh, pkk, pll, phk, phl, pkl] and transform
-    // to 1σ sample-reciprocal covariance Σ_G = UB * P_h^-1 * UB^T (Å^-2).
-    function computeSigmaGFromPrecH(ph, ub) {
-      if (!Array.isArray(ph) || ph.length < 6 || !Array.isArray(ub) || ub.length !== 3) return null;
-      const phh = Number(ph[0]) || 0.0;
-      const pkk = Number(ph[1]) || 0.0;
-      const pll = Number(ph[2]) || 0.0;
-      const phk = Number(ph[3]) || 0.0;
-      const phl = Number(ph[4]) || 0.0;
-      const pkl = Number(ph[5]) || 0.0;
-      if (!(phh > 1e-9 && pkk > 1e-9 && pll > 1e-9)) return null;
-      const c00 = pkk * pll - pkl * pkl;
-      const c11 = phh * pll - phl * phl;
-      const c22 = phh * pkk - phk * phk;
-      const c01 = phl * pkl - phk * pll;
-      const c02 = phk * pkl - pkk * phl;
-      const c12 = phk * phl - phh * pkl;
-      const det = phh * c00 + phk * c01 + phl * c02;
-      if (!(det > 1e-12 && c00 > 0.0 && c11 > 0.0 && c22 > 0.0)) return null;
-      const invDet = 1.0 / det;
-      const sh00 = c00 * invDet, sh11 = c11 * invDet, sh22 = c22 * invDet;
-      const sh01 = c01 * invDet, sh02 = c02 * invDet, sh12 = c12 * invDet;
-      const sh = [
-        [sh00, sh01, sh02],
-        [sh01, sh11, sh12],
-        [sh02, sh12, sh22],
-      ];
-      // tmp = UB * sh, sg = tmp * UB^T
-      const sg = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-      for (let i = 0; i < 3; i++) {
-        const t0 = ub[i][0] * sh[0][0] + ub[i][1] * sh[1][0] + ub[i][2] * sh[2][0];
-        const t1 = ub[i][0] * sh[0][1] + ub[i][1] * sh[1][1] + ub[i][2] * sh[2][1];
-        const t2 = ub[i][0] * sh[0][2] + ub[i][1] * sh[1][2] + ub[i][2] * sh[2][2];
-        for (let j = 0; j < 3; j++) {
-          sg[i][j] = t0 * ub[j][0] + t1 * ub[j][1] + t2 * ub[j][2];
-        }
-      }
-      return sg;
-    }
-
-    function resolveMorseTriaxialG(c) {
-      if (
-        c &&
-        Array.isArray(c.axes_g) && c.axes_g.length === 3 &&
-        Array.isArray(c.semi_1sigma_g) && c.semi_1sigma_g.length === 3
-      ) {
-        const a0 = c.axes_g[0], a1 = c.axes_g[1], a2 = c.axes_g[2];
-        const n0 = Math.hypot(a0[0], a0[1], a0[2]) || 1.0;
-        const v0 = [a0[0] / n0, a0[1] / n0, a0[2] / n0];
-        const n1 = Math.hypot(a1[0], a1[1], a1[2]) || 1.0;
-        const v1 = [a1[0] / n1, a1[1] / n1, a1[2] / n1];
-        // Enforce right-handed det([v0, v1, v2]) = +1 so v1 x v2 = v0 and v2 x v0 = v1
-        let v2x = v0[1] * v1[2] - v0[2] * v1[1];
-        let v2y = v0[2] * v1[0] - v0[0] * v1[2];
-        let v2z = v0[0] * v1[1] - v0[1] * v1[0];
-        const n2 = Math.hypot(v2x, v2y, v2z) || 1.0;
-        const v2 = [v2x / n2, v2y / n2, v2z / n2];
-        const s0 = Math.max(1e-5, Number(c.semi_1sigma_g[0]) || 0.006);
-        const s1 = Math.max(1e-5, Number(c.semi_1sigma_g[1]) || s0);
-        const s2 = Math.max(1e-5, Number(c.semi_1sigma_g[2]) || s1);
-        return { v0, v1, v2, s0, s1, s2 };
-      }
-      const rawAx = (c && c.axis_g) || [0, 0, 1];
-      const axNorm = Math.hypot(rawAx[0], rawAx[1], rawAx[2]) || 1.0;
-      const ax = rawAx[0] / axNorm, ay = rawAx[1] / axNorm, az = rawAx[2] / axNorm;
-      const refX = Math.abs(ax) < 0.85 ? 1.0 : 0.0;
-      const refY = Math.abs(ax) < 0.85 ? 0.0 : 1.0;
-      let ux = ay * 0.0 - az * refY;
-      let uy = az * refX - ax * 0.0;
-      let uz = ax * refY - ay * refX;
-      const un = Math.hypot(ux, uy, uz) || 1.0;
-      ux /= un; uy /= un; uz /= un;
-      const vx = ay * uz - az * uy;
-      const vy = az * ux - ax * uz;
-      const vz = ax * uy - ay * ux;
-      const r = Math.max(1e-5, Number(c && c.radius_g) || 0.004);
-      const L = Math.max(0.0, Number(c && c.half_len_g) || 0.0);
-      return {
-        v0: [ax, ay, az],
-        v1: [ux, uy, uz],
-        v2: [vx, vy, vz],
-        s0: r + L,
-        s1: r,
-        s2: r,
-      };
-    }
-
-    function buildMorseEllipsoidMesh(caps, sigmaVal) {
-      if (!Array.isArray(caps) || caps.length === 0) {
-        return {
-          nVerts: 0, nTris: 0,
-          centers: new Float32Array(0), offsets1Sigma: new Float32Array(0),
-          verts: new Float32Array(0), norms: new Float32Array(0),
-          scalars: new Float32Array(0), faces: new Uint32Array(0),
-          appliedSigma: 1.0,
-        };
-      }
-      const sig = Math.max(0.15, Math.min(3.5, Number(sigmaVal) || 1.0));
-      const nAz = 16;
-      const nLat = 8; // 9 latitude rings (-pi/2 .. +pi/2)
-      const nRings = nLat + 1;
-      const totalVerts = caps.length * nRings * nAz;
-      const totalTris = caps.length * nLat * nAz * 2;
-      const centers = new Float32Array(totalVerts * 3);
-      const offsets1Sigma = new Float32Array(totalVerts * 3);
-      const verts = new Float32Array(totalVerts * 3);
-      const norms = new Float32Array(totalVerts * 3);
-      const scalars = new Float32Array(totalVerts);
-      const faces = new Uint32Array(totalTris * 3);
-
-      const cosPhi = new Float32Array(nAz);
-      const sinPhi = new Float32Array(nAz);
-      for (let a = 0; a < nAz; a++) {
-        const phi = (2.0 * Math.PI * a) / nAz;
-        cosPhi[a] = Math.cos(phi);
-        sinPhi[a] = Math.sin(phi);
-      }
-      const sinLat = new Float32Array(nRings);
-      const cosLat = new Float32Array(nRings);
-      for (let ri = 0; ri < nRings; ri++) {
-        const th = -0.5 * Math.PI + (Math.PI * ri) / nLat;
-        sinLat[ri] = Math.sin(th);
-        cosLat[ri] = Math.cos(th);
-      }
-
-      let vCursor = 0;
-      let fCursor = 0;
-      for (let ci = 0; ci < caps.length; ci++) {
-        const c = caps[ci];
-        const pos = c.pos_g || c.g_vec || [0, 0, 0];
-        const tri = resolveMorseTriaxialG(c);
-        const v0 = tri.v0, v1 = tri.v1, v2 = tri.v2;
-        const s0 = tri.s0, s1 = tri.s1, s2 = tri.s2;
-        const invS0 = 1.0 / s0, invS1 = 1.0 / s1, invS2 = 1.0 / s2;
-        const reVal = Number(c.re_val) || 0.0;
-        const baseV = vCursor;
-
-        for (let ri = 0; ri < nRings; ri++) {
-          const u0 = sinLat[ri];
-          const cTh = cosLat[ri];
-          for (let a = 0; a < nAz; a++) {
-            const u1 = cTh * cosPhi[a];
-            const u2 = cTh * sinPhi[a];
-            const ox = s0 * u0 * v0[0] + s1 * u1 * v1[0] + s2 * u2 * v2[0];
-            const oy = s0 * u0 * v0[1] + s1 * u1 * v1[1] + s2 * u2 * v2[1];
-            const oz = s0 * u0 * v0[2] + s1 * u1 * v1[2] + s2 * u2 * v2[2];
-
-            // Exact outward gradient normal of triaxial ellipsoid (u0/s0, u1/s1, u2/s2) — invariant to uniform σ!
-            let nx = (u0 * invS0) * v0[0] + (u1 * invS1) * v1[0] + (u2 * invS2) * v2[0];
-            let ny = (u0 * invS0) * v0[1] + (u1 * invS1) * v1[1] + (u2 * invS2) * v2[1];
-            let nz = (u0 * invS0) * v0[2] + (u1 * invS1) * v1[2] + (u2 * invS2) * v2[2];
-            const nn = Math.hypot(nx, ny, nz) || 1.0;
-            nx /= nn; ny /= nn; nz /= nn;
-
-            const o3 = vCursor * 3;
-            centers[o3] = pos[0];
-            centers[o3 + 1] = pos[1];
-            centers[o3 + 2] = pos[2];
-            offsets1Sigma[o3] = ox;
-            offsets1Sigma[o3 + 1] = oy;
-            offsets1Sigma[o3 + 2] = oz;
-            verts[o3] = pos[0] + sig * ox;
-            verts[o3 + 1] = pos[1] + sig * oy;
-            verts[o3 + 2] = pos[2] + sig * oz;
-            norms[o3] = nx;
-            norms[o3 + 1] = ny;
-            norms[o3 + 2] = nz;
-            scalars[vCursor] = reVal;
-            vCursor++;
-          }
-        }
-        for (let ri = 0; ri < nRings - 1; ri++) {
-          const r0 = baseV + ri * nAz;
-          const r1 = baseV + (ri + 1) * nAz;
-          for (let a = 0; a < nAz; a++) {
-            const aNext = (a + 1) % nAz;
-            const v00 = r0 + a, v10 = r0 + aNext, v11 = r1 + aNext, v01 = r1 + a;
-            faces[fCursor++] = v00; faces[fCursor++] = v10; faces[fCursor++] = v11;
-            faces[fCursor++] = v00; faces[fCursor++] = v11; faces[fCursor++] = v01;
-          }
-        }
-      }
-      return { nVerts: totalVerts, nTris: totalTris, centers, offsets1Sigma, verts, norms, scalars, faces, appliedSigma: sig };
-    }
-
     function decodeVortexRibbonGeometry(vList) {
       if (!Array.isArray(vList) || vList.length === 0) {
         return { nSegs: 0, pos0: new Float32Array(0), pos1: new Float32Array(0), side: new Float32Array(0), indices: new Uint32Array(0) };
@@ -3117,168 +2441,75 @@ def get_nodal_surfaces_js() -> str:
       return merged;
     }
 
-    function buildDetectorMorseIndex(nd, roiMorseList) {
+    function buildBraggAntinodeIndex(nd) {
       const hklMap = new Map();
-      const allHkls = [];
       const allRecords = [];
-      if (!nd || !nd.has_phases) {
-        detectorMorseMap = hklMap;
-        detectorMorseRecords = allRecords;
-        detectorMorseHkls = allHkls;
+      const allHkls = [];
+      const topSet = new Set();
+      const topHkls = [];
+      if (!nd || !nd.has_phases || !nd.bragg_antinodes_b64) {
+        braggAntinodeMap = hklMap;
+        braggAntinodeRecords = allRecords;
+        braggAntinodeHkls = allHkls;
+        topBraggAntinodeSet = topSet;
+        topBraggAntinodeHkls = topHkls;
+        activeBraggMapCacheSig = "";
+        activeBraggMapCache = new Map();
         return;
       }
-      const voxBuckets = new Map();
-      function addRecordIfUnique(rec) {
-        const hc = rec.hkl_cont;
-        if (!Array.isArray(hc) || hc.length !== 3) return;
-        const bx = Math.floor(hc[0] * 2.0);
-        const by = Math.floor(hc[1] * 2.0);
-        const bz = Math.floor(hc[2] * 2.0);
-        for (let dx = -1; dx <= 1; dx++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            for (let dz = -1; dz <= 1; dz++) {
-              const bucket = voxBuckets.get(`${bx + dx},${by + dy},${bz + dz}`);
-              if (bucket) {
-                for (let k = 0; k < bucket.length; k++) {
-                  const prev = bucket[k].hkl_cont;
-                  if (Math.hypot(hc[0] - prev[0], hc[1] - prev[1], hc[2] - prev[2]) < 0.44) {
-                    return;
-                  }
-                }
-              }
-            }
-          }
-        }
-        const key = `${bx},${by},${bz}`;
-        let lst = voxBuckets.get(key);
-        if (!lst) {
-          lst = [];
-          voxBuckets.set(key, lst);
-        }
-        lst.push(rec);
+      const raw = decodeBase64Float32(nd.bragg_antinodes_b64);
+      const nRows = Math.floor(raw.length / 4);
+      for (let i = 0; i < nRows; i++) {
+        const o = i * 4;
+        const ih = Math.round(raw[o]);
+        const ik = Math.round(raw[o + 1]);
+        const il = Math.round(raw[o + 2]);
+        const score = Number(raw[o + 3]) || 0.0;
+        const absVal = Math.abs(score);
+        if (!(absVal > 0.0) || (ih === 0 && ik === 0 && il === 0)) continue;
+        const key = `${ih},${ik},${il}`;
+        if (hklMap.has(key)) continue;
+        const rec = {
+          hkl: [ih, ik, il],
+          key,
+          friedelKey: `${-ih},${-ik},${-il}`,
+          score,
+          absVal,
+        };
+        hklMap.set(key, rec);
         allRecords.push(rec);
+        allHkls.push([ih, ik, il]);
       }
-
-      // Always prefer canonical full-sphere Whittaker-Shannon FFT records when present so
-      // 2D detector Morse rankings and d_M values are 100% invariant to 3D ROI center/mode.
-      let loadedCanonicalFullSphere = false;
-      if (nd.detector_morse_b64) {
-        const raw = decodeBase64Float32(nd.detector_morse_b64);
-        const nRows = Math.floor(raw.length / 15);
-        if (nRows > 0) loadedCanonicalFullSphere = true;
-        for (let i = 0; i < nRows; i++) {
-          const o = i * 15;
-          addRecordIfUnique({
-            hkl_cont: [raw[o], raw[o + 1], raw[o + 2]],
-            re_val: raw[o + 3],
-            im_val: raw[o + 4],
-            prec_h: [raw[o + 5], raw[o + 6], raw[o + 7], raw[o + 8], raw[o + 9], raw[o + 10]],
-            axis_g: [raw[o + 11], raw[o + 12], raw[o + 13]],
-            aspect: Math.max(1.0, raw[o + 14] || 1.0),
-          });
-        }
+      allRecords.sort((a, b) => b.absVal - a.absVal);
+      const topKeep = Math.min(allRecords.length, Math.max(512, Math.min(2048, Math.ceil(allRecords.length * 0.02))));
+      for (let i = 0; i < topKeep; i++) {
+        topSet.add(allRecords[i].key);
+        topHkls.push(allRecords[i].hkl);
       }
-
-      if (!loadedCanonicalFullSphere && Array.isArray(roiMorseList)) {
-        for (let i = 0; i < roiMorseList.length; i++) {
-          const m = roiMorseList[i];
-          if (!m || !Array.isArray(m.hkl_cont) || m.hkl_cont.length !== 3) continue;
-          const ph = Array.isArray(m.prec_h) && m.prec_h.length === 6
-            ? m.prec_h
-            : [6.0, 6.0, 6.0, 0.0, 0.0, 0.0];
-          addRecordIfUnique({
-            hkl_cont: [Number(m.hkl_cont[0]) || 0, Number(m.hkl_cont[1]) || 0, Number(m.hkl_cont[2]) || 0],
-            re_val: Number(m.re_val) || 0.0,
-            im_val: Number(m.im_val) || 0.0,
-            prec_h: ph,
-            axis_g: Array.isArray(m.axis_g) && m.axis_g.length === 3 ? m.axis_g : [0.0, 0.0, 1.0],
-            aspect: Math.max(1.0, Number(m.aspect) || 1.0),
-          });
-        }
-      }
-
-      const maxCap = 3.60;
-      const maxCap2 = maxCap * maxCap;
-      for (let idx = 0; idx < allRecords.length; idx++) {
-        const rec = allRecords[idx];
-        const hc0 = rec.hkl_cont[0], hc1 = rec.hkl_cont[1], hc2 = rec.hkl_cont[2];
-        const ph = rec.prec_h;
-        const phh = Number(ph[0]) || 0.0;
-        const pkk = Number(ph[1]) || 0.0;
-        const pll = Number(ph[2]) || 0.0;
-        const phk = Number(ph[3]) || 0.0;
-        const phl = Number(ph[4]) || 0.0;
-        const pkl = Number(ph[5]) || 0.0;
-        if (!(phh > 1e-9 && pkk > 1e-9 && pll > 1e-9)) continue;
-
-        const c00 = pkk * pll - pkl * pkl;
-        const c11 = phh * pll - phl * phl;
-        const c22 = phh * pkk - phk * phk;
-        const det = phh * c00 - phk * (phk * pll - pkl * phl) + phl * (phk * pkl - pkk * phl);
-        let rh = 2, rk = 2, rl = 2;
-        if (det > 1e-12 && c00 > 0.0 && c11 > 0.0 && c22 > 0.0) {
-          rh = Math.max(1, Math.min(5, Math.ceil(maxCap * Math.sqrt(c00 / det))));
-          rk = Math.max(1, Math.min(5, Math.ceil(maxCap * Math.sqrt(c11 / det))));
-          rl = Math.max(1, Math.min(5, Math.ceil(maxCap * Math.sqrt(c22 / det))));
-        }
-        const hRound = Math.round(hc0);
-        const kRound = Math.round(hc1);
-        const lRound = Math.round(hc2);
-        for (let ih = hRound - rh; ih <= hRound + rh; ih++) {
-          const dh = ih - hc0;
-          for (let ik = kRound - rk; ik <= kRound + rk; ik++) {
-            const dk = ik - hc1;
-            for (let il = lRound - rl; il <= lRound + rl; il++) {
-              const dl = il - hc2;
-              const d2 = (
-                phh * dh * dh +
-                pkk * dk * dk +
-                pll * dl * dl +
-                2.0 * (phk * dh * dk + phl * dh * dl + pkl * dk * dl)
-              );
-              if (d2 >= -1e-7 && d2 <= maxCap2) {
-                const dMahal = Math.sqrt(Math.max(0.0, d2));
-                const hklKey = `${ih},${ik},${il}`;
-                let arr = hklMap.get(hklKey);
-                if (!arr) {
-                  arr = [];
-                  hklMap.set(hklKey, arr);
-                  allHkls.push([ih, ik, il]);
-                }
-                arr.push({
-                  morse: rec,
-                  dMahal,
-                  hkl: [ih, ik, il],
-                  friedelKey: `${-ih},${-ik},${-il}`,
-                });
-              }
-            }
-          }
-        }
-      }
-      for (const arr of hklMap.values()) {
-        if (arr.length > 1) {
-          arr.sort((a, b) => (a.dMahal - b.dMahal) || (Math.abs(b.morse.re_val) - Math.abs(a.morse.re_val)));
-        }
-      }
-      detectorMorseMap = hklMap;
-      detectorMorseRecords = allRecords;
-      detectorMorseHkls = allHkls;
+      braggAntinodeMap = hklMap;
+      braggAntinodeRecords = allRecords;
+      braggAntinodeHkls = allHkls;
+      topBraggAntinodeSet = topSet;
+      topBraggAntinodeHkls = topHkls;
+      activeBraggMapCacheSig = "";
+      activeBraggMapCache = new Map();
     }
 
     function ensureDecodedMeshes() {
       if (!nodalData || !nodalData.has_phases) {
-        decodedMeshes = { re: null, im: null, reBrick: null, antiPos: null, antiNeg: null, vortex: null, morsePos: null, morseNeg: null, morseList: [] };
+        decodedMeshes = { re: null, im: null, reBrick: null, antiPos: null, antiNeg: null, vortex: null };
         antiMeshCacheSig = "";
-        morseMeshCacheSig = "";
-        detectorMorseMap = new Map();
-        detectorMorseRecords = [];
-        detectorMorseHkls = [];
-        screenMorseHitsDet = [];
-        lastDetectorMorseSummary = null;
+        braggAntinodeMap = new Map();
+        braggAntinodeRecords = [];
+        braggAntinodeHkls = [];
+        topBraggAntinodeSet = new Set();
+        topBraggAntinodeHkls = [];
+        activeBraggMapCacheSig = "";
+        activeBraggMapCache = new Map();
+        screenAntinodeHitsDet = [];
+        lastDetectorAntinodeSummary = null;
         decodedCacheSig = "";
         roiQuantileCacheSig = "";
-        roiSortedAbsRe = new Float32Array(0);
         roiMaxAbsRe = 0.0;
         roiGridMaxAbsRe = 0.0;
         return decodedMeshes;
@@ -3289,7 +2520,6 @@ def get_nodal_surfaces_js() -> str:
       const ubMat = deps.getActiveUbMatrix();
       const ubSig = ubMat ? ubMat.map(r => r.map(x => Number(x || 0).toFixed(5)).join(",")).join(";") : "";
       const vList = getActiveVortexList(nodalData);
-      const mList = Array.isArray(nodalData.morse_maxima) ? nodalData.morse_maxima : [];
       const sig = [
         makeBrickKey(nodalData),
         ubSig,
@@ -3300,22 +2530,13 @@ def get_nodal_surfaces_js() -> str:
         (rbObj.vals_i16_b64 || "").slice(0, 24),
         (nodalData.roi_vortices || []).length,
         vList.length,
-        mList.length,
-        nodalData.detector_morse_count || 0,
-        (nodalData.detector_morse_b64 || "").slice(0, 24),
+        nodalData.bragg_antinodes_count || 0,
+        (nodalData.bragg_antinodes_b64 || "").slice(0, 24),
       ].join("|");
       if (sig === decodedCacheSig) return decodedMeshes;
       decodedCacheSig = sig;
       antiMeshCacheSig = "";
       roiQuantileCacheSig = "";
-      const initSigma = Math.max(0.10, Math.min(3.0, Number(deps.state && deps.state.morseMahalSigma) || 1.0));
-      morseMeshCacheSig = `${decodedCacheSig}|${initSigma.toFixed(4)}`;
-      const posCaps = [];
-      const negCaps = [];
-      for (let i = 0; i < mList.length; i++) {
-        if ((Number(mList[i].re_val) || 0.0) >= 0.0) posCaps.push(mList[i]);
-        else negCaps.push(mList[i]);
-      }
       decodedMeshes = {
         re: decodeSingleMesh(reM),
         im: decodeSingleMesh(imM),
@@ -3323,42 +2544,11 @@ def get_nodal_surfaces_js() -> str:
         antiPos: null,
         antiNeg: null,
         vortex: decodeVortexRibbonGeometry(vList),
-        morsePos: buildMorseEllipsoidMesh(posCaps, initSigma),
-        morseNeg: buildMorseEllipsoidMesh(negCaps, initSigma),
-        morseList: mList,
       };
-      buildDetectorMorseIndex(nodalData, mList);
+      buildBraggAntinodeIndex(nodalData);
       uploadGlMeshes();
       last3DRenderSig = "";
       return decodedMeshes;
-    }
-
-    function ensureMorseEllipsoidSigma(sigmaVal) {
-      const sig = Math.max(0.15, Math.min(3.5, Number(sigmaVal) || 1.0));
-      const key = `${decodedCacheSig}|${sig.toFixed(4)}`;
-      if (key === morseMeshCacheSig) return;
-      morseMeshCacheSig = key;
-      const pairs = [
-        [decodedMeshes.morsePos, "morsePos"],
-        [decodedMeshes.morseNeg, "morseNeg"],
-      ];
-      for (let p = 0; p < 2; p++) {
-        const mesh = pairs[p][0];
-        const bufKey = pairs[p][1];
-        if (!mesh || !mesh.nVerts || !mesh.centers || !mesh.offsets1Sigma) continue;
-        const cArr = mesh.centers;
-        const oArr = mesh.offsets1Sigma;
-        const vArr = mesh.verts;
-        const n3 = vArr.length;
-        for (let i = 0; i < n3; i++) {
-          vArr[i] = cArr[i] + sig * oArr[i];
-        }
-        mesh.appliedSigma = sig;
-        if (gl && glProg && glBufs[bufKey] && glBufs[bufKey].vbo) {
-          gl.bindBuffer(gl.ARRAY_BUFFER, glBufs[bufKey].vbo);
-          gl.bufferSubData(gl.ARRAY_BUFFER, 0, vArr);
-        }
-      }
     }
 
     function ensureAntinode3DMeshes(aStats) {
@@ -3368,7 +2558,7 @@ def get_nodal_surfaces_js() -> str:
       const floorLevel = Math.max(1e-6, (rb.maxAbs || 1.0) * 1e-3);
       let mcLevel = pct <= 0.0 ? floorLevel : Math.max(floorLevel, Number(aStats.tau) || 0.0);
       const gMax = Number(aStats && aStats.gridMaxAbs) || 0.0;
-      if (pct > 0.0 && gMax > 0.0 && (Number(aStats && aStats.activeMorseCount) || 0) > 0 && mcLevel > gMax * 0.992) {
+      if (pct > 0.0 && gMax > 0.0 && (Number(aStats && aStats.activeBraggInRoiCount) || 0) > 0 && mcLevel > gMax * 0.992) {
         mcLevel = gMax * 0.992;
       }
       const sig = `${decodedCacheSig}|${mcLevel.toPrecision(5)}`;
@@ -3384,42 +2574,21 @@ def get_nodal_surfaces_js() -> str:
       }
     }
 
-    function resolveGlobalAntinodeTau(pct) {
-      if (!nodalData || !nodalData.has_phases) {
-        return { pct, tau: 0.0, globalMaxAbs: 1.0 };
+    function resolveQuantileTableTau(pct, qArr, qTail, qApex, qLogTail, extraMax, allowExactApex) {
+      let globalMax = Math.max(0.0, Number(extraMax) || 0.0);
+      if (Array.isArray(qArr) && qArr.length > 0) {
+        globalMax = Math.max(globalMax, Number(qArr[qArr.length - 1]) || 0.0);
       }
-      const qArr = (Array.isArray(nodalData.detector_antinode_quantiles) && nodalData.detector_antinode_quantiles.length > 1)
-        ? nodalData.detector_antinode_quantiles
-        : (Array.isArray(nodalData.antinode_quantiles) ? nodalData.antinode_quantiles : []);
-      const qTail = (Array.isArray(nodalData.detector_antinode_tail_quantiles) && nodalData.detector_antinode_tail_quantiles.length > 1)
-        ? nodalData.detector_antinode_tail_quantiles
-        : ((Array.isArray(nodalData.antinode_tail_quantiles) && nodalData.antinode_tail_quantiles.length > 1)
-            ? nodalData.antinode_tail_quantiles
-            : null);
-      const qApex = (Array.isArray(nodalData.detector_antinode_apex_quantiles) && nodalData.detector_antinode_apex_quantiles.length > 1)
-        ? nodalData.detector_antinode_apex_quantiles
-        : ((Array.isArray(nodalData.antinode_apex_quantiles) && nodalData.antinode_apex_quantiles.length > 1)
-            ? nodalData.antinode_apex_quantiles
-            : null);
-      const qLogTail = (Array.isArray(nodalData.detector_antinode_log_tail_quantiles) && nodalData.detector_antinode_log_tail_quantiles.length > 1)
-        ? nodalData.detector_antinode_log_tail_quantiles
-        : ((Array.isArray(nodalData.antinode_log_tail_quantiles) && nodalData.antinode_log_tail_quantiles.length > 1)
-            ? nodalData.antinode_log_tail_quantiles
-            : null);
-
-      let globalMax = qArr.length > 0 ? Math.max(0.0, Number(qArr[qArr.length - 1]) || 0.0) : 0.0;
-      if (qTail) globalMax = Math.max(globalMax, Number(qTail[qTail.length - 1]) || 0.0);
-      if (qApex) globalMax = Math.max(globalMax, Number(qApex[qApex.length - 1]) || 0.0);
-      if (qLogTail) globalMax = Math.max(globalMax, Number(qLogTail[qLogTail.length - 1]) || 0.0);
-      for (let i = 0; i < detectorMorseRecords.length; i++) {
-        const av = Math.abs(Number(detectorMorseRecords[i].re_val) || 0.0);
-        if (av > globalMax) globalMax = av;
+      if (Array.isArray(qTail) && qTail.length > 0) {
+        globalMax = Math.max(globalMax, Number(qTail[qTail.length - 1]) || 0.0);
       }
-      const mList = decodedMeshes.morseList || [];
-      for (let i = 0; i < mList.length; i++) {
-        const av = Math.abs(Number(mList[i].re_val) || 0.0);
-        if (av > globalMax) globalMax = av;
+      if (Array.isArray(qApex) && qApex.length > 0) {
+        globalMax = Math.max(globalMax, Number(qApex[qApex.length - 1]) || 0.0);
       }
+      if (Array.isArray(qLogTail) && qLogTail.length > 0) {
+        globalMax = Math.max(globalMax, Number(qLogTail[qLogTail.length - 1]) || 0.0);
+      }
+      const apexCap = allowExactApex ? globalMax : globalMax * 0.9995;
 
       function interpTable(tbl, u01, capAtGlobalMax) {
         const fIdx = Math.max(0.0, Math.min(1.0, u01)) * (tbl.length - 1);
@@ -3428,96 +2597,126 @@ def get_nodal_surfaces_js() -> str:
         const frac = fIdx - i0;
         const v0 = Math.max(0.0, Number(tbl[i0]) || 0.0);
         const v1 = (capAtGlobalMax && i1 === tbl.length - 1) ? globalMax : Math.max(0.0, Number(tbl[i1]) || 0.0);
-        return Math.min(globalMax * 0.9995, v0 * (1.0 - frac) + v1 * frac);
+        return Math.min(apexCap, v0 * (1.0 - frac) + v1 * frac);
       }
 
       let tau = 0.0;
       if (pct > 0.0) {
         const tailQ = Math.max(0.0, 1.0 - pct);
         if (tailQ <= 1e-7 && globalMax > 0.0) {
-          tau = globalMax * 0.9995;
-        } else if (pct >= 0.90 && qLogTail && qLogTail.length > 1) {
+          tau = apexCap;
+        } else if (pct >= 0.90 && Array.isArray(qLogTail) && qLogTail.length > 1) {
           const kMax = qLogTail.length >= 250 ? 6.0 : 5.0;
           const qMinTbl = Math.pow(10.0, -kMax);
           if (tailQ >= qMinTbl) {
-            const kDecade = -Math.log10(tailQ); // [1.0, kMax]
+            const kDecade = -Math.log10(tailQ);
             tau = interpTable(qLogTail, (kDecade - 1.0) / (kMax - 1.0), false);
           } else {
-            const vMin = Math.min(globalMax * 0.9995, Math.max(0.0, Number(qLogTail[qLogTail.length - 1]) || 0.0));
+            const vMin = Math.min(apexCap, Math.max(0.0, Number(qLogTail[qLogTail.length - 1]) || 0.0));
             const alpha = tailQ / qMinTbl;
-            tau = vMin * alpha + (globalMax * 0.9995) * (1.0 - alpha);
+            tau = vMin * alpha + apexCap * (1.0 - alpha);
           }
         } else if (pct >= 0.99995 && globalMax > 0.0) {
-          tau = globalMax * 0.9995;
-        } else if (pct >= 0.99 && qApex && qApex.length > 1) {
+          tau = apexCap;
+        } else if (pct >= 0.99 && Array.isArray(qApex) && qApex.length > 1) {
           tau = interpTable(qApex, (pct - 0.99) / 0.01, true);
-        } else if (pct >= 0.90 && qTail && qTail.length > 1) {
+        } else if (pct >= 0.90 && Array.isArray(qTail) && qTail.length > 1) {
           tau = interpTable(qTail, (pct - 0.90) / 0.10, true);
-        } else if (qArr.length > 1) {
+        } else if (Array.isArray(qArr) && qArr.length > 1) {
           tau = interpTable(qArr, pct, true);
         } else if (globalMax > 0.0) {
-          tau = globalMax * Math.min(0.9995, pct);
+          tau = globalMax * Math.min(allowExactApex ? 1.0 : 0.9995, pct);
         }
       }
       return { pct, tau, globalMaxAbs: Math.max(globalMax, 1e-6) };
     }
 
-    function resolveDetectorMorseThreshold() {
+    function resolveBrickAntinodeTau(pct) {
+      if (!nodalData || !nodalData.has_phases) {
+        return { pct, tau: 0.0, globalMaxAbs: 1.0 };
+      }
+      const rbMax = decodedMeshes.reBrick ? (Number(decodedMeshes.reBrick.maxAbs) || 0.0) : 0.0;
+      return resolveQuantileTableTau(
+        pct,
+        nodalData.antinode_quantiles,
+        nodalData.antinode_tail_quantiles,
+        nodalData.antinode_apex_quantiles,
+        nodalData.antinode_log_tail_quantiles,
+        rbMax,
+        false
+      );
+    }
+
+    function resolveBraggAntinodeThreshold() {
       ensureDecodedMeshes();
       const rawPct = Number(deps.state && deps.state.antinodePercentile);
       const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.9995));
-      const rawSig = Number(deps.state && deps.state.morseMahalSigma);
-      const maxMahal = Math.max(0.15, Math.min(3.5, Number.isFinite(rawSig) ? rawSig : 1.0));
-      const gTh = resolveGlobalAntinodeTau(pct);
-      return { pct, tau: gTh.tau, maxMahal };
+      const metricLabel = (nodalData && nodalData.bragg_antinodes_metric_label) || "Re(F)";
+      if (!nodalData || !nodalData.has_phases || braggAntinodeRecords.length === 0) {
+        return { pct, tau: 0.0, maxAbs: 1.0, metricLabel };
+      }
+      const topRecAbs = braggAntinodeRecords[0].absVal;
+      if (pct >= 1.0) {
+        return { pct, tau: topRecAbs, maxAbs: Math.max(topRecAbs, 1e-6), metricLabel };
+      }
+      const gTh = resolveQuantileTableTau(
+        pct,
+        nodalData.bragg_antinode_quantiles,
+        nodalData.bragg_antinode_tail_quantiles,
+        nodalData.bragg_antinode_apex_quantiles,
+        nodalData.bragg_antinode_log_tail_quantiles,
+        topRecAbs,
+        true
+      );
+      return { pct, tau: Math.min(topRecAbs, gTh.tau), maxAbs: gTh.globalMaxAbs, metricLabel };
     }
 
-    function getActiveMorseMatchMap(preThresh) {
+    function getActiveBraggAntinodeMap(preThresh) {
       if (!nodalData || !nodalData.has_phases) return new Map();
       ensureDecodedMeshes();
-      const th = preThresh || resolveDetectorMorseThreshold();
-      const sig = `${dataSeq}|${th.tau.toFixed(6)}|${th.maxMahal.toFixed(4)}`;
-      if (sig === activeMorseMapCacheSig) return activeMorseMapCache;
+      const th = preThresh || resolveBraggAntinodeThreshold();
+      const sig = `${dataSeq}|${th.pct.toPrecision(8)}|${th.tau.toPrecision(9)}`;
+      if (sig === activeBraggMapCacheSig) return activeBraggMapCache;
       const mp = new Map();
-      detectorMorseMap.forEach((arr, hk) => {
-        for (let i = 0; i < arr.length; i++) {
-          const cand = arr[i];
-          if (cand.dMahal <= th.maxMahal + 1e-7 && Math.abs(cand.morse.re_val) >= th.tau - 1e-7) {
-            mp.set(hk, cand);
-            break;
-          }
-        }
-      });
-      activeMorseMapCacheSig = sig;
-      activeMorseMapCache = mp;
+      const cutoff = th.tau <= 0.0 ? 0.0 : th.tau * (1.0 - 2e-7);
+      for (let i = 0; i < braggAntinodeRecords.length; i++) {
+        const rec = braggAntinodeRecords[i];
+        if (rec.absVal < cutoff) break;
+        mp.set(rec.key, rec);
+      }
+      activeBraggMapCacheSig = sig;
+      activeBraggMapCache = mp;
       return mp;
     }
 
-    function getPeakMorseMatch(hkl, preThresh) {
+    function getPeakBraggAntinode(hkl, preThresh) {
       if (!nodalData || !nodalData.has_phases || !Array.isArray(hkl) || hkl.length !== 3) {
         return null;
       }
       ensureDecodedMeshes();
-      const arr = detectorMorseMap.get(`${hkl[0]},${hkl[1]},${hkl[2]}`);
-      if (!arr || arr.length === 0) return null;
-      const th = preThresh || resolveDetectorMorseThreshold();
-      for (let i = 0; i < arr.length; i++) {
-        const cand = arr[i];
-        if (cand.dMahal <= th.maxMahal + 1e-7 && Math.abs(cand.morse.re_val) >= th.tau - 1e-7) {
-          return cand;
-        }
+      const rec = braggAntinodeMap.get(`${hkl[0]},${hkl[1]},${hkl[2]}`);
+      if (!rec) return null;
+      const th = preThresh || resolveBraggAntinodeThreshold();
+      const cutoff = th.tau <= 0.0 ? 0.0 : th.tau * (1.0 - 2e-7);
+      return rec.absVal >= cutoff ? rec : null;
+    }
+
+    function getPeakRawBraggAntinode(hkl) {
+      if (!nodalData || !nodalData.has_phases || !Array.isArray(hkl) || hkl.length !== 3) {
+        return null;
       }
-      return null;
+      ensureDecodedMeshes();
+      return braggAntinodeMap.get(`${hkl[0]},${hkl[1]},${hkl[2]}`) || null;
     }
 
     function resolveAntinodeThreshold(liveRoi) {
       ensureDecodedMeshes();
       const rawPct = Number(deps.state && deps.state.antinodePercentile);
-      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.999));
+      const pct = Math.max(0.0, Math.min(1.0, Number.isFinite(rawPct) ? rawPct : 0.9995));
       if (!nodalData || !nodalData.has_phases) {
-        return { pct, tau: 0.0, maxAbs: 1.0, gridMaxAbs: 1.0, activeMorseCount: 0 };
+        return { pct, tau: 0.0, maxAbs: 1.0, gridMaxAbs: 1.0, activeBraggInRoiCount: 0 };
       }
-      const gTh = resolveGlobalAntinodeTau(pct);
+      const gTh = resolveBrickAntinodeTau(pct);
       const tau = gTh.tau;
       const roiKey = [
         decodedCacheSig,
@@ -3549,14 +2748,24 @@ def get_nodal_surfaces_js() -> str:
         roiMaxAbsRe = gTh.globalMaxAbs;
       }
 
-      let activeMorseCount = 0;
-      const mList = decodedMeshes.morseList || [];
-      for (let i = 0; i < mList.length; i++) {
-        const mp = mList[i].pos_g || mList[i].g_vec;
-        if (!mp || !pointInsideLiveRoi(mp, liveRoi)) continue;
-        if (Math.abs(Number(mList[i].re_val) || 0.0) >= tau - 1e-7) activeMorseCount++;
+      let activeBraggInRoiCount = 0;
+      const ub = deps.getActiveUbMatrix();
+      if (ub && braggAntinodeRecords.length > 0) {
+        const bTh = resolveBraggAntinodeThreshold();
+        const cutoff = bTh.tau <= 0.0 ? 0.0 : bTh.tau * (1.0 - 2e-7);
+        for (let i = 0; i < braggAntinodeRecords.length; i++) {
+          const rec = braggAntinodeRecords[i];
+          if (rec.absVal < cutoff) break;
+          const hk = rec.hkl;
+          const gp = [
+            ub[0][0] * hk[0] + ub[0][1] * hk[1] + ub[0][2] * hk[2],
+            ub[1][0] * hk[0] + ub[1][1] * hk[1] + ub[1][2] * hk[2],
+            ub[2][0] * hk[0] + ub[2][1] * hk[1] + ub[2][2] * hk[2],
+          ];
+          if (pointInsideLiveRoi(gp, liveRoi)) activeBraggInRoiCount++;
+        }
       }
-      return { pct, tau, maxAbs: roiMaxAbsRe, gridMaxAbs: roiGridMaxAbsRe, activeMorseCount };
+      return { pct, tau, maxAbs: roiMaxAbsRe, gridMaxAbs: roiGridMaxAbsRe, activeBraggInRoiCount };
     }
 
     function initWebGLOverlay() {
@@ -3886,15 +3095,11 @@ def get_nodal_surfaces_js() -> str:
       disposeGlMesh(glBufs.antiPos);
       disposeGlMesh(glBufs.antiNeg);
       disposeGlMesh(glBufs.vortex);
-      disposeGlMesh(glBufs.morsePos);
-      disposeGlMesh(glBufs.morseNeg);
       glBufs.re = decodedMeshes.re ? uploadGlSingleMesh(decodedMeshes.re) : null;
       glBufs.im = decodedMeshes.im ? uploadGlSingleMesh(decodedMeshes.im) : null;
       glBufs.antiPos = (decodedMeshes.antiPos && decodedMeshes.antiPos.nTris > 0) ? uploadGlSingleMesh(decodedMeshes.antiPos) : null;
       glBufs.antiNeg = (decodedMeshes.antiNeg && decodedMeshes.antiNeg.nTris > 0) ? uploadGlSingleMesh(decodedMeshes.antiNeg) : null;
       glBufs.vortex = decodedMeshes.vortex ? uploadGlVortexRibbon(decodedMeshes.vortex) : null;
-      glBufs.morsePos = decodedMeshes.morsePos ? uploadGlSingleMesh(decodedMeshes.morsePos) : null;
-      glBufs.morseNeg = decodedMeshes.morseNeg ? uploadGlSingleMesh(decodedMeshes.morseNeg) : null;
     }
 
     // Camera matrix matching projectToWulff right-handed SO(3) lab camera coupled with R_gonio
@@ -3976,14 +3181,9 @@ def get_nodal_surfaces_js() -> str:
       ensureDecodedMeshes();
       const aStats = antinodeStats || resolveAntinodeThreshold(liveRoi);
       const antinodeOn = Boolean(st.showAntinodes);
-      const morseOn = Boolean(st.showMorseCapsules);
-      const curSigma = Math.max(0.15, Math.min(3.5, Number(st.morseMahalSigma ?? 1.0) || 1.0));
       const glCtx = initWebGLOverlay();
       if (antinodeOn && decodedMeshes.reBrick) {
         ensureAntinode3DMeshes(aStats);
-      }
-      if (morseOn) {
-        ensureMorseEllipsoidSigma(curSigma);
       }
       const hasRe = st.showNodalSurfacesRe && decodedMeshes.re && decodedMeshes.re.nTris > 0;
       const hasIm = st.showNodalSurfacesIm && decodedMeshes.im && decodedMeshes.im.nTris > 0;
@@ -3993,17 +3193,13 @@ def get_nodal_surfaces_js() -> str:
       );
       const hasLegacyImAnti = antinodeOn && !decodedMeshes.reBrick && decodedMeshes.im && decodedMeshes.im.nTris > 0;
       const hasVor = st.showPhaseVortices && decodedMeshes.vortex && decodedMeshes.vortex.nSegs > 0;
-      const hasMorse = morseOn && (
-        (decodedMeshes.morsePos && decodedMeshes.morsePos.nTris > 0) ||
-        (decodedMeshes.morseNeg && decodedMeshes.morseNeg.nTris > 0)
-      );
-      if (!hasRe && !hasIm && !hasAnti3D && !hasLegacyImAnti && !hasVor && !hasMorse) return;
+      if (!hasRe && !hasIm && !hasAnti3D && !hasLegacyImAnti && !hasVor) return;
 
       const tau = aStats.tau;
       const maxAbs = aStats.maxAbs;
       const surfAlpha = Math.max(0.12, Math.min(0.92, Number(st.nodalSurfaceAlpha) || 0.56));
       const camP = compute3DCamParams(center, invScale);
-      if (glCtx && glProg && (glBufs.re || glBufs.im || glBufs.antiPos || glBufs.antiNeg || glBufs.vortex || glBufs.morsePos || glBufs.morseNeg)) {
+      if (glCtx && glProg && (glBufs.re || glBufs.im || glBufs.antiPos || glBufs.antiNeg || glBufs.vortex)) {
         const tw = Math.max(1, Math.round(w * dpr));
         const th = Math.max(1, Math.round(h * dpr));
         if (glCanvas.width !== tw || glCanvas.height !== th) {
@@ -4105,9 +3301,8 @@ def get_nodal_surfaces_js() -> str:
           if (glProg.aScalar >= 0) glCtx.disableVertexAttribArray(glProg.aScalar);
         }
 
-        // Clear surface depth buffer so translucent Re=0 / Im=0 sheets never occlude 1D vortices or 3D Morse capsules,
-        // while keeping hardware depth testing active between vortex filaments and 3D Morse capsules!
-        const needForegroundClear = (hasVor && glVortexProg && glBufs.vortex) || (hasMorse && (glBufs.morsePos || glBufs.morseNeg));
+        // Clear surface depth buffer so translucent Re=0 / Im=0 sheets never occlude 1D vortices
+        const needForegroundClear = hasVor && glVortexProg && glBufs.vortex;
         if (needForegroundClear) {
           glCtx.depthMask(true);
           glCtx.clear(glCtx.DEPTH_BUFFER_BIT);
@@ -4148,17 +3343,6 @@ def get_nodal_surfaces_js() -> str:
           glCtx.disableVertexAttribArray(glVortexProg.aPos0);
           glCtx.disableVertexAttribArray(glVortexProg.aPos1);
           glCtx.disableVertexAttribArray(glVortexProg.aSide);
-        }
-
-        if (hasMorse && (glBufs.morsePos || glBufs.morseNeg)) {
-          bindProgCommonUniforms();
-          if (glBufs.morsePos) drawPass(glBufs.morsePos, [1.00, 0.76, 0.16, 0.62], glCtx.FRONT, false, 2.0);
-          if (glBufs.morseNeg) drawPass(glBufs.morseNeg, [0.85, 0.42, 1.00, 0.62], glCtx.FRONT, false, 2.0);
-          if (glBufs.morsePos) drawPass(glBufs.morsePos, [1.00, 0.76, 0.16, 0.90], glCtx.BACK, true, 2.0);
-          if (glBufs.morseNeg) drawPass(glBufs.morseNeg, [0.85, 0.42, 1.00, 0.90], glCtx.BACK, true, 2.0);
-          glCtx.disableVertexAttribArray(glProg.aPos);
-          glCtx.disableVertexAttribArray(glProg.aNorm);
-          if (glProg.aScalar >= 0) glCtx.disableVertexAttribArray(glProg.aScalar);
         }
 
         glCtx.depthMask(true);
@@ -4229,40 +3413,6 @@ def get_nodal_surfaces_js() -> str:
           }
         }
       }
-      if (hasMorse) {
-        const mList = decodedMeshes.morseList || [];
-        for (let mi = 0; mi < mList.length; mi++) {
-          const mc = mList[mi];
-          const reVal = Number(mc.re_val) || 0.0;
-          if (Math.abs(reVal) < tau) continue;
-          const pos = mc.pos_g || mc.g_vec;
-          if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
-          const pM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom);
-          if (!pM[4]) continue;
-          const tri = resolveMorseTriaxialG(mc);
-          const axes3 = [
-            [curSigma * tri.s0 * tri.v0[0], curSigma * tri.s0 * tri.v0[1], curSigma * tri.s0 * tri.v0[2]],
-            [curSigma * tri.s1 * tri.v1[0], curSigma * tri.s1 * tri.v1[1], curSigma * tri.s1 * tri.v1[2]],
-            [curSigma * tri.s2 * tri.v2[0], curSigma * tri.s2 * tri.v2[1], curSigma * tri.s2 * tri.v2[2]],
-          ];
-          let sxx = 0.0, sxy = 0.0, syy = 0.0;
-          for (let k = 0; k < 3; k++) {
-            const ak = axes3[k];
-            const pK = projectPoint3D([pos[0] + ak[0], pos[1] + ak[1], pos[2] + ak[2]], Rtot, center, invScale, cx, cy, Rpx, zoom);
-            const jx = pK[0] - pM[0];
-            const jy = pK[1] - pM[1];
-            sxx += jx * jx;
-            sxy += jx * jy;
-            syy += jy * jy;
-          }
-          const halfTr = 0.5 * (sxx + syy);
-          const disc = Math.hypot(0.5 * (sxx - syy), sxy);
-          const rMaj = Math.max(3.0, Math.min(48.0, Math.sqrt(Math.max(0.0, halfTr + disc))));
-          const rMin = Math.max(2.4, Math.min(rMaj, Math.sqrt(Math.max(0.0, halfTr - disc))));
-          const theta = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
-          fgItems.push({ kind: "ellipsoid", z: pM[2], cx: pM[0], cy: pM[1], rMaj, rMin, theta, isPos: reVal >= 0.0 });
-        }
-      }
       items.sort((a, b) => a.z - b.z);
       fgItems.sort((a, b) => a.z - b.z);
       ctx.save();
@@ -4279,23 +3429,15 @@ def get_nodal_surfaces_js() -> str:
       }
       for (let i = 0; i < fgItems.length; i++) {
         const it = fgItems[i];
-        if (it.kind === "seg") {
-          ctx.beginPath();
-          ctx.moveTo(it.p0[0], it.p0[1]);
-          ctx.lineTo(it.p1[0], it.p1[1]);
-          ctx.strokeStyle = "rgba(7, 9, 19, 0.88)";
-          ctx.lineWidth = isExp ? 4.4 : 3.4;
-          ctx.stroke();
-          ctx.strokeStyle = "#fde047";
-          ctx.lineWidth = isExp ? 2.4 : 1.8;
-          ctx.stroke();
-        } else {
-          ctx.beginPath();
-          traceEllipsePath(ctx, it.cx, it.cy, it.rMaj, it.rMin, it.theta);
-          ctx.closePath();
-          ctx.fillStyle = it.isPos ? "rgba(245, 158, 11, 0.28)" : "rgba(192, 132, 252, 0.28)";
-          ctx.fill();
-        }
+        ctx.beginPath();
+        ctx.moveTo(it.p0[0], it.p0[1]);
+        ctx.lineTo(it.p1[0], it.p1[1]);
+        ctx.strokeStyle = "rgba(7, 9, 19, 0.88)";
+        ctx.lineWidth = isExp ? 4.4 : 3.4;
+        ctx.stroke();
+        ctx.strokeStyle = "#fde047";
+        ctx.lineWidth = isExp ? 2.4 : 1.8;
+        ctx.stroke();
       }
       ctx.restore();
     }
@@ -4367,8 +3509,6 @@ def get_nodal_surfaces_js() -> str:
       const selRef = st.selectedPeakObj ? `${st.selectedPeakObj.id}:${(st.selectedPeakObj.hkl || []).join(",")}` : String(st.selectedPeakId);
       const zonesKey = st.showZoneArcs ? `${st.selectedZoneId || ""}:${Array.from(st.activeZones || []).join(",")}` : "off";
       const mtzOverlaySig = typeof deps.getMtzOverlaySig === "function" ? deps.getMtzOverlaySig() : "";
-      const hovMorsePos = hoveredMorseObj ? (hoveredMorseObj.pos_g || hoveredMorseObj.g_vec) : null;
-      const hovMorseKey = Array.isArray(hovMorsePos) ? hovMorsePos.join(",") : "";
       const sig = [
         targetW, targetH,
         (st.wulffYawDeg || 0).toFixed(3),
@@ -4386,18 +3526,11 @@ def get_nodal_surfaces_js() -> str:
         st.showNodalSurfacesIm ? 1 : 0,
         st.showPhaseVortices ? 1 : 0,
         st.showAntinodes ? 1 : 0,
-        st.showMorseCapsules ? 1 : 0,
-        Number(st.antinodePercentile ?? 0.999).toFixed(6),
-        Number(st.morseMahalSigma ?? 1.0).toFixed(3),
-        hovMorseKey,
+        Number(st.antinodePercentile ?? 0.9995).toFixed(6),
         roiRingHovered ? 1 : 0,
         roiResizeHoverArmed ? 1 : 0,
         roiResizeSelected ? 1 : 0,
         roiResizeDragging ? 1 : 0,
-        morseRingHovered ? 1 : 0,
-        morseResizeHoverArmed ? 1 : 0,
-        morseResizeSelected ? 1 : 0,
-        morseResizeDragging ? 1 : 0,
         (st.nodalSurfaceAlpha || 0.56).toFixed(2),
         liveRoi.mode,
         liveRoi.radiusG.toFixed(5),
@@ -4787,22 +3920,28 @@ def get_nodal_surfaces_js() -> str:
       //    reflections draw on top so depth occlusion feels natural throughout the resolution sphere.
       const antinodeStats = (nodalData && nodalData.has_phases)
         ? resolveAntinodeThreshold(liveRoi)
-        : { pct: 0.9625, tau: 0.0, maxAbs: 1.0, activeMorseCount: 0 };
-      const morseThresh3D = (nodalData && nodalData.has_phases && st.showMorseCapsules)
-        ? resolveDetectorMorseThreshold()
+        : { pct: 0.9995, tau: 0.0, maxAbs: 1.0, braggTau: 0.0, braggMaxAbs: 1.0, metricLabel: "Re(F)", activeBraggCount: 0 };
+      const antiThresh3D = (nodalData && nodalData.has_phases && st.showAntinodes)
+        ? resolveBraggAntinodeThreshold()
         : null;
-      const activeMorseMap3D = morseThresh3D ? getActiveMorseMatchMap(morseThresh3D) : null;
-      const hasActiveMorse3D = Boolean(activeMorseMap3D && activeMorseMap3D.size > 0);
+      const activeAntiMap3D = antiThresh3D ? getActiveBraggAntinodeMap(antiThresh3D) : null;
+      const hasActiveAnti3D = Boolean(activeAntiMap3D && activeAntiMap3D.size > 0);
 
-      lastMorse3DSummary = { total: 0, inView: 0, byKey: {} };
-      const morseInViewByLookupKey = new Map();
-      const isInViewFn = typeof deps.isMorsePeakInView3D === "function" ? deps.isMorsePeakInView3D : null;
-      const evalMorseInView = (gx, gy, gz, hkKey, isFriedel) => {
+      lastAntinode3DSummary = {
+        total: 0,
+        inView: 0,
+        byKey: {},
+        tau: antiThresh3D ? antiThresh3D.tau : 0.0,
+        metricLabel: antiThresh3D ? antiThresh3D.metricLabel : (antinodeStats.metricLabel || "Re(F)"),
+      };
+      const antiInViewByLookupKey = new Map();
+      const isInViewFn = typeof deps.isAntinodePeakInView3D === "function" ? deps.isAntinodePeakInView3D : null;
+      const evalAntiInView = (gx, gy, gz, hkKey, isFriedel) => {
         const lk = `${isFriedel ? "-" : "+"}:${hkKey}`;
-        const cached = morseInViewByLookupKey.get(lk);
+        const cached = antiInViewByLookupKey.get(lk);
         if (cached !== undefined) return cached;
         const inV = Boolean(isInViewFn ? isInViewFn([gx, gy, gz], hkKey, isFriedel) : false);
-        morseInViewByLookupKey.set(lk, inV);
+        antiInViewByLookupKey.set(lk, inV);
         return inV;
       };
 
@@ -4813,7 +3952,7 @@ def get_nodal_surfaces_js() -> str:
         const showOrdinaryPeaks = st.showBraggPeaks !== false;
         const drawList = [];
         const emittedPeakSet = new Set();
-        const emittedMorseKeys = new Set();
+        const emittedAntiKeys = new Set();
         const lookupFn = typeof deps.getPeakByHklKey === "function" ? deps.getPeakByHklKey : null;
         let fallbackByHkl = null;
         const getPeakForKey = (hk) => {
@@ -4831,13 +3970,13 @@ def get_nodal_surfaces_js() -> str:
           return fallbackByHkl.get(hk) || null;
         };
 
-        // Record active Morse summary over reflections valid in the active resolution/wavelength pool
-        if (hasActiveMorse3D) {
-          activeMorseMap3D.forEach((mHit, hk) => {
+        // Record active Bragg antinode summary over reflections valid in the active resolution/wavelength pool
+        if (hasActiveAnti3D) {
+          activeAntiMap3D.forEach((aHit, hk) => {
             let p = getPeakForKey(hk);
             let isFr = false;
-            if (!p && st.showWulffFriedel && mHit.friedelKey) {
-              p = getPeakForKey(mHit.friedelKey);
+            if (!p && st.showWulffFriedel && aHit.friedelKey) {
+              p = getPeakForKey(aHit.friedelKey);
               isFr = Boolean(p);
             }
             if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
@@ -4845,10 +3984,10 @@ def get_nodal_surfaces_js() -> str:
             const gx = sgn * (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
             const gy = sgn * (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
             const gz = sgn * (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
-            const inV = evalMorseInView(gx, gy, gz, hk, isFr);
-            lastMorse3DSummary.total += 1;
-            if (inV) lastMorse3DSummary.inView += 1;
-            lastMorse3DSummary.byKey[hk] = inV;
+            const inV = evalAntiInView(gx, gy, gz, hk, isFr);
+            lastAntinode3DSummary.total += 1;
+            if (inV) lastAntinode3DSummary.inView += 1;
+            lastAntinode3DSummary.byKey[hk] = inV;
           });
         }
 
@@ -4886,7 +4025,7 @@ def get_nodal_surfaces_js() -> str:
           1e-9,
           Math.max(1e-5, liveRoi ? liveRoi.meanGStar : computeMeanGStarFromUb(ub)) * invScale * projScale * camKD
         );
-        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, mHit, hkKey, shellStride = 0, mustKeep = true) => {
+        const tryPushSpot = (p, gx, gy, gz, isFocus, isFriedel, inRoi, aHit, hkKey, shellStride = 0, mustKeep = true) => {
           const dx = (gx - c0) * invScale;
           const dy = (gy - c1) * invScale;
           const dz = (gz - c2) * invScale;
@@ -4913,7 +4052,7 @@ def get_nodal_surfaces_js() -> str:
           const sy = cy - py * ps;
           if (sy < -20 || sy > h + 20) return false;
           if (!Number.isFinite(sx) || !Number.isFinite(sy)) return false;
-          const morseInView = mHit ? evalMorseInView(gx, gy, gz, hkKey, isFriedel) : false;
+          const antiInView = aHit ? evalAntiInView(gx, gy, gz, hkKey, isFriedel) : false;
           drawList.push({
             p,
             x: sx,
@@ -4924,8 +4063,8 @@ def get_nodal_surfaces_js() -> str:
             isFocus,
             isFriedel,
             inRoi,
-            mHit,
-            morseInView,
+            aHit,
+            antiInView,
           });
           return true;
         };
@@ -4955,18 +4094,18 @@ def get_nodal_surfaces_js() -> str:
             const p = peaks[idx];
             if (!p || emittedPeakSet.has(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
             const hk = p._hklKey || `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`;
-            const mHit = hasActiveMorse3D ? (activeMorseMap3D.get(hk) || null) : null;
+            const aHit = hasActiveAnti3D ? (activeAntiMap3D.get(hk) || null) : null;
             const isFocus = deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj);
-            const mustKeep = Boolean(mHit || isFocus);
+            const mustKeep = Boolean(aHit || isFocus);
 
             const gx = hasLatticeLod ? lodInfo.gx[idx] : (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
             const gy = hasLatticeLod ? lodInfo.gy[idx] : (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
             const gz = hasLatticeLod ? lodInfo.gz[idx] : (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
             const inRoi = isInsideRoiFast(gx, gy, gz);
             let emittedDirect = false;
-            if (tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, mHit, hk, shellStride, mustKeep)) {
+            if (tryPushSpot(p, gx, gy, gz, isFocus, false, inRoi, aHit, hk, shellStride, mustKeep)) {
               emittedDirect = true;
-              if (mHit) emittedMorseKeys.add(hk);
+              if (aHit) emittedAntiKeys.add(hk);
             }
 
             if (st.showWulffFriedel) {
@@ -4976,9 +4115,9 @@ def get_nodal_surfaces_js() -> str:
               if (mIdx < 0) {
                 const inRoiF = isInsideRoiFast(-gx, -gy, -gz);
                 const fKey = p._friedelKey || `${-p.hkl[0]},${-p.hkl[1]},${-p.hkl[2]}`;
-                const mHitF = hasActiveMorse3D ? (activeMorseMap3D.get(fKey) || null) : null;
-                if (tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, mHitF, fKey, shellStride, Boolean(mHitF))) {
-                  if (mHitF) emittedMorseKeys.add(fKey);
+                const aHitF = hasActiveAnti3D ? (activeAntiMap3D.get(fKey) || null) : null;
+                if (tryPushSpot(p, -gx, -gy, -gz, false, true, inRoiF, aHitF, fKey, shellStride, Boolean(aHitF))) {
+                  if (aHitF) emittedAntiKeys.add(fKey);
                 }
               }
             }
@@ -5024,12 +4163,12 @@ def get_nodal_surfaces_js() -> str:
                 if (matchP && !emittedPeakSet.has(matchP)) {
                   emittedPeakSet.add(matchP);
                   const hk = matchP._hklKey || `${matchP.hkl[0]},${matchP.hkl[1]},${matchP.hkl[2]}`;
-                  const mHit = hasActiveMorse3D ? (activeMorseMap3D.get(hk) || null) : null;
-                  if (mHit) emittedMorseKeys.add(hk);
+                  const aHit = hasActiveAnti3D ? (activeAntiMap3D.get(hk) || null) : null;
+                  if (aHit) emittedAntiKeys.add(hk);
                   const gx = ub[0][0] * matchP.hkl[0] + ub[0][1] * matchP.hkl[1] + ub[0][2] * matchP.hkl[2];
                   const gy = ub[1][0] * matchP.hkl[0] + ub[1][1] * matchP.hkl[1] + ub[1][2] * matchP.hkl[2];
                   const gz = ub[2][0] * matchP.hkl[0] + ub[2][1] * matchP.hkl[1] + ub[2][2] * matchP.hkl[2];
-                  tryPushSpot(matchP, gx, gy, gz, true, false, isInsideRoiFast(gx, gy, gz), mHit, hk, 0.0, true);
+                  tryPushSpot(matchP, gx, gy, gz, true, false, isInsideRoiFast(gx, gy, gz), aHit, hk, 0.0, true);
                 }
               }
             }
@@ -5040,25 +4179,25 @@ def get_nodal_surfaces_js() -> str:
           }
         }
 
-        // O(|activeMorse|) inclusion for any active Morse peaks in the valid pool not yet emitted
-        // (covers both Peaks-OFF mode and high-rank Morse peaks when zoomed far out)
-        if (hasActiveMorse3D) {
-          activeMorseMap3D.forEach((mHit, hk) => {
-            if (emittedMorseKeys.has(hk)) return;
+        // O(|activeAntinode|) inclusion for any active top-percentile Bragg antinode peaks not yet emitted
+        // (covers both Peaks-OFF mode and high-rank antinode reflections when zoomed far out)
+        if (hasActiveAnti3D) {
+          activeAntiMap3D.forEach((aHit, hk) => {
+            if (emittedAntiKeys.has(hk)) return;
             let p = getPeakForKey(hk);
             let isFriedel = false;
-            if (!p && st.showWulffFriedel && mHit.friedelKey) {
-              p = getPeakForKey(mHit.friedelKey);
+            if (!p && st.showWulffFriedel && aHit.friedelKey) {
+              p = getPeakForKey(aHit.friedelKey);
               isFriedel = Boolean(p);
             }
             if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) return;
-            emittedMorseKeys.add(hk);
+            emittedAntiKeys.add(hk);
             const sgn = isFriedel ? -1.0 : 1.0;
             const gx = sgn * (ub[0][0] * p.hkl[0] + ub[0][1] * p.hkl[1] + ub[0][2] * p.hkl[2]);
             const gy = sgn * (ub[1][0] * p.hkl[0] + ub[1][1] * p.hkl[1] + ub[1][2] * p.hkl[2]);
             const gz = sgn * (ub[2][0] * p.hkl[0] + ub[2][1] * p.hkl[1] + ub[2][2] * p.hkl[2]);
             const isFocus = !isFriedel && (deps.isSameReflection(p, st.selectedPeakObj) || deps.isSameReflection(p, st.hoveredPeakObj));
-            tryPushSpot(p, gx, gy, gz, isFocus, isFriedel, isInsideRoiFast(gx, gy, gz), mHit, hk);
+            tryPushSpot(p, gx, gy, gz, isFocus, isFriedel, isInsideRoiFast(gx, gy, gz), aHit, hk);
           });
         }
 
@@ -5072,7 +4211,7 @@ def get_nodal_surfaces_js() -> str:
             const rad = it.isFocus ? rBase + 2.4 : rBase;
             screenPeakHits3D.push({ peak: it.p, x: it.x, y: it.y, r: Math.max(6.5, rad + 3.5), z: it.z });
           }
-          if (it.z < -0.20 && !it.isFocus && !it.mHit && !it.inRoi) {
+          if (it.z < -0.20 && !it.isFocus && !it.aHit && !it.inRoi) {
             backSpotList.push(it);
           } else {
             frontSpotList.push(it);
@@ -5087,58 +4226,37 @@ def get_nodal_surfaces_js() -> str:
         ctx.save();
         for (let i = 0; i < spotBatch.length; i++) {
           const it = spotBatch[i];
-          const mHit = it.mHit;
-          const mInView = Boolean(mHit && it.morseInView);
-          const outOfHorn = it.p && it.p._inEwaldHorn === false && !mHit;
-          const fade = (it.isFocus || mHit) ? 1.0 : (it.lodFade ?? 1.0);
+          const aHit = it.aHit;
+          const aInView = Boolean(aHit && it.antiInView);
+          const outOfHorn = it.p && it.p._inEwaldHorn === false && !aHit;
+          const fade = (it.isFocus || aHit) ? 1.0 : (it.lodFade ?? 1.0);
           const rBase = (isExp ? 3.5 : 2.7) * zoomDotScale * Math.max(0.58, Math.min(1.55, it.sc));
           const rawRad = it.isFocus
             ? rBase + 2.4
-            : (mInView
+            : (aInView
                 ? rBase * 1.32
-                : (mHit ? rBase * 1.06 : (it.isFriedel ? rBase * 0.78 : (outOfHorn ? rBase * 0.76 : rBase))));
+                : (aHit ? rBase * 1.08 : (it.isFriedel ? rBase * 0.78 : (outOfHorn ? rBase * 0.76 : rBase))));
           const rad = fade < 0.999 ? rawRad * (0.42 + 0.58 * fade) : rawRad;
-          const isPosRe = mHit ? (mHit.morse.re_val >= 0.0) : true;
-          // Morse peaks currently on detector panels highlight directly by color:
-          // bright yellow (#fde047) for Re >= 0, bright purple (#e879f9) for Re < 0 (no 45° square, no green circle).
-          const col = mInView
+          const isPosRe = aHit ? (aHit.score >= 0.0) : true;
+          // Top-percentile antinode Bragg reflections currently on detector panels highlight directly by color:
+          // bright yellow (#fde047) for Re >= 0, bright purple (#e879f9) for Re < 0.
+          const col = aInView
             ? (isPosRe ? "#fde047" : "#e879f9")
             : deps.getWulffPeakColor(it.p);
-          if (mHit) {
-            const ringCol = mInView
+          if (aHit) {
+            const ringCol = aInView
               ? (isPosRe ? "#fef08a" : "#f0abfc")
-              : (isPosRe ? "#b45309" : "#7c3aed");
-            // 3D tether from true Morse extremum G* to matched Bragg reflection G_hkl
-            if (Array.isArray(mHit.morse.hkl_cont) && mHit.morse.hkl_cont.length === 3) {
-              const hc = mHit.morse.hkl_cont;
-              const gsx = ub[0][0] * hc[0] + ub[0][1] * hc[1] + ub[0][2] * hc[2];
-              const gsy = ub[1][0] * hc[0] + ub[1][1] * hc[1] + ub[1][2] * hc[2];
-              const gsz = ub[2][0] * hc[0] + ub[2][1] * hc[1] + ub[2][2] * hc[2];
-              const prStar = projectPoint3D([gsx, gsy, gsz], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-              if (prStar[4] && Math.hypot(prStar[0] - it.x, prStar[1] - it.y) >= 1.5) {
-                ctx.beginPath();
-                ctx.moveTo(prStar[0], prStar[1]);
-                ctx.lineTo(it.x, it.y);
-                ctx.globalAlpha = mInView ? 0.96 : 0.78;
-                ctx.strokeStyle = "rgba(7, 9, 19, 0.88)";
-                ctx.lineWidth = isExp ? 2.6 : 2.1;
-                ctx.stroke();
-                ctx.strokeStyle = mInView ? col : "#00e5ff";
-                ctx.lineWidth = isExp ? 1.35 : 1.05;
-                ctx.stroke();
-              }
-            }
-
+              : (isPosRe ? "#f59e0b" : "#c084fc");
             ctx.beginPath();
-            ctx.arc(it.x, it.y, rad + (mInView ? 1.8 : 1.9), 0, Math.PI * 2);
+            ctx.arc(it.x, it.y, rad + (aInView ? 1.85 : 1.9), 0, Math.PI * 2);
             ctx.strokeStyle = ringCol;
-            ctx.globalAlpha = mInView ? 0.98 : 0.76;
-            ctx.lineWidth = isExp ? (mInView ? 1.8 : 1.35) : (mInView ? 1.45 : 1.1);
+            ctx.globalAlpha = aInView ? 0.98 : 0.84;
+            ctx.lineWidth = isExp ? (aInView ? 1.85 : 1.45) : (aInView ? 1.5 : 1.15);
             ctx.stroke();
           }
           const depth01 = Math.max(0.0, Math.min(1.0, 0.5 + 0.5 * (it.z / camParams.zSpan)));
-          const baseAlpha = mHit
-            ? (mInView ? 1.0 : 0.84)
+          const baseAlpha = aHit
+            ? (aInView ? 1.0 : 0.86)
             : (it.inRoi ? 0.90 : (0.50 + 0.34 * depth01));
           const normalAlpha = outOfHorn ? baseAlpha * 0.28 : baseAlpha;
           ctx.beginPath();
@@ -5146,11 +4264,11 @@ def get_nodal_surfaces_js() -> str:
           ctx.fillStyle = col;
           ctx.globalAlpha = (it.isFocus ? 1.0 : (it.isFriedel ? 0.36 * normalAlpha : normalAlpha)) * fade;
           ctx.fill();
-          if (it.isFocus || mHit || (!outOfHorn && st.goniometerLocked === false) || drawOutlineOnNormalSpots) {
-            ctx.lineWidth = it.isFocus ? 1.8 : (mInView ? 1.1 : (outOfHorn ? 0.55 : 0.75));
+          if (it.isFocus || aHit || (!outOfHorn && st.goniometerLocked === false) || drawOutlineOnNormalSpots) {
+            ctx.lineWidth = it.isFocus ? 1.8 : (aInView ? 1.1 : (outOfHorn ? 0.55 : 0.75));
             ctx.strokeStyle = it.isFocus
               ? "#ffffff"
-              : (!outOfHorn && st.goniometerLocked === false && !mHit ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.85)");
+              : (!outOfHorn && st.goniometerLocked === false && !aHit ? "rgba(254, 240, 138, 0.85)" : "rgba(7, 9, 19, 0.85)");
             ctx.stroke();
           }
           if (it.isFocus && Array.isArray(it.p.hkl)) {
@@ -5170,113 +4288,8 @@ def get_nodal_surfaces_js() -> str:
       // 3a. Background Bragg reflections behind the ROI
       renderSpotBatch(backSpotList);
 
-      // 3b. Depth-buffered Two-color 2D Nodal Surfaces (Re=0 Cyan & Im=0 Coral / Antinodes) + 1D Vortices + 3D Morse Ellipsoids
+      // 3b. Depth-buffered Two-color 2D Nodal Surfaces (Re=0 Cyan & Im=0 Coral / Antinodes) + 1D Vortices
       renderSurfacesAndVortices3D(ctx, w, h, dpr, Rtot, center, invScale, Rpx, zoom, liveRoi, isExp, antinodeStats);
-
-      // Record screen-space 3D Morse ellipsoid silhouettes, draw constant-thickness dashed/solid boundary, & hover callout
-      screenMorseHits3D = [];
-      const morseResizingNow3D = Boolean(morseResizeSelected || morseResizeHoverArmed || morseResizeDragging);
-      if (nodalData && nodalData.has_phases && st.showMorseCapsules && decodedMeshes.morseList) {
-        const mList = decodedMeshes.morseList;
-        const hitSig = Math.max(0.15, Math.min(3.5, Number(st.morseMahalSigma ?? 1.0) || 1.0));
-        for (let mi = 0; mi < mList.length; mi++) {
-          const mc = mList[mi];
-          const reVal = Number(mc.re_val) || 0.0;
-          if (Math.abs(reVal) < antinodeStats.tau - 1e-7) continue;
-          const pos = mc.pos_g || mc.g_vec;
-          if (!pos || !pointInsideLiveRoi(pos, liveRoi)) continue;
-          const prM = projectPoint3D(pos, Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-          if (!prM[4]) continue;
-          const tri = resolveMorseTriaxialG(mc);
-          let sxx = 0.0, sxy = 0.0, syy = 0.0;
-          const axes3 = [
-            [hitSig * tri.s0 * tri.v0[0], hitSig * tri.s0 * tri.v0[1], hitSig * tri.s0 * tri.v0[2]],
-            [hitSig * tri.s1 * tri.v1[0], hitSig * tri.s1 * tri.v1[1], hitSig * tri.s1 * tri.v1[2]],
-            [hitSig * tri.s2 * tri.v2[0], hitSig * tri.s2 * tri.v2[1], hitSig * tri.s2 * tri.v2[2]],
-          ];
-          for (let k = 0; k < 3; k++) {
-            const ak = axes3[k];
-            const pK = projectPoint3D([pos[0] + ak[0], pos[1] + ak[1], pos[2] + ak[2]], Rtot, center, invScale, cx, cy, Rpx, zoom, camParams.camDist);
-            const jx = pK[0] - prM[0];
-            const jy = pK[1] - prM[1];
-            sxx += jx * jx;
-            sxy += jx * jy;
-            syy += jy * jy;
-          }
-          const halfTr = 0.5 * (sxx + syy);
-          const disc = Math.hypot(0.5 * (sxx - syy), sxy);
-          const rawMaj = Math.sqrt(Math.max(0.0, halfTr + disc));
-          const rawMin = Math.sqrt(Math.max(0.0, halfTr - disc));
-          const rMaj1 = Math.max(4.5, rawMaj / hitSig);
-          const rMin1 = Math.max(3.6, Math.min(rMaj1, rawMin / hitSig));
-          const rMaj = Math.max(2.2, Math.min(96.0, rMaj1 * hitSig));
-          const rMin = Math.max(1.8, Math.min(rMaj, rMin1 * hitSig));
-          const theta = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
-          screenMorseHits3D.push({
-            morse: mc,
-            x: prM[0],
-            y: prM[1],
-            cx: prM[0],
-            cy: prM[1],
-            rMaj,
-            rMin,
-            theta,
-            cTh: Math.cos(theta),
-            sTh: Math.sin(theta),
-            r: Math.max(10.0, rMaj + 6.5),
-            z: prM[2],
-            isPos: reVal >= 0.0,
-          });
-        }
-        screenMorseHits3D.sort((a, b) => a.z - b.z);
-        if (screenMorseHits3D.length > 0) {
-          ctx.save();
-          for (let mi = 0; mi < screenMorseHits3D.length; mi++) {
-            const mh = screenMorseHits3D[mi];
-            ctx.beginPath();
-            traceEllipsePath(ctx, mh.cx, mh.cy, mh.rMaj, mh.rMin, mh.theta);
-            ctx.closePath();
-            ctx.setLineDash([]);
-            ctx.strokeStyle = morseResizingNow3D ? "rgba(7, 9, 19, 0.94)" : "rgba(7, 9, 19, 0.80)";
-            ctx.lineWidth = morseResizingNow3D ? 4.2 : 3.0;
-            ctx.stroke();
-
-            ctx.beginPath();
-            traceEllipsePath(ctx, mh.cx, mh.cy, mh.rMaj, mh.rMin, mh.theta);
-            ctx.closePath();
-            if (morseResizingNow3D) {
-              ctx.setLineDash([]);
-              ctx.strokeStyle = mh.isPos ? "#fde047" : "#f0abfc";
-              ctx.lineWidth = 2.5;
-            } else {
-              ctx.setLineDash([5, 3.5]);
-              ctx.strokeStyle = mh.isPos ? "rgba(245, 158, 11, 0.92)" : "rgba(192, 132, 252, 0.92)";
-              ctx.lineWidth = 1.75;
-            }
-            ctx.stroke();
-          }
-          ctx.setLineDash([]);
-          if (morseResizingNow3D) {
-            const topM = screenMorseHits3D[screenMorseHits3D.length - 1];
-            const sigLbl = `Morse dM ≤ ${hitSig.toFixed(2).replace(/0$/, "")}σ`;
-            ctx.font = isExp ? "bold 9.5px monospace" : "bold 8px monospace";
-            const bw = ctx.measureText(sigLbl).width + 10;
-            const bx = Math.min(w - bw - 6, Math.max(6, topM.cx + topM.rMaj + 6));
-            const by = Math.max(16, Math.min(h - 8, topM.cy - 4));
-            ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
-            ctx.strokeStyle = "#fde047";
-            ctx.lineWidth = 1.1;
-            ctx.beginPath();
-            if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 10, bw, 14, 3);
-            else ctx.rect(bx, by - 10, bw, 14);
-            ctx.fill();
-            ctx.stroke();
-            ctx.fillStyle = "#fde047";
-            ctx.fillText(sigLbl, bx + 5, by);
-          }
-          ctx.restore();
-        }
-      }
 
       // 4. Reciprocal lattice basis axes {a*, b*, c*} through origin
       if (ub) {
@@ -5331,57 +4344,19 @@ def get_nodal_surfaces_js() -> str:
                 : (pVal >= 98.999
                     ? pVal.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")
                     : pVal.toFixed(1).replace(/0+$/, "").replace(/\.$/, "")));
+          const inViewNote = lastAntinode3DSummary.total > 0
+            ? ` • ${lastAntinode3DSummary.inView}/${lastAntinode3DSummary.total} in view`
+            : "";
+          const mLbl = lastAntinode3DSummary.metricLabel || antinodeStats.metricLabel || `Re[${fLbl}]`;
           pills.push({
-            txt: `3D Antinodes |Re[${fLbl}]|≥P${pctTxt}`,
-            col: "#f59e0b",
+            txt: `Antinodes |${mLbl}|≥P${pctTxt}${inViewNote}`,
+            col: lastAntinode3DSummary.inView > 0 ? "#fde047" : "#f59e0b",
           });
         }
         if (st.showPhaseVortices) pills.push({ txt: `1D Vortices (${nVor} in ROI)`, col: "#fde047" });
-        if (st.showMorseCapsules) {
-          const mahalTxt = Number(st.morseMahalSigma ?? 1.0).toFixed(2).replace(/0$/, "");
-          const inViewNote = lastMorse3DSummary.total > 0
-            ? ` • ${lastMorse3DSummary.inView}/${lastMorse3DSummary.total} in view`
-            : "";
-          pills.push({
-            txt: `Morse ∇Re=0 (${antinodeStats.activeMorseCount} ellipsoids • dM≤${mahalTxt}σ${inViewNote})`,
-            col: lastMorse3DSummary.inView > 0 ? "#fde047" : "#e879f9",
-          });
-        }
         if (brickFetchInProgress) pills.push({ txt: "Streaming 3D brick…", col: "#94a3b8" });
       } else {
         pills.push({ txt: "3D Reciprocal Lattice (load phased .mtz for Re/Im surfaces & vortices)", col: "#94a3b8" });
-      }
-
-      const hovPos3D = hoveredMorseObj ? (hoveredMorseObj.pos_g || hoveredMorseObj.g_vec) : null;
-      if (hoveredMorseObj && st.showMorseCapsules && Array.isArray(hovPos3D)) {
-        const prH = projectPoint3D(hovPos3D, Rtot, center, invScale, cx, cy, Rpx, zoom);
-        if (prH[4]) {
-          const reV = Number(hoveredMorseObj.re_val) || 0.0;
-          const nh = hoveredMorseObj.nearest_hkl || [0, 0, 0];
-          const sgnStr = reV >= 0 ? "+" : "";
-          const callout = `∇Re=0 (${sgnStr}${reV.toPrecision(3)}) • near (${nh.join(",")})`;
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(prH[0], prH[1], isExp ? 9.5 : 7.5, 0, Math.PI * 2);
-          ctx.strokeStyle = "#ffffff";
-          ctx.lineWidth = 1.8;
-          ctx.stroke();
-          ctx.font = isExp ? "bold 10px monospace" : "bold 8.5px monospace";
-          const cw = ctx.measureText(callout).width + 10;
-          const lx = Math.min(w - cw - 6, Math.max(6, prH[0] + 10));
-          const ly = Math.max(18, prH[1] - 8);
-          ctx.fillStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.strokeStyle = reV >= 0 ? "#f59e0b" : "#c084fc";
-          ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          if (typeof ctx.roundRect === "function") ctx.roundRect(lx, ly - 11, cw, 15, 3);
-          else ctx.rect(lx, ly - 11, cw, 15);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = reV >= 0 ? "#fde68a" : "#f5d0fe";
-          ctx.fillText(callout, lx + 5, ly);
-          ctx.restore();
-        }
       }
       let py = 8;
       const bh = isExp ? 16 : 13.5;
@@ -5421,40 +4396,6 @@ def get_nodal_surfaces_js() -> str:
       return best;
     }
 
-    function findNearestMorse3D(mx, my) {
-      let best = null;
-      let bestScore = 16.0;
-      for (let i = screenMorseHits3D.length - 1; i >= 0; i--) {
-        const h = screenMorseHits3D[i];
-        const dx = mx - h.cx;
-        const dy = my - h.cy;
-        const u = dx * h.cTh + dy * h.sTh;
-        const v = -dx * h.sTh + dy * h.cTh;
-        const normEll = Math.hypot(u / Math.max(1e-4, h.rMaj), v / Math.max(1e-4, h.rMin));
-        const dCenter = Math.hypot(dx, dy);
-        // Only treat the interior/center inside the boundary band as a click-to-select Morse hit;
-        // the boundary rim itself initiates σ-cutoff resizing.
-        const effBoundaryR = normEll > 1e-5 ? (dCenter / normEll) : h.rMin;
-        const ringErrPx = Math.abs(dCenter - effBoundaryR);
-        const onBoundary = dCenter > 2.5 && ringErrPx <= 5.5;
-        if (!onBoundary && (normEll <= 0.86 || dCenter <= 4.0) && dCenter < bestScore) {
-          bestScore = dCenter;
-          best = h.morse;
-        }
-      }
-      return best;
-    }
-
-    function setHoveredMorse(mObj) {
-      const next = mObj || null;
-      if (hoveredMorseObj !== next) {
-        hoveredMorseObj = next;
-        last3DRenderSig = "";
-        return true;
-      }
-      return false;
-    }
-
     function fallbackCssResizeCursor(angDeg) {
       if (angDeg < 22.5 || angDeg >= 157.5) return "ew-resize";
       if (angDeg < 67.5) return "nwse-resize";
@@ -5478,10 +4419,6 @@ def get_nodal_surfaces_js() -> str:
 
     function isRoiResizing() {
       return Boolean(roiResizeSelected || roiResizeHoverArmed || roiResizeDragging);
-    }
-
-    function isMorseResizing() {
-      return Boolean(morseResizeSelected || morseResizeHoverArmed || morseResizeDragging);
     }
 
     function hitTestRoiSphere3D(mx, my) {
@@ -5537,11 +4474,6 @@ def get_nodal_surfaces_js() -> str:
           roiResizeHoverArmed = true;
           changed = true;
         }
-        if (morseResizeHoverArmed || morseResizeSelected) {
-          morseResizeHoverArmed = false;
-          morseResizeSelected = false;
-          changed = true;
-        }
       } else if (!cand.insideSphere && !roiResizeDragging && roiResizeHoverArmed) {
         roiResizeHoverArmed = false;
         changed = true;
@@ -5576,11 +4508,6 @@ def get_nodal_surfaces_js() -> str:
         roiResizeHoverArmed = false;
         changed = true;
       }
-      if (next && (morseResizeSelected || morseResizeHoverArmed)) {
-        morseResizeSelected = false;
-        morseResizeHoverArmed = false;
-        changed = true;
-      }
       if (changed) last3DRenderSig = "";
       return changed;
     }
@@ -5588,13 +4515,9 @@ def get_nodal_surfaces_js() -> str:
     function setRoiResizeDragging(on) {
       const next = Boolean(on);
       let changed = false;
-      if (next) {
-        if (!roiResizeHoverArmed) { roiResizeHoverArmed = true; changed = true; }
-        if (morseResizeSelected || morseResizeHoverArmed) {
-          morseResizeSelected = false;
-          morseResizeHoverArmed = false;
-          changed = true;
-        }
+      if (next && !roiResizeHoverArmed) {
+        roiResizeHoverArmed = true;
+        changed = true;
       }
       if (roiResizeDragging !== next) {
         roiResizeDragging = next;
@@ -5629,204 +4552,14 @@ def get_nodal_surfaces_js() -> str:
       return next;
     }
 
-    function _hitTestEllipseList(list, mx, my) {
-      if (!Array.isArray(list) || list.length === 0) return null;
-      const activeNow = isMorseResizing();
-      const tol = activeNow ? 8.5 : 6.5;
-      let bestRing = null;
-      let bestRingErr = 1e9;
-      let anyInside = null;
-      for (let i = list.length - 1; i >= 0; i--) {
-        const h = list[i];
-        const dx = mx - h.cx;
-        const dy = my - h.cy;
-        const dCenter = Math.hypot(dx, dy);
-        const rMaj = Math.max(3.5, h.rMaj);
-        const rMin = Math.max(3.0, h.rMin);
-        const u = dx * h.cTh + dy * h.sTh;
-        const v = -dx * h.sTh + dy * h.cTh;
-        const normEll = Math.hypot(u / rMaj, v / rMin);
-        const effBoundaryR = normEll > 1e-5 ? (dCenter / normEll) : rMin;
-        const ringErr = Math.abs(dCenter - effBoundaryR);
-        const insideShape = dCenter <= effBoundaryR + tol;
-        if (insideShape && !anyInside) {
-          anyInside = {
-            hitRing: false,
-            insideShape: true,
-            ringErr,
-            cx: h.cx,
-            cy: h.cy,
-            rMaj,
-            rMin,
-            cTh: h.cTh,
-            sTh: h.sTh,
-            morse: h.morse,
-            cursor: twoTriangleResizeCursor(dx, dy),
-          };
-        }
-        if (dCenter > 2.5 && ringErr <= tol && ringErr < bestRingErr) {
-          bestRingErr = ringErr;
-          bestRing = {
-            hitRing: true,
-            insideShape: true,
-            ringErr,
-            cx: h.cx,
-            cy: h.cy,
-            rMaj,
-            rMin,
-            cTh: h.cTh,
-            sTh: h.sTh,
-            morse: h.morse,
-            cursor: twoTriangleResizeCursor(dx, dy),
-          };
-        }
-      }
-      return bestRing || anyInside;
-    }
-
-    function hitTestMorse3D(mx, my) {
-      if (!deps.state || !deps.state.showMorseCapsules) return null;
-      return _hitTestEllipseList(screenMorseHits3D, mx, my);
-    }
-
-    function hitTestDetectorMorse(mx, my) {
-      if (!deps.state || !deps.state.showMorseCapsules) return null;
-      return _hitTestEllipseList(screenMorseEllipsesDet, mx, my);
-    }
-
-    function updateMorseHover(cand, blockedByTarget) {
-      let changed = false;
-      if (!cand) {
-        if (morseRingHovered) { morseRingHovered = false; changed = true; }
-        if (!morseResizeDragging && morseResizeHoverArmed) { morseResizeHoverArmed = false; changed = true; }
-        if (changed) last3DRenderSig = "";
-        return { changed, hit: null, resizing: isMorseResizing() };
-      }
-      const nextRingHov = !blockedByTarget && Boolean(cand.hitRing);
-      if (morseRingHovered !== nextRingHov) {
-        morseRingHovered = nextRingHov;
-        changed = true;
-      }
-      if (nextRingHov) {
-        if (!morseResizeHoverArmed) {
-          morseResizeHoverArmed = true;
-          changed = true;
-        }
-        if (roiResizeHoverArmed || roiResizeSelected) {
-          roiResizeHoverArmed = false;
-          roiResizeSelected = false;
-          changed = true;
-        }
-      } else if (!cand.insideShape && !morseResizeDragging && morseResizeHoverArmed) {
-        morseResizeHoverArmed = false;
-        changed = true;
-      }
-      if (changed) last3DRenderSig = "";
-      return { changed, hit: cand, resizing: isMorseResizing() };
-    }
-
-    function setMorseResizeSelected(on) {
-      const next = Boolean(on);
-      let changed = false;
-      if (morseResizeSelected !== next) {
-        morseResizeSelected = next;
-        changed = true;
-      }
-      if (!next && morseResizeHoverArmed && !morseResizeDragging) {
-        morseResizeHoverArmed = false;
-        changed = true;
-      }
-      if (next && (roiResizeSelected || roiResizeHoverArmed)) {
-        roiResizeSelected = false;
-        roiResizeHoverArmed = false;
-        changed = true;
-      }
-      if (changed) last3DRenderSig = "";
-      return changed;
-    }
-
-    function startMorseResizeDrag(cand, mx, my) {
-      if (!cand) return false;
-      const rMaj = Math.max(3.5, Number(cand.rMaj) || 8.0);
-      const rMin = Math.max(3.0, Number(cand.rMin) || 6.0);
-      const aspect = rMaj / rMin;
-      const dx = mx - cand.cx;
-      const dy = my - cand.cy;
-      const u = dx * cand.cTh + dy * cand.sTh;
-      const v = -dx * cand.sTh + dy * cand.cTh;
-      const startEqMin = Math.max(2.5, Math.hypot(u / aspect, v));
-      morseDragAnchor = {
-        cx: cand.cx,
-        cy: cand.cy,
-        cTh: cand.cTh,
-        sTh: cand.sTh,
-        aspect,
-        startEqMin,
-        startSigma: Math.max(0.15, Math.min(3.5, Number(deps.state.morseMahalSigma ?? 1.0) || 1.0)),
-      };
-      morseResizeHoverArmed = true;
-      morseResizeDragging = true;
-      roiResizeSelected = false;
-      roiResizeHoverArmed = false;
-      last3DRenderSig = "";
-      return true;
-    }
-
-    function setMorseResizeDragging(on) {
-      const next = Boolean(on);
-      let changed = false;
-      if (!next) {
-        morseDragAnchor = null;
-      }
-      if (morseResizeDragging !== next) {
-        morseResizeDragging = next;
-        changed = true;
-      }
-      if (changed) last3DRenderSig = "";
-      return changed;
-    }
-
-    function updateMorseSigmaFromScreenPoint(mx, my) {
-      const cur = Math.max(0.15, Math.min(3.5, Number(deps.state.morseMahalSigma ?? 1.0) || 1.0));
-      if (!morseDragAnchor) return cur;
-      const dx = mx - morseDragAnchor.cx;
-      const dy = my - morseDragAnchor.cy;
-      const u = dx * morseDragAnchor.cTh + dy * morseDragAnchor.sTh;
-      const v = -dx * morseDragAnchor.sTh + dy * morseDragAnchor.cTh;
-      const curEqMin = Math.max(1.0, Math.hypot(u / morseDragAnchor.aspect, v));
-      const rawSig = morseDragAnchor.startSigma * (curEqMin / morseDragAnchor.startEqMin);
-      const next = Math.max(0.15, Math.min(3.5, Math.round(rawSig * 50.0) / 50.0));
-      if (Math.abs(next - cur) > 1e-4) {
-        deps.state.morseMahalSigma = next;
-        last3DRenderSig = "";
-      }
-      return next;
-    }
-
-    function stepMorseSigmaByFactor(factor) {
-      const cur = Math.max(0.15, Math.min(3.5, Number(deps.state.morseMahalSigma ?? 1.0) || 1.0));
-      const next = Math.max(0.15, Math.min(3.5, Math.round(cur * factor * 50.0) / 50.0));
-      if (Math.abs(next - cur) > 1e-4) {
-        deps.state.morseMahalSigma = next;
-        last3DRenderSig = "";
-      }
-      return next;
-    }
-
     function clearAllResizeModes() {
       const hadAny = Boolean(
-        roiRingHovered || roiResizeHoverArmed || roiResizeSelected || roiResizeDragging ||
-        morseRingHovered || morseResizeHoverArmed || morseResizeSelected || morseResizeDragging
+        roiRingHovered || roiResizeHoverArmed || roiResizeSelected || roiResizeDragging
       );
       roiRingHovered = false;
       roiResizeHoverArmed = false;
       roiResizeSelected = false;
       roiResizeDragging = false;
-      morseRingHovered = false;
-      morseResizeHoverArmed = false;
-      morseResizeSelected = false;
-      morseResizeDragging = false;
-      morseDragAnchor = null;
       if (hadAny) last3DRenderSig = "";
       return hadAny;
     }
@@ -6022,67 +4755,32 @@ def get_nodal_surfaces_js() -> str:
       ctx.restore();
     }
 
-    function projectCrystalGToDetector(gVec, Rg, ki, sLab, fullPanels, isSph, allowGap) {
-      const gn = Math.hypot(gVec[0], gVec[1], gVec[2]);
-      if (!(gn > 1e-7)) return null;
-      const gLab = deps.mat3Vec(Rg, gVec);
-      const sinTh = -(ki[0] * gLab[0] + ki[1] * gLab[1] + ki[2] * gLab[2]) / gn;
-      if (!(sinTh > 1e-4 && sinTh < 0.9999)) return null;
-      const invGn = 1.0 / gn;
-      const kfx = ki[0] + 2.0 * sinTh * gLab[0] * invGn;
-      const kfy = ki[1] + 2.0 * sinTh * gLab[1] * invGn;
-      const kfz = ki[2] + 2.0 * sinTh * gLab[2] * invGn;
-      const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
-      const kf = [kfx / kfn, kfy / kfn, kfz / kfn];
-      if (ki[0] * kf[0] + ki[1] * kf[1] + ki[2] * kf[2] > 0.9995) return null;
-      const proj = deps.projectRayToDetectorWithGap(kf, sLab, fullPanels);
-      if (!proj) return null;
-      if (!allowGap && !proj.onPanel) return null;
-      if (allowGap && !proj.onPanel && !proj.visible) return null;
-      return {
-        detX: proj.det_x,
-        detV: isSph ? proj.det_el : proj.det_y,
-        bank: proj.bank,
-        onPanel: Boolean(proj.onPanel),
-      };
-    }
-
-    // Map full-sphere 3D Morse extrema (∇Re W = 0) onto the 2D Detector whenever a Bragg peak
-    // falls within triaxial Mahalanobis distance d_M(h_hkl, h_*) <= state.morseMahalSigma
-    // and |Re W(h_*)| >= τ(p). Because 3D d_M matching already eliminates radial Laue harmonic
-    // ambiguity, each 2D ellipse is centered at its true Laue-projected G* position with exact
-    // projected triaxial covariance J * Σ_G * J^T (scaled by σ) and tethered to its matched
-    // Bragg peak centroid(s) via a cyan/blue handle.
-    function renderDetectorMorseExtrema(ctx, w, h, detOpts) {
-      screenMorseHitsDet = [];
-      screenMorseEllipsesDet = [];
-      lastDetectorMorseSummary = null;
+    // Highlight top-percentile DNP-sensitive Bragg reflections directly on the 2D Detector
+    // with signed rings (+Re bright yellow #fde047, -Re bright purple #e879f9).
+    function renderDetectorAntinodePeaks(ctx, w, h, detOpts) {
+      screenAntinodeHitsDet = [];
+      lastDetectorAntinodeSummary = null;
       const st = deps.state;
-      if (!nodalData || !nodalData.has_phases || !st.showMorseCapsules) return 0;
+      if (!nodalData || !nodalData.has_phases || !st.showAntinodes) return 0;
       ensureDecodedMeshes();
-      if (detectorMorseMap.size === 0) return 0;
+      if (braggAntinodeMap.size === 0) return 0;
 
       const peaks = (detOpts && Array.isArray(detOpts.peaks)) ? detOpts.peaks : [];
-      const thresh = resolveDetectorMorseThreshold();
+      const thresh = resolveBraggAntinodeThreshold();
       if (peaks.length === 0) {
-        lastDetectorMorseSummary = {
+        lastDetectorAntinodeSummary = {
           totalMatched: 0,
           onScreenMatched: 0,
           bestPeak: null,
           bestMatch: null,
-          maxMahal: thresh.maxMahal,
+          tau: thresh.tau,
           pct: thresh.pct,
+          metricLabel: thresh.metricLabel,
         };
         return 0;
       }
 
-      const ub = deps.getActiveUbMatrix();
-      const Rg = deps.getActiveGoniometerR();
-      const ki = deps.getActiveIncidentBeam();
-      const sLab = deps.getActiveSampleOffsetLab();
-      const fullPanels = deps.buildFullFaceDetectorRaycastPanels(sLab);
       const isSph = deps.isSphericalDetectorView();
-
       const hasAffine = Boolean(
         detOpts &&
         Number.isFinite(detOpts.affScaleX) &&
@@ -6101,6 +4799,7 @@ def get_nodal_surfaces_js() -> str:
       const isHoveredFn = (detOpts && typeof detOpts.isPeakHighlighted === "function")
         ? detOpts.isPeakHighlighted
         : (() => false);
+      const showOrdinaryPeaks = st.showBraggPeaks !== false;
 
       function toScreenXY(detX, detV) {
         if (hasAffine) {
@@ -6115,393 +4814,109 @@ def get_nodal_surfaces_js() -> str:
       let bestPeak = null;
       let bestMatch = null;
 
-      // Group matched Bragg peaks by their 3D Morse extremum so each extremum renders one true
-      // G*-centered 2D ellipse with cyan/blue tether handles to all captured peak centroids.
-      const extremumGroups = new Map();
-      for (let pIdx = 0; pIdx < peaks.length; pIdx++) {
-        const p = peaks[pIdx];
-        if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
-        const match = getPeakMorseMatch(p.hkl, thresh);
-        if (!match) continue;
-
-        totalMatched++;
-        if (
-          !bestMatch ||
-          match.dMahal < bestMatch.dMahal - 1e-6 ||
-          (Math.abs(match.dMahal - bestMatch.dMahal) <= 1e-6 &&
-           Math.abs(match.morse.re_val) > Math.abs(bestMatch.morse.re_val))
-        ) {
-          bestMatch = match;
-          bestPeak = p;
-        }
-
-        const m = match.morse;
-        let grp = extremumGroups.get(m);
-        if (!grp) {
-          grp = { morse: m, tethers: [] };
-          extremumGroups.set(m, grp);
-        }
-        grp.tethers.push({
-          peak: p,
-          dMahal: match.dMahal,
-          py: getVert(p),
-          isHov: Boolean(isHoveredFn(p)),
-          onScreen: false,
-        });
-      }
-
       ctx.save();
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
 
-      const sigmaCut = Math.max(0.15, thresh.maxMahal);
-      const sigma2 = sigmaCut * sigmaCut;
+      for (let pIdx = 0; pIdx < peaks.length; pIdx++) {
+        const p = peaks[pIdx];
+        if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+        const match = getPeakBraggAntinode(p.hkl, thresh);
+        if (!match) continue;
 
-      for (const grp of extremumGroups.values()) {
-        const m = grp.morse;
-        const tethers = grp.tethers;
-        if (tethers.length > 1) {
-          tethers.sort((a, b) => a.dMahal - b.dMahal);
-        }
-        const primaryTether = tethers[0];
-        const p0 = primaryTether.peak;
-        const isPos = m.re_val >= 0.0;
-        let anyHov = false;
-        for (let ti = 0; ti < tethers.length; ti++) {
-          if (tethers[ti].isHov) { anyHov = true; break; }
+        totalMatched++;
+        if (!bestMatch || match.absVal > bestMatch.absVal) {
+          bestMatch = match;
+          bestPeak = p;
         }
 
-        // 1. Resolve true Laue-projected detector center (starDetX, starDetV) of G* = UB * hkl_cont
-        let starDetX = p0.det_x;
-        let starDetV = primaryTether.py;
-        let gStarVec = null;
-        if (ub && Array.isArray(m.hkl_cont) && m.hkl_cont.length === 3) {
-          const gsx = ub[0][0] * m.hkl_cont[0] + ub[0][1] * m.hkl_cont[1] + ub[0][2] * m.hkl_cont[2];
-          const gsy = ub[1][0] * m.hkl_cont[0] + ub[1][1] * m.hkl_cont[1] + ub[1][2] * m.hkl_cont[2];
-          const gsz = ub[2][0] * m.hkl_cont[0] + ub[2][1] * m.hkl_cont[1] + ub[2][2] * m.hkl_cont[2];
-          if (Math.hypot(gsx, gsy, gsz) > 1e-6) {
-            gStarVec = [gsx, gsy, gsz];
-            if (fullPanels && fullPanels.length > 0) {
-              const starProj = projectCrystalGToDetector(gStarVec, Rg, ki, sLab, fullPanels, isSph, true);
-              if (starProj) {
-                let dAzStar = starProj.detX - p0.det_x;
-                while (dAzStar > 180.0) dAzStar -= 360.0;
-                while (dAzStar < -180.0) dAzStar += 360.0;
-                starDetX = p0.det_x + dAzStar;
-                starDetV = starProj.detV;
-              }
-            }
-          }
-        }
-
-        // 2. Project exact 3D triaxial covariance Σ_G = UB * P_h^-1 * UB^T onto 2D screen pixels via Laue Jacobian J
-        let rMaj = Math.max(2.4, Math.max(5.5, baseR + (anyHov ? 5.0 : 3.8)) * 1.42 * sigmaCut);
-        let rMin = Math.max(2.0, Math.max(4.0, baseR + (anyHov ? 3.2 : 2.2)) * sigmaCut);
-        let thetaEll = 0.0;
-        const sigmaG = (ub && Array.isArray(m.prec_h)) ? computeSigmaGFromPrecH(m.prec_h, ub) : null;
-
-        if (gStarVec && sigmaG && fullPanels && fullPanels.length > 0) {
-          const gn = Math.hypot(gStarVec[0], gStarVec[1], gStarVec[2]);
-          const gHat = [gStarVec[0] / gn, gStarVec[1] / gn, gStarVec[2] / gn];
-          const ref = Math.abs(gHat[0]) < 0.85 ? [1.0, 0.0, 0.0] : [0.0, 1.0, 0.0];
-          let t1x = gHat[1] * ref[2] - gHat[2] * ref[1];
-          let t1y = gHat[2] * ref[0] - gHat[0] * ref[2];
-          let t1z = gHat[0] * ref[1] - gHat[1] * ref[0];
-          const t1n = Math.hypot(t1x, t1y, t1z) || 1.0;
-          t1x /= t1n; t1y /= t1n; t1z /= t1n;
-          const t2x = gHat[1] * t1z - gHat[2] * t1y;
-          const t2y = gHat[2] * t1x - gHat[0] * t1z;
-          const t2z = gHat[0] * t1y - gHat[1] * t1x;
-          const t1 = [t1x, t1y, t1z];
-          const t2 = [t2x, t2y, t2z];
-
-          const epsG = 0.004 * gn;
-          const p1p = projectCrystalGToDetector([gStarVec[0] + epsG * t1x, gStarVec[1] + epsG * t1y, gStarVec[2] + epsG * t1z], Rg, ki, sLab, fullPanels, isSph, true);
-          const p1m = projectCrystalGToDetector([gStarVec[0] - epsG * t1x, gStarVec[1] - epsG * t1y, gStarVec[2] - epsG * t1z], Rg, ki, sLab, fullPanels, isSph, true);
-          const p2p = projectCrystalGToDetector([gStarVec[0] + epsG * t2x, gStarVec[1] + epsG * t2y, gStarVec[2] + epsG * t2z], Rg, ki, sLab, fullPanels, isSph, true);
-          const p2m = projectCrystalGToDetector([gStarVec[0] - epsG * t2x, gStarVec[1] - epsG * t2y, gStarVec[2] - epsG * t2z], Rg, ki, sLab, fullPanels, isSph, true);
-
-          if (p1p && p1m && p2p && p2m) {
-            let dAz1 = p1p.detX - p1m.detX;
-            while (dAz1 > 180.0) dAz1 -= 360.0;
-            while (dAz1 < -180.0) dAz1 += 360.0;
-            let dAz2 = p2p.detX - p2m.detX;
-            while (dAz2 > 180.0) dAz2 -= 360.0;
-            while (dAz2 < -180.0) dAz2 += 360.0;
-            if (Math.abs(dAz1) < 35.0 && Math.abs(dAz2) < 35.0) {
-              const inv2Eps = 1.0 / (2.0 * epsG);
-              const dV1 = p1p.detV - p1m.detV;
-              const dV2 = p2p.detV - p2m.detV;
-              let j1x, j1y, j2x, j2y;
-              if (hasAffine) {
-                j1x = affScaleX * dAz1 * inv2Eps;
-                j1y = affScaleY * dV1 * inv2Eps;
-                j2x = affScaleX * dAz2 * inv2Eps;
-                j2y = affScaleY * dV2 * inv2Eps;
-              } else {
-                const s0 = toScreenXY(starDetX, starDetV);
-                const s1 = toScreenXY(starDetX + 0.5 * dAz1, starDetV + 0.5 * dV1);
-                const s2 = toScreenXY(starDetX + 0.5 * dAz2, starDetV + 0.5 * dV2);
-                j1x = (s1[0] - s0[0]) / epsG;
-                j1y = (s1[1] - s0[1]) / epsG;
-                j2x = (s2[0] - s0[0]) / epsG;
-                j2y = (s2[1] - s0[1]) / epsG;
-              }
-
-              // C_ab = t_a^T * Σ_G * t_b (2x2 tangent-plane covariance)
-              const qForm = (u, v) => (
-                u[0] * (sigmaG[0][0] * v[0] + sigmaG[0][1] * v[1] + sigmaG[0][2] * v[2]) +
-                u[1] * (sigmaG[1][0] * v[0] + sigmaG[1][1] * v[1] + sigmaG[1][2] * v[2]) +
-                u[2] * (sigmaG[2][0] * v[0] + sigmaG[2][1] * v[1] + sigmaG[2][2] * v[2])
-              );
-              const c11 = qForm(t1, t1);
-              const c12 = qForm(t1, t2);
-              const c22 = qForm(t2, t2);
-
-              // S_px = σ^2 * J_px * C * J_px^T
-              const jc00 = j1x * c11 + j2x * c12;
-              const jc01 = j1x * c12 + j2x * c22;
-              const jc10 = j1y * c11 + j2y * c12;
-              const jc11 = j1y * c12 + j2y * c22;
-              const sxx = sigma2 * (jc00 * j1x + jc01 * j2x);
-              const sxy = sigma2 * (jc00 * j1y + jc01 * j2y);
-              const syy = sigma2 * (jc10 * j1y + jc11 * j2y);
-
-              const halfTr = 0.5 * (sxx + syy);
-              const disc = Math.hypot(0.5 * (sxx - syy), sxy);
-              const rawMaj = Math.sqrt(Math.max(0.0, halfTr + disc));
-              const rawMin = Math.sqrt(Math.max(0.0, halfTr - disc));
-              if (rawMaj > 1e-4 && rawMin > 1e-4) {
-                thetaEll = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
-                const trueAspect = Math.min(4.2, Math.max(1.0, rawMaj / rawMin));
-                const min1Floor = anyHov ? 4.4 : 3.4;
-                const maxCap = Math.max(96.0, 0.45 * Math.min(w, h));
-                const base1Min = Math.max(min1Floor, rawMin / sigmaCut);
-                rMin = Math.max(1.8, Math.min(maxCap / trueAspect, base1Min * sigmaCut));
-                rMaj = Math.min(maxCap, rMin * trueAspect);
-              }
-            }
-          }
-        }
-
-        const proxFrac = Math.max(0.0, Math.min(1.0, primaryTether.dMahal / sigmaCut));
-        const rimAlpha = anyHov ? 1.0 : (0.96 - 0.22 * proxFrac);
-        const cTh = Math.cos(thetaEll);
-        const sTh = Math.sin(thetaEll);
+        const isPos = match.score >= 0.0;
+        const ringCol = isPos ? "#fde047" : "#e879f9";
+        const glowCol = isPos ? "#f59e0b" : "#c084fc";
+        const isHov = Boolean(isHoveredFn(p));
+        const py = getVert(p);
+        const ringR = Math.max(5.2, baseR + (isHov ? 4.2 : 3.0));
+        let anyWrapOnScreen = false;
 
         for (let sIdx = 0; sIdx < 3; sIdx++) {
-          const shiftAz = shiftList[sIdx];
-          const scEll = toScreenXY(starDetX + shiftAz, starDetV);
-          const xEll = scEll[0];
-          const yEll = scEll[1];
+          const scPk = toScreenXY(p.det_x + shiftList[sIdx], py);
+          const xPk = scPk[0];
+          const yPk = scPk[1];
+          if (xPk < -48 || xPk > w + 48 || yPk < -48 || yPk > h + 48) continue;
+          anyWrapOnScreen = true;
 
-          const padVis = Math.max(72.0, rMaj + 16.0);
-          const tetherPts = [];
-          let anyInViewport = (xEll >= -padVis && xEll <= w + padVis && yEll >= -padVis && yEll <= h + padVis);
-          for (let ti = 0; ti < tethers.length; ti++) {
-            const t = tethers[ti];
-            let pkDetX = t.peak.det_x;
-            while (pkDetX - starDetX > 180.0) pkDetX -= 360.0;
-            while (pkDetX - starDetX < -180.0) pkDetX += 360.0;
-            const scPk = toScreenXY(pkDetX + shiftAz, t.py);
-            const xPk = scPk[0], yPk = scPk[1];
-            const pkVis = (xPk >= -48 && xPk <= w + 48 && yPk >= -48 && yPk <= h + 48);
-            if (pkVis) {
-              t.onScreen = true;
-              anyInViewport = true;
-            }
-            tetherPts.push({ t, xPk, yPk, pkVis });
-          }
-          if (!anyInViewport) continue;
-
-          // 3a. True-centered Gold (+Re W) / Violet (−Re W) 2D triaxial-projected ellipse at G*
-          //     (dashed == not resizing, solid == resizing)
-          const detMorseResizing = isMorseResizing();
+          // Soft signed halo around the peak
           ctx.beginPath();
-          traceEllipsePath(ctx, xEll, yEll, rMaj, rMin, thetaEll);
-          ctx.closePath();
-          ctx.globalAlpha = (anyHov || detMorseResizing) ? 0.24 : 0.14;
-          ctx.fillStyle = isPos ? "#f59e0b" : "#c084fc";
+          ctx.arc(xPk, yPk, ringR + 2.2, 0, Math.PI * 2);
+          ctx.globalAlpha = isHov ? 0.28 : 0.17;
+          ctx.fillStyle = glowCol;
           ctx.fill();
 
-          ctx.globalAlpha = detMorseResizing ? 1.0 : rimAlpha;
-          ctx.setLineDash([]);
-          ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.lineWidth = (anyHov || detMorseResizing) ? 4.4 : 3.4;
+          // When ordinary Bragg peaks are toggled OFF, draw the peak core dot in signed highlight color
+          if (!showOrdinaryPeaks) {
+            const coreR = Math.max(2.6, isHov ? baseR + 1.4 : baseR);
+            ctx.beginPath();
+            ctx.arc(xPk, yPk, coreR, 0, Math.PI * 2);
+            ctx.globalAlpha = 0.96;
+            ctx.fillStyle = ringCol;
+            ctx.fill();
+            ctx.lineWidth = 1.0;
+            ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
+            ctx.stroke();
+          }
+
+          // High-contrast dark under-ring + signed bright ring
+          ctx.globalAlpha = isHov ? 1.0 : 0.95;
+          ctx.beginPath();
+          ctx.arc(xPk, yPk, ringR, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(7, 9, 19, 0.92)";
+          ctx.lineWidth = isHov ? 4.0 : 3.2;
           ctx.stroke();
 
-          if (detMorseResizing) {
-            ctx.setLineDash([]);
-            ctx.strokeStyle = isPos ? "#fde047" : "#f0abfc";
-            ctx.lineWidth = 2.6;
-            ctx.stroke();
-          } else {
-            ctx.setLineDash([5, 3.5]);
-            ctx.strokeStyle = isPos ? "#f59e0b" : "#c084fc";
-            ctx.lineWidth = anyHov ? 2.3 : 1.95;
-            ctx.stroke();
-            ctx.setLineDash([]);
-          }
-
-          // Subtle apex center pip at G*
           ctx.beginPath();
-          ctx.arc(xEll, yEll, 2.2, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(7, 9, 19, 0.90)";
-          ctx.fill();
-          ctx.beginPath();
-          ctx.arc(xEll, yEll, 1.35, 0, Math.PI * 2);
-          ctx.fillStyle = isPos ? "#fef08a" : "#f5d0fe";
-          ctx.fill();
+          ctx.arc(xPk, yPk, ringR, 0, Math.PI * 2);
+          ctx.strokeStyle = ringCol;
+          ctx.lineWidth = isHov ? 2.25 : 1.85;
+          ctx.stroke();
 
-          // 3b. Cyan/Blue tether line + handle anchoring the G* ellipse to each matched Bragg peak centroid
-          for (let ti = 0; ti < tetherPts.length; ti++) {
-            const tp = tetherPts[ti];
-            const t = tp.t;
-            const xPk = tp.xPk, yPk = tp.yPk;
-            const dTetherPx = Math.hypot(xPk - xEll, yPk - yEll);
-            const hAlpha = t.isHov ? 1.0 : Math.max(0.76, rimAlpha);
-
-            if (dTetherPx >= 1.2 && dTetherPx <= Math.max(240.0, rMaj * 1.75)) {
-              ctx.globalAlpha = hAlpha;
-              ctx.beginPath();
-              ctx.moveTo(xEll, yEll);
-              ctx.lineTo(xPk, yPk);
-              ctx.strokeStyle = "rgba(7, 9, 19, 0.90)";
-              ctx.lineWidth = t.isHov ? 3.5 : 2.6;
-              ctx.stroke();
-
-              ctx.beginPath();
-              ctx.moveTo(xEll, yEll);
-              ctx.lineTo(xPk, yPk);
-              ctx.strokeStyle = t.isHov ? "#38bdf8" : "#00e5ff";
-              ctx.lineWidth = t.isHov ? 1.9 : 1.35;
-              ctx.stroke();
-            }
-
-            // Blue handle grip at the matched Bragg peak centroid
-            const rHandle = t.isHov ? 3.3 : 2.5;
-            ctx.globalAlpha = hAlpha;
-            ctx.beginPath();
-            ctx.arc(xPk, yPk, rHandle + 1.1, 0, Math.PI * 2);
-            ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
-            ctx.fill();
-            ctx.beginPath();
-            ctx.arc(xPk, yPk, rHandle, 0, Math.PI * 2);
-            ctx.strokeStyle = t.isHov ? "#bae6fd" : "#00e5ff";
-            ctx.lineWidth = t.isHov ? 1.6 : 1.25;
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.arc(xPk, yPk, 1.15, 0, Math.PI * 2);
-            ctx.fillStyle = "#38bdf8";
-            ctx.fill();
-
-            // Register peak centroid hit target
-            screenMorseHitsDet.push({
-              peak: t.peak,
-              morse: m,
-              dMahal: t.dMahal,
-              x: xPk,
-              y: yPk,
-              r: Math.max(7.5, baseR + 4.0),
-            });
-          }
-
-          // Register rotated 2D ellipse hit target (interior selects closest-d_M tethered peak; boundary resizes σ)
-          screenMorseEllipsesDet.push({
-            peak: p0,
-            morse: m,
-            dMahal: primaryTether.dMahal,
-            cx: xEll,
-            cy: yEll,
-            rMaj,
-            rMin,
-            theta: thetaEll,
-            cTh,
-            sTh,
-          });
-          screenMorseHitsDet.push({
-            peak: p0,
-            morse: m,
-            dMahal: primaryTether.dMahal,
-            x: xEll,
-            y: yEll,
-            r: rMaj + 3.5,
-            rMaj: rMaj + 3.0,
-            rMin: rMin + 3.0,
-            cTh,
-            sTh,
+          screenAntinodeHitsDet.push({
+            peak: p,
+            antinode: match,
+            x: xPk,
+            y: yPk,
+            r: Math.max(8.0, ringR + 3.5),
           });
         }
 
-        for (let ti = 0; ti < tethers.length; ti++) {
-          if (tethers[ti].onScreen) drawnCount++;
-        }
+        if (anyWrapOnScreen) drawnCount++;
       }
 
-      if (isMorseResizing() && screenMorseEllipsesDet.length > 0) {
-        const refEll = screenMorseEllipsesDet[0];
-        const sigLbl = `Morse dM ≤ ${sigmaCut.toFixed(2).replace(/0$/, "")}σ`;
-        ctx.globalAlpha = 1.0;
-        ctx.font = "bold 10px monospace";
-        const bw = ctx.measureText(sigLbl).width + 12;
-        const bx = Math.min(w - bw - 8, Math.max(8, refEll.cx + refEll.rMaj + 6));
-        const by = Math.max(18, Math.min(h - 10, refEll.cy - 4));
-        ctx.fillStyle = "rgba(7, 9, 19, 0.92)";
-        ctx.strokeStyle = "#fde047";
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - 11, bw, 15, 3);
-        else ctx.rect(bx, by - 11, bw, 15);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = "#fde047";
-        ctx.fillText(sigLbl, bx + 6, by);
-      }
-
-      lastDetectorMorseSummary = {
+      lastDetectorAntinodeSummary = {
         totalMatched,
         onScreenMatched: drawnCount,
         bestPeak,
         bestMatch,
-        maxMahal: thresh.maxMahal,
+        tau: thresh.tau,
         pct: thresh.pct,
+        metricLabel: thresh.metricLabel,
       };
       ctx.globalAlpha = 1.0;
       ctx.restore();
       return drawnCount;
     }
 
-    function findNearestDetectorMorsePeak(mx, my) {
-      if (!deps.state || !deps.state.showMorseCapsules || screenMorseHitsDet.length === 0) {
+    function findNearestDetectorAntinodePeak(mx, my) {
+      if (!deps.state || !deps.state.showAntinodes || screenAntinodeHitsDet.length === 0) {
         return null;
       }
-      const boundaryHit = hitTestDetectorMorse(mx, my);
-      const onBoundary = Boolean(boundaryHit && boundaryHit.hitRing);
       let best = null;
       let bestScore = 1e9;
-      for (let i = 0; i < screenMorseHitsDet.length; i++) {
-        const h = screenMorseHitsDet[i];
-        const dx = mx - h.x;
-        const dy = my - h.y;
-        if (h.rMaj && h.rMin) {
-          if (onBoundary) continue;
-          const u = dx * h.cTh + dy * h.sTh;
-          const v = -dx * h.sTh + dy * h.cTh;
-          const normEll = Math.hypot(u / h.rMaj, v / h.rMin);
-          if (normEll <= 1.0) {
-            const eqDist = normEll * Math.min(h.rMaj, h.rMin);
-            if (eqDist < bestScore) {
-              bestScore = eqDist;
-              best = h.peak;
-            }
-          }
-        } else {
-          const d = Math.hypot(dx, dy);
-          if (d <= h.r && d < bestScore) {
-            bestScore = d;
-            best = h.peak;
-          }
+      for (let i = 0; i < screenAntinodeHitsDet.length; i++) {
+        const h = screenAntinodeHitsDet[i];
+        const d = Math.hypot(mx - h.x, my - h.y);
+        if (d <= h.r && d < bestScore) {
+          bestScore = d;
+          best = h.peak;
         }
       }
       return best;
@@ -6854,7 +5269,7 @@ def get_nodal_surfaces_js() -> str:
       }
       dataSeq += 1;
       decodedCacheSig = "";
-      activeMorseMapCacheSig = "";
+      activeBraggMapCacheSig = "";
       last3DRenderSig = "";
       ensureDecodedMeshes();
     }
@@ -6878,9 +5293,6 @@ def get_nodal_surfaces_js() -> str:
       clearRefMtz,
       render3DReciprocalView,
       findNearestPeak3D,
-      findNearestMorse3D,
-      setHoveredMorse,
-      getHoveredMorse: () => hoveredMorseObj,
       twoTriangleResizeCursor,
       hitTestRoiSphere3D,
       updateRoiHover3D,
@@ -6891,35 +5303,34 @@ def get_nodal_surfaces_js() -> str:
       setRoiResizeDragging,
       updateRoiRadiusFromScreenPoint,
       stepRoiRadiusByFactor,
-      hitTestMorse3D,
-      hitTestDetectorMorse,
-      updateMorseHover,
-      isMorseResizing,
-      isMorseResizeSelected: () => morseResizeSelected,
-      setMorseResizeSelected,
-      startMorseResizeDrag,
-      setMorseResizeDragging,
-      updateMorseSigmaFromScreenPoint,
-      stepMorseSigmaByFactor,
       clearAllResizeModes,
-      hasAnyMorseCandidate: (hkKey) => {
+      hasAnyBraggAntinode: (hkKey) => {
         ensureDecodedMeshes();
-        return detectorMorseMap.has(hkKey);
+        return braggAntinodeMap.has(hkKey);
+      },
+      hasTopBraggAntinode: (hkKey) => {
+        ensureDecodedMeshes();
+        return topBraggAntinodeSet.has(hkKey);
       },
       resolveAntinodeThreshold,
-      resolveDetectorMorseThreshold,
-      getActiveMorseMatchMap,
-      getPeakMorseMatch,
-      getAllDetectorMorseHkls: () => {
+      resolveBraggAntinodeThreshold,
+      getActiveBraggAntinodeMap,
+      getPeakBraggAntinode,
+      getPeakRawBraggAntinode,
+      getAllBraggAntinodeHkls: () => {
         ensureDecodedMeshes();
-        return detectorMorseHkls;
+        return braggAntinodeHkls;
       },
-      getLastDetectorMorseSummary: () => lastDetectorMorseSummary,
-      getLastMorse3DSummary: () => lastMorse3DSummary,
+      getTopBraggAntinodeHkls: () => {
+        ensureDecodedMeshes();
+        return topBraggAntinodeHkls;
+      },
+      getLastDetectorAntinodeSummary: () => lastDetectorAntinodeSummary,
+      getLastAntinode3DSummary: () => lastAntinode3DSummary,
       renderWulffVortices,
       renderDetectorVortices,
-      renderDetectorMorseExtrema,
-      findNearestDetectorMorsePeak,
+      renderDetectorAntinodePeaks,
+      findNearestDetectorAntinodePeak,
       requestNodalUpdate,
       scheduleRoiRefresh,
       uploadAndSetRefMtz,

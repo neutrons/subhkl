@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 
 from subhkl.viz.nodal_surfaces import (
+    _compute_discrete_bragg_antinodes,
     compute_nodal_surfaces_payload,
     detect_mtz_f_and_phase_columns,
     evaluate_field_on_hkl_grid,
-    extract_morse_maxima_3d,
     get_nodal_surfaces_js,
     load_phased_structure_factor_field,
     process_nodal_surfaces_api_request,
@@ -1138,65 +1138,83 @@ def test_signed_dnp_intensity_ref_contrast_and_fullrange_3d_refresh(tmp_path: Pa
     assert res["colNegA01"] != res["colNegB01"]
 
 
-def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
-    """Antinodal regions on Im(W)=0 carry Re(W) scalars, 3D Morse maxima reject saddles & orient capsules along softest curvature, and slider filters live."""
-    # 1. Exact synthetic 3D test: anisotropic positive maximum + isotropic negative minimum + saddle point (must be rejected!)
-    ub_id = np.diag([0.1, 0.1, 0.1])
-    grid = np.linspace(-3.0, 3.0, 41)
-    hh, kk, ll = np.meshgrid(grid, grid, grid, indexing="ij")
-    # Positive triaxial ridge maximum at hkl = (1.18, -0.72, 0.44), distinct curvatures along h (1.0), k (3.0), l (7.0)
-    pos_peak = 120.0 * np.exp(
-        -(0.5 * (hh - 1.18) ** 2 + 1.5 * (kk + 0.72) ** 2 + 3.5 * (ll - 0.44) ** 2)
-    )
-    # Negative isotropic antinode (maximum of -Re W) at hkl = (-1.35, 0.88, -0.55)
-    neg_peak = -95.0 * np.exp(
-        -2.5 * ((hh + 1.35) ** 2 + (kk - 0.88) ** 2 + (ll + 0.55) ** 2)
-    )
-    # Pure index-2 saddle bump around (0.0, 1.8, 0.0): concave in h,k but convex in l -> NOT a Morse maximum!
-    saddle_env = np.exp(-1.5 * (hh**2 + (kk - 1.8) ** 2 + ll**2))
-    saddle_term = (
-        55.0 * (1.0 - 2.0 * hh**2 - 2.0 * (kk - 1.8) ** 2 + 3.5 * ll**2) * saddle_env
-    )
-    Z_syn = (pos_peak + neg_peak + saddle_term) + 1j * (0.4 * hh)
+def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
+    """Antinodal regions carry Re(W) scalars, discrete Bragg antinodes rank by Poisson SNR |Re(F₀*·ΔF)|/|F₀| (or |Re(F)|), and slider filters live."""
+    # 1. Exact synthetic discrete Bragg SNR test:
+    #    Compare two reflections with IDENTICAL raw interference product Re(F₀* ΔF) = +20.0:
+    #      - Reflection A at (1, 0, 0): F₀ = 2.0, ΔF = +10.0  -> Re(F₀* ΔF) = +20.0, Poisson SNR = +20.0 / 2.0 = +10.0
+    #      - Reflection B at (0, 2, 0): F₀ = 200.0, ΔF = +0.1 -> Re(F₀* ΔF) = +20.0, Poisson SNR = +20.0 / 200.0 = +0.10
+    #      - Reflection C at (0, 0, 1): F₀ = 5.0, ΔF = -8.0   -> Re(F₀* ΔF) = -40.0, Poisson SNR = -40.0 / 5.0 = -8.0
+    f0_int = np.zeros((5, 5, 5), dtype=np.complex128)
+    occ0 = np.zeros((5, 5, 5), dtype=bool)
+    f1_int = np.zeros((5, 5, 5), dtype=np.complex128)
+    occ1 = np.zeros((5, 5, 5), dtype=bool)
 
-    extrema = extract_morse_maxima_3d(
-        Z_syn,
-        grid,
-        grid,
-        grid,
-        ub_id,
-        mean_g_star=0.1,
-        g_max=0.6,
-    )
-    pos_ext = [e for e in extrema if e["sign"] > 0 and e["abs_val"] > 80.0]
-    neg_ext = [e for e in extrema if e["sign"] < 0 and e["abs_val"] > 70.0]
-    assert len(pos_ext) == 1
-    assert len(neg_ext) == 1
-    # Sub-voxel refinement recovers true critical coordinates accurately
-    assert np.allclose(pos_ext[0]["hkl_cont"], [1.18, -0.72, 0.44], atol=0.05)
-    assert np.allclose(neg_ext[0]["hkl_cont"], [-1.35, 0.88, -0.55], atol=0.05)
-    # Triaxial positive extremum provides right-handed orthonormal axes_g and ordered 1σ semi-axes s0 > s1 > s2
-    axes_pos = np.asarray(pos_ext[0]["axes_g"], dtype=np.float64)
-    semi_pos = np.asarray(pos_ext[0]["semi_1sigma_g"], dtype=np.float64)
-    assert axes_pos.shape == (3, 3)
-    assert np.allclose(axes_pos @ axes_pos.T, np.eye(3), atol=1e-5)
-    assert np.isclose(np.linalg.det(axes_pos), 1.0, atol=1e-5)
-    assert semi_pos[0] > semi_pos[1] * 1.25 > semi_pos[2] * 1.25 > 0.0
-    assert abs(pos_ext[0]["axis_g"][0]) > 0.96
-    assert pos_ext[0]["aspect"] > 1.8
-    assert pos_ext[0]["half_len_g"] > 0.0
-    # Isotropic negative antinode has all three 1σ semi-axes nearly equal (s0 ≈ s1 ≈ s2)
-    semi_neg = np.asarray(neg_ext[0]["semi_1sigma_g"], dtype=np.float64)
-    assert semi_neg[0] / semi_neg[2] < 1.08
-    assert neg_ext[0]["aspect"] < 1.08
-    assert neg_ext[0]["half_len_g"] / neg_ext[0]["radius_g"] < 0.08
-    # Saddle around (0, 1.8, 0) must be rejected by strict Hessian definiteness
-    for e in extrema:
-        assert (
-            np.linalg.norm(np.array(e["hkl_cont"]) - np.array([0.0, 1.8, 0.0])) > 0.45
-        )
+    # Index offset is h_lim = 2 -> (h+2, k+2, l+2)
+    f0_int[3, 2, 2] = 2.0 + 0.0j
+    f1_int[3, 2, 2] = 12.0 + 0.0j  # ΔF = +10.0
+    occ0[3, 2, 2] = occ1[3, 2, 2] = True
 
-    # 2. End-to-end heterodyne tautomer payload + UI + NodeJS live percentile slider & capsule hit-testing
+    f0_int[2, 4, 2] = 200.0 + 0.0j
+    f1_int[2, 4, 2] = 200.1 + 0.0j  # ΔF = +0.1
+    occ0[2, 4, 2] = occ1[2, 4, 2] = True
+
+    f0_int[2, 2, 3] = 5.0 + 0.0j
+    f1_int[2, 2, 3] = -3.0 + 0.0j  # ΔF = -8.0
+    occ0[2, 2, 3] = occ1[2, 2, 3] = True
+
+    prim_syn = {
+        "F_int": f1_int,
+        "occ_int": occ1,
+        "hmax": [2, 2, 2],
+        "has_phases": True,
+    }
+    ref_syn = {
+        "F_int": f0_int,
+        "occ_int": occ0,
+        "hmax": [2, 2, 2],
+        "has_phases": True,
+    }
+    ub_syn = np.diag([0.1, 0.1, 0.1])
+
+    bragg_het = _compute_discrete_bragg_antinodes(
+        prim_syn,
+        ref_field=ref_syn,
+        heterodyne_mode="delta",
+        f_to_f0_scale=1.0,
+        ub_matrix=ub_syn,
+        g_max=0.5,
+    )
+    assert bragg_het["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)/|F₀|"
+    assert bragg_het["bragg_antinodes_count"] == 3
+    rows_het = np.frombuffer(
+        base64.b64decode(bragg_het["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    # Sorted descending by |SNR|: (1,0,0) [+10.0], (0,0,1) [-8.0], (0,2,0) [+0.10]
+    assert [int(x) for x in rows_het[0, :3]] == [1, 0, 0]
+    assert np.isclose(rows_het[0, 3], 10.0, atol=1e-5)
+    assert [int(x) for x in rows_het[1, :3]] == [0, 0, 1]
+    assert np.isclose(rows_het[1, 3], -8.0, atol=1e-5)
+    assert [int(x) for x in rows_het[2, :3]] == [0, 2, 0]
+    assert np.isclose(rows_het[2, 3], 0.10, atol=1e-5)
+
+    # Without Ref F₀ ("single" mode), ranking falls back cleanly to signed Re(F(h))
+    bragg_single = _compute_discrete_bragg_antinodes(
+        prim_syn,
+        ref_field=None,
+        heterodyne_mode="single",
+        f_to_f0_scale=1.0,
+        ub_matrix=ub_syn,
+        g_max=0.5,
+    )
+    assert bragg_single["bragg_antinodes_metric_label"] == "Re(F)"
+    rows_single = np.frombuffer(
+        base64.b64decode(bragg_single["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    assert [int(x) for x in rows_single[0, :3]] == [0, 2, 0]
+    assert np.isclose(rows_single[0, 3], 200.1, atol=1e-4)
+
+    # 2. End-to-end heterodyne tautomer payload + UI + NodeJS live percentile slider
     f_delta = tmp_path / "his_delta.mtz"
     f_ref = tmp_path / "his_deprot.mtz"
     heavy = [((0.12, 0.24, 0.31), 22.0), ((0.43, 0.11, 0.62), 16.0)]
@@ -1233,24 +1251,21 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     assert len(nd["antinode_tail_quantiles"]) == 101
     assert len(nd["antinode_apex_quantiles"]) == 101
     assert len(nd["antinode_log_tail_quantiles"]) == 251
-    assert len(nd["detector_antinode_tail_quantiles"]) == 101
-    assert len(nd["detector_antinode_apex_quantiles"]) == 101
-    assert len(nd["detector_antinode_log_tail_quantiles"]) == 251
-    assert nd["antinode_quantiles"] == nd["detector_antinode_quantiles"]
-    assert nd["antinode_tail_quantiles"] == nd["detector_antinode_tail_quantiles"]
-    assert nd["antinode_apex_quantiles"] == nd["detector_antinode_apex_quantiles"]
-    assert (
-        nd["antinode_log_tail_quantiles"] == nd["detector_antinode_log_tail_quantiles"]
-    )
-    assert len(nd["morse_maxima"]) >= 4
-    max_morse_brick = max(abs(float(m["re_val"])) for m in nd["morse_maxima"])
-    assert nd["antinode_quantiles"][-1] >= max_morse_brick - 1e-5
+    assert nd["bragg_antinodes_count"] > 20
+    assert len(nd["bragg_antinodes_b64"]) > 0
+    assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)/|F₀|"
+    assert len(nd["bragg_antinode_quantiles"]) == 101
+    assert len(nd["bragg_antinode_tail_quantiles"]) == 101
+    assert len(nd["bragg_antinode_apex_quantiles"]) == 101
+    assert len(nd["bragg_antinode_log_tail_quantiles"]) == 251
+    assert "morse_maxima" not in nd
+    assert "detector_morse_b64" not in nd
 
     pl = build_rainbow_zone_payload()
     pl["nodal_data"] = nd
     html = render_rainbow_html(pl)
     assert 'id="btn-nodal-antinodes"' in html
-    assert 'id="btn-nodal-morse"' in html
+    assert 'id="btn-nodal-morse"' not in html
     assert 'id="antinode-slider-shell"' in html
     assert 'id="slider-antinode-pct" min="0" max="1000"' in html
     assert (
@@ -1291,7 +1306,7 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
       colorPercentile: 0.50, colorCrossover: 0.38,
       showWulffFriedel: false, showNodalPoints: false, showZoneArcs: false,
       showNodalSurfacesRe: false, showNodalSurfacesIm: true, showPhaseVortices: false,
-      showAntinodes: true, showMorseCapsules: true, antinodePercentile: 0.0,
+      showAntinodes: true, antinodePercentile: 0.0,
       nodalSurfaceAlpha: 0.56, nodalRoiMode: "origin", nodalRoiRadiusMult: 6.5,
       dMin: 2.0, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
     }};
@@ -1330,6 +1345,8 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     }};
     state.antinodePercentile = 0.0;
     const st0 = ctrl.resolveAntinodeThreshold(roi);
+    const braggTh0 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg0 = ctrl.getActiveBraggAntinodeMap(braggTh0).size;
     ctrl.render3DReciprocalView(mockCanvas, true);
     const fills0 = fillCalls;
 
@@ -1337,28 +1354,31 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     state.antinodePercentile = 0.80;
     const st80 = ctrl.resolveAntinodeThreshold(roi);
     const st80Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
-    const detTh80 = ctrl.resolveDetectorMorseThreshold();
+    const braggTh80 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg80 = ctrl.getActiveBraggAntinodeMap(braggTh80).size;
     ctrl.render3DReciprocalView(mockCanvas, true);
     const fills80 = fillCalls;
 
     state.antinodePercentile = 0.9625;
     const st9625 = ctrl.resolveAntinodeThreshold(roi);
     const st9625Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
-    const detTh9625 = ctrl.resolveDetectorMorseThreshold();
+    const braggTh9625 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg9625 = ctrl.getActiveBraggAntinodeMap(braggTh9625).size;
 
     state.antinodePercentile = 0.9995;
     const st9995 = ctrl.resolveAntinodeThreshold(roi);
-    const detTh9995 = ctrl.resolveDetectorMorseThreshold();
+    const braggTh9995 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg9995 = ctrl.getActiveBraggAntinodeMap(braggTh9995).size;
 
     state.antinodePercentile = 1.00;
     const st100 = ctrl.resolveAntinodeThreshold(roi);
     const st100Sub = ctrl.resolveAntinodeThreshold(subPeakRoi);
     ctrl.render3DReciprocalView(mockCanvas, true);
-    const detTh100 = ctrl.resolveDetectorMorseThreshold();
+    const braggTh100 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg100 = ctrl.getActiveBraggAntinodeMap(braggTh100).size;
 
-    // Verify 3D antinode pockets render independently when Im=0 & Morse capsules are OFF
+    // Verify 3D antinode pockets render independently when Im=0 is OFF
     state.showNodalSurfacesIm = false;
-    state.showMorseCapsules = false;
     state.showAntinodes = true;
 
     fillCalls = 0; textsDrawn.length = 0;
@@ -1377,33 +1397,26 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
     ctrl.render3DReciprocalView(mockCanvas, true);
     const fillsImOff100 = fillCalls;
 
-    // Verify Morse ellipsoid hover callout + HUD pill ("ellipsoids • dM≤...σ") render cleanly
-    state.showMorseCapsules = true;
-    state.morseMahalSigma = 1.65;
-    const topM = {json.dumps(nd["morse_maxima"][0])};
-    ctrl.setHoveredMorse(topM);
-    textsDrawn.length = 0;
-    ctrl.render3DReciprocalView(mockCanvas, true);
-
     console.log(JSON.stringify({{
-      st0, st80, st80Sub, detTh80,
-      st9625, st9625Sub, detTh9625,
-      st9995, detTh9995,
-      st100, st100Sub, detTh100,
+      st0, braggTh0, activeBragg0,
+      st80, st80Sub, braggTh80, activeBragg80,
+      st9625, st9625Sub, braggTh9625, activeBragg9625,
+      st9995, braggTh9995, activeBragg9995,
+      st100, st100Sub, braggTh100, activeBragg100,
       fills0, fills80,
       fillsImOff0, fillsImOff80, fillsImOff100,
       textsImOff80,
       strokesAt80: strokeCalls,
-      textsAfterHover: textsDrawn,
     }}));
     """
-    js_file = tmp_path / "run_antinode_morse.js"
+    js_file = tmp_path / "run_antinode_bragg.js"
     js_file.write_text(js_driver, encoding="utf-8")
     proc = subprocess.run(
         ["node", str(js_file)], capture_output=True, text=True, check=True
     )
     out = json.loads(proc.stdout.strip())
     assert out["st0"]["tau"] == 0.0
+    assert out["braggTh0"]["tau"] == 0.0
     assert (
         0.0
         < out["st80"]["tau"]
@@ -1411,33 +1424,36 @@ def test_antinodal_im0_manifold_and_3d_morse_capsules(tmp_path: Path):
         < out["st9995"]["tau"]
         < out["st100"]["tau"]
     )
-    # Unified global sample quantile: 3D ROI threshold === sub-ROI threshold === 2D detector threshold
-    assert abs(out["st80"]["tau"] - out["st80Sub"]["tau"]) < 1e-9
-    assert abs(out["st80"]["tau"] - out["detTh80"]["tau"]) < 1e-9
-    assert abs(out["st9625"]["tau"] - out["st9625Sub"]["tau"]) < 1e-9
-    assert abs(out["st9625"]["tau"] - out["detTh9625"]["tau"]) < 1e-9
-    assert abs(out["st9995"]["tau"] - out["detTh9995"]["tau"]) < 1e-9
-    assert abs(out["st100"]["tau"] - out["st100Sub"]["tau"]) < 1e-9
-    assert abs(out["st100"]["tau"] - out["detTh100"]["tau"]) < 1e-9
+    # Friedel mates (h,k,l) and (-h,-k,-l) share identical |Re(F₀*·ΔF)|/|F₀|, so at ~1130 reflections
+    # the top-2 tie makes 99.95% <= 100% while 0% < 80% < 96.25% < 99.95% <= 100%.
     assert (
-        out["st0"]["activeMorseCount"]
-        >= out["st80"]["activeMorseCount"]
-        >= out["st9625"]["activeMorseCount"]
-        >= out["st9995"]["activeMorseCount"]
-        >= out["st100"]["activeMorseCount"]
+        0.0
+        < out["braggTh80"]["tau"]
+        < out["braggTh9625"]["tau"]
+        < out["braggTh9995"]["tau"]
+        <= out["braggTh100"]["tau"]
+    )
+    # ROI invariance: 3D ROI threshold === sub-ROI threshold
+    assert abs(out["st80"]["tau"] - out["st80Sub"]["tau"]) < 1e-9
+    assert abs(out["st9625"]["tau"] - out["st9625Sub"]["tau"]) < 1e-9
+    assert abs(out["st100"]["tau"] - out["st100Sub"]["tau"]) < 1e-9
+    assert (
+        out["activeBragg0"]
+        >= out["activeBragg80"]
+        >= out["activeBragg9625"]
+        >= out["activeBragg9995"]
+        >= out["activeBragg100"]
         >= 1
     )
-    assert out["st0"]["activeMorseCount"] > out["st9995"]["activeMorseCount"]
-    # At 100%, only the global top Morse extremum (and its exact Friedel mate) survives
-    assert out["st100"]["activeMorseCount"] <= 2
+    assert out["activeBragg0"] > out["activeBragg9995"]
+    # At 100%, only the #1 global Bragg antinode reflection (and any exact Friedel tie) survives
+    assert out["activeBragg100"] <= 2
     assert out["fills0"] > out["fills80"] > 0
     # 3D antinode pockets render independently of Im=0 and shrink monotonically 0% -> 80% -> 100%
     assert out["fillsImOff0"] > out["fillsImOff80"] > out["fillsImOff100"] > 0
-    assert any("3D Antinodes" in t for t in out["textsImOff80"])
+    assert any("Antinodes |" in t and "≥P80" in t for t in out["textsImOff80"])
     assert not any("Im[" in t for t in out["textsImOff80"])
     assert out["strokesAt80"] > 0
-    assert any("∇Re=0" in t for t in out["textsAfterHover"])
-    assert any("ellipsoids • dM≤1.65σ" in t for t in out["textsAfterHover"])
 
 
 def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
@@ -1453,7 +1469,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     sync_start = html.index(
         "const pct01Cur = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile"
     )
-    sync_end = html.index("const mahalSigma =", sync_start)
+    sync_end = html.index("const refName =", sync_start)
     sync_js_block = html[sync_start:sync_end]
 
     start_idx = html.index("function applyAntinodePercentile(pct01, announce)")
@@ -1506,9 +1522,9 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     }};
     const window = makeEl();
     const hasPhasedMtz = true;
+    const metricLbl = "Re(F₀*·ΔF)/|F₀|";
     const state = {{
       showAntinodes: true,
-      showMorseCapsules: true,
       stereoViewMode: "recip3d",
       antinodePercentile: 0.9995,
     }};
@@ -1516,7 +1532,7 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     let _lastWulffRenderSig = "x";
     function renderStereoInset() {{}}
     function renderDetector() {{}}
-    function announceDetectorMorseSummary() {{}}
+    function announceDetectorAntinodeSummary() {{}}
     {helpers_js}
     function syncNodalUI() {{
       {sync_js_block}
@@ -1659,41 +1675,9 @@ def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
     assert abs(res["pctAfterCancelledMove"] - 0.99) < 1e-7
 
 
-def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
-    """Verify anisotropic Mahalanobis precision tensor, full-sphere high-hkl Morse packing, and 2D detector UI."""
-    # 1. Exact anisotropic Mahalanobis distance along soft ridge vs stiff transverse axis
-    n = 41
-    h_ax = np.linspace(-3.0, 3.0, n)
-    H0, H1, H2 = np.meshgrid(h_ax, h_ax, h_ax, indexing="ij")
-    ub_iso = np.diag([0.1, 0.1, 0.1])
-
-    # Uniaxial ridge centered at (0.55, 0.0, 0.0):
-    # u(h) = 100 * exp(-0.5 * [1.0*(h - 0.55)^2 + 12.0*k^2 + 12.0*l^2])
-    # Exact P_h = -∇_h^2 u(h*) / u(h*) = diag(1.0, 12.0, 12.0):
-    #   - Peak (1, 0, 0) has Δh = (0.45, 0, 0) -> d_M = sqrt(1.0 * 0.45^2) = 0.45σ (INSIDE 1.0σ!)
-    #   - Peak (0, 1, 0) has Δh = (-0.55, 1.0, 0) -> d_M = sqrt(0.3025 + 12.0) = 3.51σ (OUTSIDE!)
-    re_ridge = 100.0 * np.exp(
-        -0.5 * (1.0 * (H0 - 0.55) ** 2 + 12.0 * H1**2 + 12.0 * H2**2)
-    )
-    im_ridge = 15.0 * H2
-    ext = extract_morse_maxima_3d(
-        re_ridge + 1j * im_ridge,
-        h_ax,
-        h_ax,
-        h_ax,
-        ub_iso,
-        mean_g_star=0.1,
-        g_max=0.6,
-    )
-    assert len(ext) == 1
-    ph = ext[0]["prec_h"]
-    assert np.isclose(ph[0], 1.0, rtol=0.06)
-    assert np.isclose(ph[1], 12.0, rtol=0.08)
-    assert np.isclose(ph[2], 12.0, rtol=0.08)
-    assert np.isclose(ext[0]["min_mahal"], 0.45, atol=0.04)
-    assert ext[0]["nearest_hkl"] == [1, 0, 0]
-
-    # 2. Full-sphere heterodyne Morse extraction reaches high-index reflections outside Origin 2.0×a* ROI
+def test_detector_bragg_antinodes_full_sphere_mapping(tmp_path):
+    """Verify full-sphere high-hkl Bragg antinode packing, signed +Re yellow / -Re purple detector peak rings, and raycast synthesis."""
+    # 1. Full-sphere heterodyne Bragg antinode extraction reaches high-index reflections outside Origin 2.0×a* ROI
     f_delta = tmp_path / "full_sphere_delta.mtz"
     f_ref = tmp_path / "full_sphere_ref.mtz"
     heavy = [((0.14, 0.27, 0.33), 24.0), ((0.46, 0.13, 0.61), 18.0)]
@@ -1721,23 +1705,27 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
         roi_grid_size=34,
         vortex_grid_size=28,
     )
-    assert nd["detector_morse_count"] > len(nd["morse_maxima"])
-    assert len(nd["detector_morse_b64"]) > 0
-    assert len(nd["detector_antinode_quantiles"]) == 101
+    assert nd["bragg_antinodes_count"] > 100
+    assert len(nd["bragg_antinodes_b64"]) > 0
+    assert len(nd["bragg_antinode_quantiles"]) == 101
 
     raw_f32 = np.frombuffer(
-        base64.b64decode(nd["detector_morse_b64"]), dtype="<f4"
-    ).reshape(-1, 15)
-    assert raw_f32.shape[0] == nd["detector_morse_count"]
+        base64.b64decode(nd["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    assert raw_f32.shape == (nd["bragg_antinodes_count"], 4)
     roi_r = float(nd["roi"]["radius_g"])
     g_ext = raw_f32[:, 0:3] @ ub.T
     outside_roi_idx = np.nonzero(np.linalg.norm(g_ext, axis=1) > roi_r * 1.4)[0]
     assert len(outside_roi_idx) >= 3
 
     # Build candidate Bragg peak list spanning high-index reflections outside the Origin 3D ROI
+    # across the full score range (from #1 down to lower percentiles) so percentile filtering is exercised.
     hi_peaks = []
     seen_hkl: set[tuple[int, int, int]] = set()
-    for row_i in outside_roi_idx[:40]:
+    sample_positions = np.linspace(
+        0, len(outside_roi_idx) - 1, min(40, len(outside_roi_idx)), dtype=int
+    )
+    for row_i in outside_roi_idx[sample_positions]:
         hc = raw_f32[row_i, 0:3]
         hk = (round(float(hc[0])), round(float(hc[1])), round(float(hc[2])))
         if hk == (0, 0, 0) or hk in seen_hkl:
@@ -1759,6 +1747,7 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
     pl = build_rainbow_zone_payload()
     pl["nodal_data"] = nd
     html = render_rainbow_html(pl)
+    assert 'id="btn-nodal-morse"' not in html
     assert 'id="slider-morse-mahal"' not in html
     assert 'id="lbl-morse-mahal"' not in html
 
@@ -1769,21 +1758,25 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
     {get_nodal_surfaces_js()}
     global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
     let strokeCalls = 0;
+    let ellipseCalls = 0;
+    const strokeColors = [];
     const mockCtx = {{
+      strokeStyle: "",
       setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
       beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
+      ellipse() {{ ellipseCalls++; }},
       translate() {{}}, rotate() {{}}, setLineDash() {{}},
       fillRect() {{}}, strokeRect() {{}}, roundRect() {{}}, clip() {{}},
       fillText() {{}}, drawImage() {{}},
       measureText: (txt) => ({{ width: String(txt).length * 6 }}),
-      stroke() {{ strokeCalls++; }},
+      stroke() {{ strokeCalls++; strokeColors.push(String(this.strokeStyle)); }},
       fill() {{}},
       createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
     }};
     const state = {{
       showStereo: true, stereoViewMode: "recip3d",
-      showAntinodes: true, showMorseCapsules: true,
-      antinodePercentile: 0.0, morseMahalSigma: 2.40,
+      showAntinodes: true,
+      antinodePercentile: 0.0,
       nodalRoiMode: "origin", nodalRoiRadiusMult: 2.0,
       dMin: 1.8, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
     }};
@@ -1824,158 +1817,106 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
     }};
 
     state.antinodePercentile = 0.0;
-    state.morseMahalSigma = 2.40;
-    const n24 = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, detOpts);
+    const nPct0 = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, detOpts);
 
     // Verify screen hit-testing resolves one of the matched high-index peaks outside the Origin 3D ROI
     let matchedPeak = null;
     for (const p of peaks) {{
-      const m = ctrl.getPeakMorseMatch(p.hkl);
+      const m = ctrl.getPeakBraggAntinode(p.hkl);
       if (m) {{ matchedPeak = p; break; }}
     }}
     const hitX = matchedPeak ? (2.0 * matchedPeak.det_x + 400.0) : -999;
     const hitY = matchedPeak ? (-300.0 * matchedPeak.det_y + 250.0) : -999;
-    const hitPeak = ctrl.findNearestDetectorMorsePeak(hitX, hitY);
+    const hitPeak = ctrl.findNearestDetectorAntinodePeak(hitX, hitY);
+    const missPeak = ctrl.findNearestDetectorAntinodePeak(5.0, 5.0);
 
-    state.morseMahalSigma = 1.00;
-    const n10 = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, detOpts);
+    state.antinodePercentile = 0.80;
+    const nPct80 = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, detOpts);
 
-    state.morseMahalSigma = 0.20;
-    const n02 = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, detOpts);
+    state.antinodePercentile = 0.98;
+    const nPct98 = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, detOpts);
 
-    state.morseMahalSigma = 2.40;
-    state.antinodePercentile = 0.90;
-    const nPct90 = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, detOpts);
-
-    // Verify getAllDetectorMorseHkls() and off-screen bank summary (totalMatched vs onScreenMatched)
-    const allHkls = ctrl.getAllDetectorMorseHkls();
+    // Verify getAllBraggAntinodeHkls() / getTopBraggAntinodeHkls() and off-screen bank summary (totalMatched vs onScreenMatched)
+    const allHkls = ctrl.getAllBraggAntinodeHkls();
+    const topHkls = ctrl.getTopBraggAntinodeHkls();
     state.antinodePercentile = 0.0;
-    state.morseMahalSigma = 2.40;
     const zoomedOffscreenOpts = Object.assign({{}}, detOpts, {{ affOffsetX: 50000.0 }});
-    const nOffscreen = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, zoomedOffscreenOpts);
-    const sumOffscreen = ctrl.getLastDetectorMorseSummary();
-
-    // Verify ROI invariance: perturbing local morse_maxima cannot alter canonical detector d_M / re_val
-    const beforeMatch = matchedPeak ? ctrl.getPeakMorseMatch(matchedPeak.hkl) : null;
-    if (matchedPeak) {{
-      const perturbed = Object.assign({{}}, {json.dumps(nd)}, {{
-        morse_maxima: [{{
-          hkl_cont: matchedPeak.hkl.slice(),
-          re_val: 1e-9,
-          im_val: 0.0,
-          prec_h: [999.0, 999.0, 999.0, 0.0, 0.0, 0.0],
-          axis_g: [0.0, 0.0, 1.0],
-          aspect: 1.0,
-        }}],
-      }});
-      ctrl.setNodalData(perturbed);
-    }}
-    const afterMatch = matchedPeak ? ctrl.getPeakMorseMatch(matchedPeak.hkl) : null;
-    const roiInvariant = Boolean(
-      beforeMatch &&
-      afterMatch &&
-      Math.abs(beforeMatch.dMahal - afterMatch.dMahal) < 1e-9 &&
-      Math.abs(beforeMatch.morse.re_val - afterMatch.morse.re_val) < 1e-9
-    );
+    const nOffscreen = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, zoomedOffscreenOpts);
+    const sumOffscreen = ctrl.getLastDetectorAntinodeSummary();
 
     console.log(JSON.stringify({{
-      n24, n10, n02, nPct90, nOffscreen,
+      nPct0, nPct80, nPct98, nOffscreen,
+      ellipseCalls,
+      hasSignedRingStroke: strokeColors.includes("#fde047") || strokeColors.includes("#e879f9"),
+      hasCyanTether: strokeColors.includes("#00e5ff"),
       totalMatchedOffscreen: sumOffscreen ? sumOffscreen.totalMatched : -1,
       onScreenMatchedOffscreen: sumOffscreen ? sumOffscreen.onScreenMatched : -1,
+      metricLabel: sumOffscreen ? sumOffscreen.metricLabel : "",
       hasBestPeak: Boolean(sumOffscreen && sumOffscreen.bestPeak),
       allHklsCount: Array.isArray(allHkls) ? allHkls.length : 0,
-      roiInvariant,
+      topHklsCount: Array.isArray(topHkls) ? topHkls.length : 0,
       strokeCalls,
       hitMatches: Boolean(matchedPeak && hitPeak && hitPeak.id === matchedPeak.id),
+      missIsNull: missPeak === null,
     }}));
     """
-    js_file = tmp_path / "run_det_morse.js"
+    js_file = tmp_path / "run_det_bragg_antinodes.js"
     js_file.write_text(js_driver, encoding="utf-8")
     proc = subprocess.run(
         ["node", str(js_file)], capture_output=True, text=True, check=True
     )
     out = json.loads(proc.stdout.strip())
-    assert out["n24"] >= 1
-    assert out["n24"] >= out["n10"] >= out["n02"]
-    assert out["n24"] >= out["nPct90"]
+    assert out["nPct0"] == len(hi_peaks)
+    assert out["nPct0"] >= out["nPct80"] >= out["nPct98"]
+    assert out["nPct0"] > out["nPct98"]
+    assert out["ellipseCalls"] == 0
+    assert out["hasSignedRingStroke"] is True
+    assert out["hasCyanTether"] is False
     assert out["nOffscreen"] == 0
-    assert out["totalMatchedOffscreen"] == out["n24"]
+    assert out["totalMatchedOffscreen"] == out["nPct0"]
     assert out["onScreenMatchedOffscreen"] == 0
+    assert out["metricLabel"] == "Re(F₀*·ΔF)/|F₀|"
     assert out["hasBestPeak"] is True
-    assert out["allHklsCount"] > 0
-    assert out["roiInvariant"] is True
+    assert out["allHklsCount"] == nd["bragg_antinodes_count"]
+    assert 512 <= out["topHklsCount"] <= 2048
     assert out["strokeCalls"] > 0
     assert out["hitMatches"] is True
+    assert out["missIsNull"] is True
 
-    # 3. Verify true G*-centered 2D triaxial covariance ellipse + cyan/blue (#00e5ff) tether handle
-    #    under an active cylindrical Laue detector raycast (non-empty panels, off-peak G* != G_hkl).
-    js_tether = f"""
+    # 2. Verify signed +Re yellow (#fde047) and -Re purple (#e879f9) rings render cleanly at exact peak positions
+    #    and hit-test accurately without any off-peak tether or covariance ellipse.
+    js_signed = f"""
     {get_nodal_surfaces_js()}
     global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
     const strokes = [];
-    const ellipses = [];
-    let curPath = [];
     const mockCtx = {{
       strokeStyle: "",
-      fillStyle: "",
       lineWidth: 1,
       globalAlpha: 1,
       setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
-      beginPath() {{ curPath = []; }},
-      closePath() {{}},
-      moveTo(x, y) {{ curPath.push(["M", x, y]); }},
-      lineTo(x, y) {{ curPath.push(["L", x, y]); }},
-      arc(x, y, r) {{ curPath.push(["A", x, y, r]); }},
-      ellipse(cx, cy, rMaj, rMin, theta) {{
-        ellipses.push({{ cx, cy, rMaj, rMin, theta }});
-        curPath.push(["E", cx, cy, rMaj, rMin, theta]);
-      }},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
       setLineDash() {{}},
-      stroke() {{ strokes.push({{ color: String(this.strokeStyle), width: this.lineWidth, path: curPath.slice() }}); }},
+      stroke() {{ strokes.push(String(this.strokeStyle)); }},
       fill() {{}},
     }};
     const ubMat = [[0.08, 0.0, 0.0], [0.0, 0.08, 0.0], [0.0, 0.0, 0.06]];
-    function projectG(hkl) {{
-      const gx = ubMat[0][0] * hkl[0], gy = ubMat[1][1] * hkl[1], gz = ubMat[2][2] * hkl[2];
-      const gn = Math.hypot(gx, gy, gz);
-      const sinTh = -gz / gn;
-      const kfx = 2 * sinTh * gx / gn;
-      const kfy = 2 * sinTh * gy / gn;
-      const kfz = 1 + 2 * sinTh * gz / gn;
-      const kfn = Math.hypot(kfx, kfy, kfz);
-      return {{
-        det_x: Math.atan2(kfx / kfn, kfz / kfn) * (180 / Math.PI),
-        det_y: kfy / kfn,
-      }};
-    }}
-    // Continuous Morse extremum G* displaced transversely from Bragg peak (4, 2, -5) by (+0.26, -0.18, 0.0)
-    const hPeak = [4, 2, -5];
-    const hStar = [4.26, 1.82, -5.00];
-    const pkDet = projectG(hPeak);
-    const starDet = projectG(hStar);
-
-    // Build 1-row 15-float detector_morse_b64 record with genuinely triaxial precision P_h = diag(5.5, 13.0, 26.0)
-    const row = new Float32Array([
-      hStar[0], hStar[1], hStar[2],
-      42.0, 0.0,
-      5.5, 13.0, 26.0, 0.0, 0.0, 0.0,
-      1.0, 0.0, 0.0,
-      2.6,
+    const rows = new Float32Array([
+      4, 2, -5, +42.0,
+      -4, 2, -5, -39.0,
     ]);
-    const b64 = Buffer.from(row.buffer).toString("base64");
+    const b64 = Buffer.from(rows.buffer).toString("base64");
     const synNd = {{
       has_phases: true,
       d_min: 1.6,
-      antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
-      detector_antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
-      morse_maxima: [],
-      detector_morse_count: 1,
-      detector_morse_b64: b64,
+      bragg_antinodes_metric_label: "Re(F₀*·ΔF)/|F₀|",
+      bragg_antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
+      bragg_antinodes_count: 2,
+      bragg_antinodes_b64: b64,
     }};
     const state = {{
       showStereo: true, stereoViewMode: "recip3d",
-      showAntinodes: true, showMorseCapsules: true,
-      antinodePercentile: 0.50, morseMahalSigma: 1.00,
+      showAntinodes: true,
+      antinodePercentile: 0.50,
       dMin: 1.6, lamMin: 0.5, lamMax: 10.0, activeZones: new Set(),
     }};
     const ctrl = createNodalSurfacesController({{
@@ -1989,16 +1930,9 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
       getActiveIncidentBeam: () => [0, 0, 1],
       getActiveSampleOffsetLab: () => [0, 0, 0],
       buildFullFaceDetectorRaycastPanels: () => [{{ bank: 0 }}],
-      projectRayToDetectorWithGap: (kf) => ({{
-        onPanel: true,
-        visible: true,
-        bank: 0,
-        det_x: Math.atan2(kf[0], kf[2]) * (180 / Math.PI),
-        det_y: kf[1],
-        det_el: Math.asin(Math.max(-1, Math.min(1, kf[1]))) * (180 / Math.PI),
-      }}),
+      projectRayToDetectorWithGap: () => ({{ onPanel: true, visible: true, bank: 0 }}),
       isSphericalDetectorView: () => false,
-      detToScreen: (az, y) => [-550 + az * 12.0, 380 - y * 600.0],
+      detToScreen: (az, y) => [400 + az * 4.0, 250 - y * 300.0],
       projectToWulff: () => [0, 0, 1, 1, 1],
       getColorCrossover: () => 0.38,
       getActiveZoneObjects: () => [],
@@ -2009,82 +1943,39 @@ def test_detector_morse_mahalanobis_full_sphere_mapping(tmp_path):
       onUpdated: () => {{}},
     }});
 
-    const peakObj = {{ id: 77, hkl: hPeak, det_x: pkDet.det_x, det_y: pkDet.det_y, det_el: 0.0 }};
-    const opts = {{
-      peaks: [peakObj],
-      affScaleX: 12.0,
-      affOffsetX: -550.0,
-      affScaleY: -600.0,
-      affOffsetY: 380.0,
+    const pPos = {{ id: 77, hkl: [4, 2, -5], det_x: -30.0, det_y: 0.10, det_el: 5.0 }};
+    const pNeg = {{ id: 78, hkl: [-4, 2, -5], det_x: +30.0, det_y: -0.10, det_el: -5.0 }};
+    const nDrawn = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, {{
+      peaks: [pPos, pNeg],
+      affScaleX: 4.0,
+      affOffsetX: 400.0,
+      affScaleY: -300.0,
+      affOffsetY: 250.0,
       baseR: 3.5,
       getPeakVert: (p) => p.det_y,
       isPeakHighlighted: () => false,
-    }};
-
-    state.morseMahalSigma = 1.00;
-    ellipses.length = 0; strokes.length = 0;
-    const nAt1 = ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, opts);
-    const ell1 = ellipses[0];
-    const cyanTethers = strokes.filter((s) => s.color === "#00e5ff" && s.path.length === 2 && s.path[0][0] === "M" && s.path[1][0] === "L");
-
-    const xStarExp = 12.0 * starDet.det_x - 550.0;
-    const yStarExp = -600.0 * starDet.det_y + 380.0;
-    const xPeakExp = 12.0 * pkDet.det_x - 550.0;
-    const yPeakExp = -600.0 * pkDet.det_y + 380.0;
-
-    const hitOnEll = ctrl.findNearestDetectorMorsePeak(xStarExp, yStarExp);
-    const hitOnPeak = ctrl.findNearestDetectorMorsePeak(xPeakExp, yPeakExp);
-    const hitFarAway = ctrl.findNearestDetectorMorsePeak(50.0, 50.0);
-
-    // Increase σ to 2.0 -> 2D covariance ellipse scales up directly with σ!
-    state.morseMahalSigma = 2.00;
-    ellipses.length = 0;
-    ctrl.renderDetectorMorseExtrema(mockCtx, 800, 500, opts);
-    const ell2 = ellipses[0];
-
+    }});
+    const hitPos = ctrl.findNearestDetectorAntinodePeak(4.0 * (-30.0) + 400.0, -300.0 * 0.10 + 250.0);
+    const hitNeg = ctrl.findNearestDetectorAntinodePeak(4.0 * (30.0) + 400.0, -300.0 * (-0.10) + 250.0);
     console.log(JSON.stringify({{
-      nAt1,
-      ell1, ell2,
-      xStarExp, yStarExp, xPeakExp, yPeakExp,
-      tetherCount: cyanTethers.length,
-      tetherStart: cyanTethers[0] ? cyanTethers[0].path[0] : null,
-      tetherEnd: cyanTethers[0] ? cyanTethers[0].path[1] : null,
-      hitOnEllId: hitOnEll ? hitOnEll.id : null,
-      hitOnPeakId: hitOnPeak ? hitOnPeak.id : null,
-      hitFarAwayId: hitFarAway ? hitFarAway.id : null,
+      nDrawn,
+      hasYellow: strokes.includes("#fde047"),
+      hasPurple: strokes.includes("#e879f9"),
+      hitPosId: hitPos ? hitPos.id : null,
+      hitNegId: hitNeg ? hitNeg.id : null,
     }}));
     """
-    js_tether_file = tmp_path / "run_det_tether.js"
-    js_tether_file.write_text(js_tether, encoding="utf-8")
-    proc_t = subprocess.run(
-        ["node", str(js_tether_file)], capture_output=True, text=True, check=True
+    js_signed_file = tmp_path / "run_det_signed_antinodes.js"
+    js_signed_file.write_text(js_signed, encoding="utf-8")
+    proc_r = subprocess.run(
+        ["node", str(js_signed_file)], capture_output=True, text=True, check=True
     )
-    t_out = json.loads(proc_t.stdout.strip())
-    assert t_out["nAt1"] == 1
-    # Separation between peak centroid and true G* is substantial (> 15 px), and ellipse is centered on G*!
-    sep_px = float(
-        np.hypot(
-            t_out["xStarExp"] - t_out["xPeakExp"],
-            t_out["yStarExp"] - t_out["yPeakExp"],
-        )
-    )
-    assert sep_px > 15.0
-    assert abs(t_out["ell1"]["cx"] - t_out["xStarExp"]) < 1e-4
-    assert abs(t_out["ell1"]["cy"] - t_out["yStarExp"]) < 1e-4
-    assert t_out["ell1"]["rMaj"] > t_out["ell1"]["rMin"] * 1.15
-    # Doubling σ doubles the projected 2D covariance ellipse radii!
-    assert np.isclose(t_out["ell2"]["rMaj"] / t_out["ell1"]["rMaj"], 2.0, rtol=0.05)
-    assert np.isclose(t_out["ell2"]["rMin"] / t_out["ell1"]["rMin"], 2.0, rtol=0.05)
-    # Cyan/blue tether connects G* ellipse center directly to Bragg peak centroid
-    assert t_out["tetherCount"] >= 1
-    assert abs(t_out["tetherStart"][1] - t_out["xStarExp"]) < 1e-4
-    assert abs(t_out["tetherStart"][2] - t_out["yStarExp"]) < 1e-4
-    assert abs(t_out["tetherEnd"][1] - t_out["xPeakExp"]) < 1e-4
-    assert abs(t_out["tetherEnd"][2] - t_out["yPeakExp"]) < 1e-4
-    # Both the G* ellipse and the peak centroid handle select peak #77; distant click misses
-    assert t_out["hitOnEllId"] == 77
-    assert t_out["hitOnPeakId"] == 77
-    assert t_out["hitFarAwayId"] is None
+    r_out = json.loads(proc_r.stdout.strip())
+    assert r_out["nDrawn"] == 2
+    assert r_out["hasYellow"] is True
+    assert r_out["hasPurple"] is True
+    assert r_out["hitPosId"] == 77
+    assert r_out["hitNegId"] == 78
 
 
 def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
@@ -2128,7 +2019,7 @@ def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
       wulffYawDeg: 0.0, wulffPitchDeg: 0.0, recip3dZoom: 1.0, wulffExpanded: true,
       showWulffFriedel: false, showZoneArcs: false,
       showNodalSurfacesRe: false, showNodalSurfacesIm: false,
-      showPhaseVortices: false, showAntinodes: false, showMorseCapsules: false,
+      showPhaseVortices: false, showAntinodes: false,
       nodalRoiMode: "origin", nodalRoiRadiusMult: 2.5,
       dMin: 1.6, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
     }};
@@ -2138,7 +2029,6 @@ def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
       roi: {{ mode: "origin", center_g: [0, 0, 0], radius_g: 0.0625, mean_g_star: 0.025 }},
       brick: {{ center_g: [0, 0, 0], radius_g: 0.0625, mean_g_star: 0.025 }},
       antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i),
-      morse_maxima: [],
     }};
     const ctrl = createNodalSurfacesController({{
       initialNodalData: phasedNd,
@@ -3303,56 +3193,24 @@ console.log(JSON.stringify({
 
 
 def test_all_peaks_bragg_visibility_and_interactive_3d_roi_resize(tmp_path: Path):
-    """Verify All-Peaks scope, Peaks visibility switch preserving Morse extrema, crosshairs Reset 3D, removed Wulff color selector, and interactive 3D spherical ROI resizing."""
+    """Verify All-Peaks scope, Peaks visibility switch preserving Antinode peaks, crosshairs Reset 3D, removed Wulff color selector, and interactive 3D spherical ROI resizing."""
     if shutil.which("node") is None:
         pytest.skip("node not available")
 
     import re
 
     # Cubic cell a = 10 Å (UB = diag(0.1, 0.1, 0.1)), d_min = 2.0 Å (|hkl| <= 5), lam_range = [1.0, 4.5] Å (2d > 1.0 Å always satisfied for d >= 2.0 Å).
-    # Reflection (2, 0, -2) satisfies Laue diffraction on the detector at R = I, while global Morse extremum at (0, 0, +4) has G_z > 0 (blind zone at R = I!).
-    morse_rows = np.array(
+    # Reflection (2, 0, -2) satisfies Laue diffraction on the detector at R = I, while global Bragg antinode at (0, 0, +4) has G_z > 0 (blind zone at R = I!).
+    antinode_rows = np.array(
         [
-            # Global Morse extremum right at blind-zone reflection (0, 0, 4) [d = 2.5 Å >= 2.0 Å, 2d = 5.0 Å > 1.0 Å, outside Ewald horn at R=I!]
-            [
-                0.02,
-                0.0,
-                3.98,
-                85.0,
-                0.0,
-                6.0,
-                6.0,
-                6.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-            ],
-            # Second Morse extremum near detector-visible reflection (2, 0, -2)
-            [
-                1.95,
-                0.0,
-                -2.02,
-                62.0,
-                0.0,
-                6.0,
-                6.0,
-                6.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-            ],
+            # Global Bragg antinode at blind-zone reflection (0, 0, 4) [d = 2.5 Å >= 2.0 Å, 2d = 5.0 Å > 1.0 Å, outside Ewald horn at R=I!]
+            [0.0, 0.0, 4.0, 85.0],
+            # Second Bragg antinode at detector-visible reflection (2, 0, -2)
+            [2.0, 0.0, -2.0, 62.0],
         ],
         dtype="<f4",
     )
-    morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
+    antinodes_b64 = base64.b64encode(antinode_rows.tobytes()).decode("ascii")
     nodal_data = {
         "has_phases": True,
         "d_min": 2.0,
@@ -3368,26 +3226,10 @@ def test_all_peaks_bragg_visibility_and_interactive_3d_roi_resize(tmp_path: Path
             "mean_g_star": 0.10,
         },
         "antinode_quantiles": [float(i) for i in range(101)],
-        "detector_antinode_quantiles": [float(i) for i in range(101)],
-        "morse_maxima": [
-            {
-                "hkl_cont": [0.02, 0.0, 3.98],
-                "g_vec": [0.002, 0.0, 0.398],
-                "re_val": 85.0,
-                "im_val": 0.0,
-                "abs_val": 85.0,
-                "sign": 1,
-                "prec_h": [6.0, 6.0, 6.0, 0.0, 0.0, 0.0],
-                "axes_g": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                "semi_1sigma_g": [0.04, 0.04, 0.04],
-                "axis_g": [0.0, 0.0, 1.0],
-                "aspect": 1.0,
-                "radius_g": 0.04,
-                "half_len_g": 0.0,
-            }
-        ],
-        "detector_morse_count": 2,
-        "detector_morse_b64": morse_b64,
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)/|F₀|",
+        "bragg_antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinodes_count": 2,
+        "bragg_antinodes_b64": antinodes_b64,
     }
     payload = {
         "instrument": "MANDI",
@@ -3617,9 +3459,8 @@ const {
 state.showStereo = true;
 state.wulffExpanded = true;
 state.stereoViewMode = "recip3d";
-state.showMorseCapsules = true;
+state.showAntinodes = true;
 state.antinodePercentile = 0.50;
-state.morseMahalSigma = 1.50;
 syncWulffUI();
 syncNodalUI();
 
@@ -3632,15 +3473,15 @@ btnScope.click();
 const scope2 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
 // Verify blind-zone reflection (0, 0, 4) [G_z > 0, outside Ewald horn at R=I!] is present in All-Peaks!
 const allPool = getAllReciprocalPeaksPool();
-const blindMorsePeak = allPool.find(p => p.hkl[0] === 0 && p.hkl[1] === 0 && p.hkl[2] === 4);
+const blindAntinodePeak = allPool.find(p => p.hkl[0] === 0 && p.hkl[1] === 0 && p.hkl[2] === 4);
 btnScope.click();
 const scope3 = { mode: state.wulffScope, lbl: btnScope.textContent };
 
-// Switch back to All-Peaks for global Morse inspection
+// Switch back to All-Peaks for global Bragg antinode inspection
 state.wulffScope = "all_peaks";
 syncWulffUI();
 
-// B. Peaks visibility switch (#btn-nodal-peaks): ON by default -> toggling OFF hides ordinary peaks while keeping Morse-highlighted peaks!
+// B. Peaks visibility switch (#btn-nodal-peaks): ON by default -> toggling OFF hides ordinary peaks while keeping Antinode-highlighted peaks!
 const defaultShowPeaks = state.showBraggPeaks === true && getEl("btn-nodal-peaks").classList.contains("active-btn");
 renderStereoInset(true);
 // Count clickable 3D Bragg peaks with Peaks ON vs Peaks OFF
@@ -3658,7 +3499,7 @@ nodalCtrl.invalidate3D();
 renderStereoInset(true);
 const recipPeaksOn = count3DPeaks();
 
-// Detector hit-test for Morse peak #1 (2,0,-2) vs ordinary non-Morse peak #2 (1,1,-2)
+// Detector hit-test for Antinode peak #1 (2,0,-2) vs ordinary non-Antinode peak #2 (1,1,-2)
 renderDetector();
 const [p1x, p1y] = detToScreen(PEAKS[0].det_x, getPeakVert(PEAKS[0]), 600, 600, 0.0);
 const [p2x, p2y] = detToScreen(PEAKS[1].det_x, getPeakVert(PEAKS[1]), 600, 600, 0.0);
@@ -3674,12 +3515,16 @@ nodalCtrl.invalidate3D();
 renderStereoInset(true);
 const recipPeaksOff = count3DPeaks();
 
-// Also check 2D Wulff view when Peaks is OFF: only Morse-matched reflections survive!
+// Also check 2D Wulff view when Peaks is OFF: only Antinode-matched reflections survive,
+// and clicking #btn-nodal-antinodes toggles highlights cleanly without forcing 3D mode!
 state.stereoViewMode = "wulff2d";
 const wulffVisOff = getWulffLodState().visiblePeaks.slice();
 renderStereoInset(true);
-const detHitOff1 = findNearestPeakDetector(p1x, p1y); // Morse-matched peak (2,0,-2) MUST remain selectable!
+const detHitOff1 = findNearestPeakDetector(p1x, p1y); // Antinode-matched peak (2,0,-2) MUST remain selectable!
 const detHitOff2 = findNearestPeakDetector(p2x, p2y); // Ordinary peak (1,1,-2) MUST be hidden!
+getEl("btn-nodal-antinodes").click();
+const modeStayedWulffAfterAntiClick = (state.stereoViewMode === "wulff2d" && state.showAntinodes === false);
+getEl("btn-nodal-antinodes").click();
 
 // Turn Peaks back ON and return to 3D Reciprocal Space
 getEl("btn-nodal-peaks").click();
@@ -3750,8 +3595,9 @@ const tauPctAfterHover = state.antinodePercentile;
 
 console.log(JSON.stringify({
   scope0, scope1, scope2, scope3,
-  blindMorsePeakFound: Boolean(blindMorsePeak),
-  blindMorseOutOfHorn: blindMorsePeak ? blindMorsePeak._inEwaldHorn === false : false,
+  blindAntinodePeakFound: Boolean(blindAntinodePeak),
+  blindAntinodeOutOfHorn: blindAntinodePeak ? blindAntinodePeak._inEwaldHorn === false : false,
+  modeStayedWulffAfterAntiClick,
   defaultShowPeaks,
   toggledShowPeaks,
   btnPeaksActiveAfterToggle,
@@ -3792,21 +3638,22 @@ console.log(JSON.stringify({
     assert out["scope2"]["mode"] == "all_peaks" and out["scope2"]["lbl"] == "All-Peaks"
     assert out["scope2"]["count"] > 200  # full |hkl| <= 5 reciprocal sphere!
     assert out["scope3"]["mode"] == "single_frame" and out["scope3"]["lbl"] == "1-Frame"
-    assert out["blindMorsePeakFound"] is True
+    assert out["blindAntinodePeakFound"] is True
+    assert out["modeStayedWulffAfterAntiClick"] is True
 
-    # B. Peaks visibility switch: ON by default; OFF hides ordinary peaks while keeping Morse-matched peaks!
+    # B. Peaks visibility switch: ON by default; OFF hides ordinary peaks while keeping Antinode-highlighted peaks!
     assert out["defaultShowPeaks"] is True
     assert out["toggledShowPeaks"] is False
     assert out["btnPeaksActiveAfterToggle"] is False
     assert out["recipPeaksOnCount"] > 50
     assert (
         1 <= out["recipPeaksOffCount"] <= 4
-    )  # ONLY Morse-matched peaks (+ Friedel mates if any) remain!
+    )  # ONLY Antinode-matched peaks (+ Friedel mates if any) remain!
     assert any(h == [0, 0, 4] or h == [2, 0, -2] for h in out["recipPeaksOffHkls"])
     assert out["detHitOn1Id"] == 1 and out["detHitOn2Id"] == 2
     assert (
         out["detHitOff1Id"] == 1
-    )  # Morse-highlighted peak stays visible & selectable!
+    )  # Antinode-highlighted peak stays visible & selectable!
     assert out["detHitOff2Id"] is None  # Ordinary Bragg peak hidden!
 
     # C. Interactive 3D spherical ROI click, drag, wheel resize, and Escape deselect
@@ -3826,8 +3673,8 @@ console.log(JSON.stringify({
     assert np.isclose(out["tauPctAfterHover"], 0.50, atol=1e-6)
 
 
-def test_all_peaks_lod_and_solid_dashed_roi_morse_boundary_resize(tmp_path: Path):
-    """Verify All-Peaks Wulff/3D LOD pruning, constant-thickness solid/dashed ROI & Morse boundaries, two-triangle cursor, unpressed-cursor immunity, and global Morse sigma resizing."""
+def test_all_peaks_lod_and_solid_dashed_roi_boundary_resize(tmp_path: Path):
+    """Verify All-Peaks Wulff/3D LOD pruning, constant-thickness solid/dashed ROI boundary, two-triangle cursor, unpressed-cursor immunity, and zero Morse ellipsoids."""
     if shutil.which("node") is None:
         pytest.skip("node not available")
 
@@ -3835,48 +3682,14 @@ def test_all_peaks_lod_and_solid_dashed_roi_morse_boundary_resize(tmp_path: Path
 
     # Large cell (a = 22 Å, UB = diag(0.04545, ...)) with d_min = 1.6 Å -> > 8,000 reflections in All-Peaks!
     a_star = 1.0 / 22.0
-    morse_rows = np.array(
+    antinode_rows = np.array(
         [
-            # Morse #1 inside ROI near (2, 0, -2) [also visible on detector!]
-            [
-                2.04,
-                0.0,
-                -1.96,
-                95.0,
-                0.0,
-                5.0,
-                9.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.35,
-            ],
-            # Morse #2 inside ROI near (-1, 2, 0) [distinct 3D ellipsoid that must scale simultaneously!]
-            [
-                -1.03,
-                1.97,
-                0.02,
-                88.0,
-                0.0,
-                8.0,
-                4.5,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.40,
-            ],
+            [2.0, 0.0, -2.0, 95.0],
+            [-1.0, 2.0, 0.0, -88.0],
         ],
         dtype="<f4",
     )
-    morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
+    antinodes_b64 = base64.b64encode(antinode_rows.tobytes()).decode("ascii")
     nodal_data = {
         "has_phases": True,
         "d_min": 1.6,
@@ -3893,44 +3706,11 @@ def test_all_peaks_lod_and_solid_dashed_roi_morse_boundary_resize(tmp_path: Path
         },
         "antinode_quantiles": [float(i) for i in range(101)],
         "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
-        "detector_antinode_quantiles": [float(i) for i in range(101)],
-        "detector_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
-        "morse_maxima": [
-            {
-                "hkl_cont": [2.04, 0.0, -1.96],
-                "pos_g": [2.04 * a_star, 0.0, -1.96 * a_star],
-                "g_vec": [2.04 * a_star, 0.0, -1.96 * a_star],
-                "re_val": 95.0,
-                "im_val": 0.0,
-                "abs_val": 95.0,
-                "sign": 1,
-                "prec_h": [5.0, 9.0, 9.0, 0.0, 0.0, 0.0],
-                "axes_g": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                "semi_1sigma_g": [0.020, 0.015, 0.015],
-                "axis_g": [1.0, 0.0, 0.0],
-                "aspect": 1.33,
-                "radius_g": 0.015,
-                "half_len_g": 0.005,
-            },
-            {
-                "hkl_cont": [-1.03, 1.97, 0.02],
-                "pos_g": [-1.03 * a_star, 1.97 * a_star, 0.02 * a_star],
-                "g_vec": [-1.03 * a_star, 1.97 * a_star, 0.02 * a_star],
-                "re_val": 88.0,
-                "im_val": 0.0,
-                "abs_val": 88.0,
-                "sign": 1,
-                "prec_h": [8.0, 4.5, 9.0, 0.0, 0.0, 0.0],
-                "axes_g": [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-                "semi_1sigma_g": [0.021, 0.016, 0.015],
-                "axis_g": [0.0, 1.0, 0.0],
-                "aspect": 1.35,
-                "radius_g": 0.016,
-                "half_len_g": 0.005,
-            },
-        ],
-        "detector_morse_count": 2,
-        "detector_morse_b64": morse_b64,
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)/|F₀|",
+        "bragg_antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "bragg_antinodes_count": 2,
+        "bragg_antinodes_b64": antinodes_b64,
     }
     payload = {
         "instrument": "MANDI",
@@ -4125,9 +3905,8 @@ const {
 state.showStereo = true;
 state.wulffExpanded = true;
 state.wulffScope = "all_peaks";
-state.showMorseCapsules = true;
+state.showAntinodes = true;
 state.antinodePercentile = 0.20;
-state.morseMahalSigma = 1.00;
 state.nodalRoiRadiusMult = 4.5;
 syncWulffUI();
 syncNodalUI();
@@ -4142,12 +3921,12 @@ const totalAllPeaks = getWulffPoolCache().uniquePeaks.length;
 state.stereoViewMode = "wulff2d";
 state.wulffZoom = 0.75;
 const wulffZoomedOutVis = getWulffLodState().visiblePeaks.slice();
-const morseSurvivedZoomOut = wulffZoomedOutVis.some(p => p.hkl[0] === 2 && p.hkl[1] === 0 && p.hkl[2] === -2);
+const antinodeSurvivedZoomOut = wulffZoomedOutVis.some(p => p.hkl[0] === 2 && p.hkl[1] === 0 && p.hkl[2] === -2);
 
 state.wulffZoom = 5.0;
 const wulffZoomedInVis = getWulffLodState().visiblePeaks.slice();
 
-// 2. 3D All-Peaks zoomed-out LOD + O(|Morse|) fast path when Peaks is OFF
+// 2. 3D All-Peaks zoomed-out LOD + O(|Antinodes|) fast path when Peaks is OFF
 state.stereoViewMode = "recip3d";
 state.recip3dZoom = 0.35;
 stereoArcs.length = 0;
@@ -4219,73 +3998,22 @@ const multAfterPinnedAwayWheel = state.nodalRoiRadiusMult;
 globalThis.dispatchWindowEvent({ type: "keydown", key: "Escape" });
 const resizingAfterEscape = nodalCtrl.isRoiResizing();
 
-// 4. Unified Morse sigma boundary resize across 3D ellipsoids and 2D detector ellipses
-state.morseMahalSigma = 1.00;
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-renderDetector();
-
-// Locate a 3D Morse ellipsoid silhouette boundary point (avoiding direct Bragg peak hit)
-let morse3dEdge = null;
-for (let py = 60; py <= 540 && !morse3dEdge; py += 2) {
-  for (let px = 60; px <= 540; px += 2) {
-    const mh = nodalCtrl.hitTestMorse3D(px, py);
-    if (mh && mh.hitRing && !nodalCtrl.findNearestPeak3D(px, py, Math.max(4.0, mh.ringErr))) {
-      morse3dEdge = { x: px, y: py, cx: mh.cx, cy: mh.cy, ux: (px - mh.cx) / Math.max(1e-6, Math.hypot(px - mh.cx, py - mh.cy)), uy: (py - mh.cy) / Math.max(1e-6, Math.hypot(px - mh.cx, py - mh.cy)) };
-      break;
-    }
-  }
-}
-
-// Measure second 3D Morse ellipsoid radius & 2D detector ellipse radius BEFORE resizing Morse #1
+// 4. Verify ZERO covariance ellipses are drawn in 3D or 2D Detector (replaced by clean circular Bragg rings!)
 stereoStrokes.length = 0;
+detStrokes.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
-const stereoEllipsesBefore = stereoStrokes.filter(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
-const stereoOtherMorseRxBefore = stereoEllipsesBefore.length >= 2 ? stereoEllipsesBefore[0].ops.find(op => op[0] === "E")[3] : null;
-detStrokes.length = 0;
 renderDetector();
-const detEllipseBefore = detStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
-
-// Hover onto 3D Morse boundary (buttons: 0) -> dashed becomes solid & two-triangle cursor appears, sigma unchanged!
-stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 0, clientX: sRect.left + morse3dEdge.x, clientY: sRect.top + morse3dEdge.y, preventDefault() {} });
-const morseResizingOnHover = nodalCtrl.isMorseResizing();
-const morseCursorOnHover = stereoCanvas.style.cursor;
-const sigmaAfterUnpressedHover = state.morseMahalSigma;
-
-// Drag 3D Morse boundary outward -> scales state.morseMahalSigma globally AND scales 2D detector ellipses!
-stereoCanvas.dispatchEvent({ type: "mousedown", button: 0, buttons: 1, clientX: sRect.left + morse3dEdge.x, clientY: sRect.top + morse3dEdge.y, preventDefault() {} });
-stereoCanvas.dispatchEvent({
-  type: "mousemove",
-  buttons: 1,
-  clientX: sRect.left + morse3dEdge.x + morse3dEdge.ux * 22.0,
-  clientY: sRect.top + morse3dEdge.y + morse3dEdge.uy * 22.0,
-  preventDefault() {},
-});
-globalThis.dispatchWindowEvent({ type: "mouseup", clientX: sRect.left + morse3dEdge.x + morse3dEdge.ux * 22.0, clientY: sRect.top + morse3dEdge.y + morse3dEdge.uy * 22.0 });
-const sigmaAfter3dDrag = state.morseMahalSigma;
-
-stereoStrokes.length = 0;
-nodalCtrl.invalidate3D();
-renderStereoInset(true);
-const stereoEllipsesAfter = stereoStrokes.filter(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
-const stereoOtherMorseRxAfter = stereoEllipsesAfter.length >= 2 ? stereoEllipsesAfter[0].ops.find(op => op[0] === "E")[3] : null;
-
-detStrokes.length = 0;
-renderDetector();
-const detEllipseAfter3dDrag = detStrokes.find(s => !String(s.strokeStyle).startsWith("rgba(7,") && s.ops.some(op => op[0] === "E"));
-
-// Also resize from 2D Detector Morse ellipse boundary via wheel while highlighted!
-const detCanvas = getEl("canvas-detector");
-detCanvas.dispatchEvent({ type: "wheel", deltaY: 90, clientX: 300, clientY: 300, preventDefault() {} });
-const sigmaAfterDetWheel = state.morseMahalSigma;
+const stereoEllipsesCount = stereoStrokes.filter(s => s.ops.some(op => op[0] === "E")).length;
+const detEllipsesCount = detStrokes.filter(s => s.ops.some(op => op[0] === "E")).length;
+const detHasYellowRing = detStrokes.some(s => s.strokeStyle === "#fde047" && s.ops.some(op => op[0] === "A"));
 
 console.log(JSON.stringify({
   poolCachedRefEqual,
   totalAllPeaks,
   wulffZoomedOutCount: wulffZoomedOutVis.length,
   wulffZoomedInCount: wulffZoomedInVis.length,
-  morseSurvivedZoomOut,
+  antinodeSurvivedZoomOut,
   arcs3dZoomedOutPeaksOn,
   arcs3dZoomedOutPeaksOff,
   roiR025: roiHitZoom025 ? roiHitZoom025.rPx : null,
@@ -4305,18 +4033,9 @@ console.log(JSON.stringify({
   stillResizingAwayWhenPinned,
   multAfterPinnedAwayWheel,
   resizingAfterEscape,
-  morse3dEdgeFound: Boolean(morse3dEdge),
-  morseResizingOnHover,
-  morseCursorOnHover,
-  sigmaAfterUnpressedHover,
-  sigmaAfter3dDrag,
-  sigmaAfterDetWheel,
-  stereoOtherMorseRxBefore,
-  stereoOtherMorseRxAfter,
-  detEllipseDashWhenNotResizing: detEllipseBefore ? detEllipseBefore.dash : null,
-  detEllipseDashWhenResizing: detEllipseAfter3dDrag ? detEllipseAfter3dDrag.dash : null,
-  detEllipseRxBefore: detEllipseBefore ? detEllipseBefore.ops.find(op => op[0] === "E")[3] : null,
-  detEllipseRxAfter3dDrag: detEllipseAfter3dDrag ? detEllipseAfter3dDrag.ops.find(op => op[0] === "E")[3] : null,
+  stereoEllipsesCount,
+  detEllipsesCount,
+  detHasYellowRing,
 }));
 """
     )
@@ -4332,9 +4051,9 @@ console.log(JSON.stringify({
     assert out["totalAllPeaks"] > 4000
     assert 200 < out["wulffZoomedOutCount"] < 450
     assert out["wulffZoomedInCount"] > out["wulffZoomedOutCount"] * 1.4
-    assert out["morseSurvivedZoomOut"] is True
+    assert out["antinodeSurvivedZoomOut"] is True
 
-    # 2. 3D All-Peaks zoomed-out LOD + instant O(|Morse|) rendering when Peaks is OFF
+    # 2. 3D All-Peaks zoomed-out LOD + instant O(|Antinodes|) rendering when Peaks is OFF
     assert out["arcs3dZoomedOutPeaksOn"] < out["totalAllPeaks"] * 0.25
     assert out["arcs3dZoomedOutPeaksOff"] <= 20
 
@@ -4357,21 +4076,14 @@ console.log(JSON.stringify({
     assert out["multAfterPinnedAwayWheel"] > out["multBeforeUnpressed"] * 1.04
     assert out["resizingAfterEscape"] is False
 
-    # 4. Unified Morse sigma boundary resize (3D ellipsoid <-> 2D detector ellipse, dashed -> solid, two-triangle cursor)
-    assert out["morse3dEdgeFound"] is True
-    assert out["morseResizingOnHover"] is True
-    assert out["morseCursorOnHover"].startswith('url("data:image/svg+xml,')
-    assert np.isclose(out["sigmaAfterUnpressedHover"], 1.00, atol=1e-9)
-    assert out["sigmaAfter3dDrag"] > 1.15
-    assert len(out["detEllipseDashWhenNotResizing"]) == 2  # dashed before resizing
-    assert out["detEllipseDashWhenResizing"] == []  # solid while resize mode active!
-    assert out["stereoOtherMorseRxAfter"] > out["stereoOtherMorseRxBefore"] * 1.12
-    assert out["detEllipseRxAfter3dDrag"] > out["detEllipseRxBefore"] * 1.12
-    assert out["sigmaAfterDetWheel"] < out["sigmaAfter3dDrag"]
+    # 4. Zero covariance ellipses in 3D or 2D Detector; detector renders clean circular +Re yellow ring
+    assert out["stereoEllipsesCount"] == 0
+    assert out["detEllipsesCount"] == 0
+    assert out["detHasYellowRing"] is True
 
 
-def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
-    """Verify full-extent 3D spatial octree LOD, zero-pop rotation/zoom, and bright yellow/purple in-view Morse color highlights."""
+def test_pop_free_all_peaks_lod_and_bragg_antinode_highlights(tmp_path: Path):
+    """Verify full-extent integer-dyadic 3D LOD, zero-pop rotation/zoom, and bright yellow/purple in-view Bragg Antinode color highlights."""
     if shutil.which("node") is None:
         pytest.skip("node not available")
 
@@ -4381,85 +4093,21 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
     # while sceneBounds.radius = 3.5 * a* = 0.175 Å^-1 (4.57× smaller than g_max!), reproducing the exact zoomed-out
     # detector-wireframe vs inner-sphere regime.
     a_star = 0.05
-    # Four Morse extrema:
-    # A: (6, 0, -6)    -> Re = +96.0 (>0), d = 2.357 Å >= 1.25, at Rg=I hits +x Bank 1 -> inView=true (bright yellow #fde047)
-    # B: (0, 6, -6)    -> Re = -92.0 (<0), d = 2.357 Å >= 1.25, 90° away around z -> inView=false at Rg=I, becomes inView=true (bright purple #e879f9) at φ=-90°!
-    # C: (0, 8, 0)     -> Re = +88.0 (>0), d = 2.500 Å >= 1.25, off detector -> inView=false
+    # Four discrete Bragg antinode reflections:
+    # A: (6, 0, -6)    -> score = +96.0 (>0), d = 2.357 Å >= 1.25, at Rg=I hits +x Bank 1 -> inView=true (bright yellow #fde047)
+    # B: (0, 6, -6)    -> score = -92.0 (<0), d = 2.357 Å >= 1.25, 90° away around z -> inView=false at Rg=I, becomes inView=true (bright purple #e879f9) at φ=-90°!
+    # C: (0, 8, 0)     -> score = +88.0 (>0), d = 2.500 Å >= 1.25, off detector -> inView=false
     # D: (14, 0, -14)  -> d = 1.010 Å < d_min = 1.25 -> excluded by resolution filter (no out-of-limits stub)
-    morse_rows = np.array(
+    antinode_rows = np.array(
         [
-            [
-                6.02,
-                0.0,
-                -5.98,
-                96.0,
-                0.0,
-                9.0,
-                9.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.2,
-            ],
-            [
-                0.0,
-                6.02,
-                -5.98,
-                -92.0,
-                0.0,
-                9.0,
-                9.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.2,
-            ],
-            [
-                0.0,
-                8.01,
-                0.0,
-                88.0,
-                0.0,
-                9.0,
-                9.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                1.2,
-            ],
-            [
-                14.02,
-                0.0,
-                -13.98,
-                85.0,
-                0.0,
-                9.0,
-                9.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.2,
-            ],
+            [6.0, 0.0, -6.0, 96.0],
+            [0.0, 6.0, -6.0, -92.0],
+            [0.0, 8.0, 0.0, 88.0],
+            [14.0, 0.0, -14.0, 85.0],
         ],
         dtype="<f4",
     )
-    morse_b64 = base64.b64encode(morse_rows.tobytes()).decode("ascii")
+    antinodes_b64 = base64.b64encode(antinode_rows.tobytes()).decode("ascii")
     nodal_data = {
         "has_phases": True,
         "d_min": 0.9,
@@ -4476,11 +4124,11 @@ def test_pop_free_all_peaks_lod_and_three_tier_morse_highlights(tmp_path: Path):
         },
         "antinode_quantiles": [float(i) for i in range(101)],
         "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
-        "detector_antinode_quantiles": [float(i) for i in range(101)],
-        "detector_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
-        "morse_maxima": [],
-        "detector_morse_count": 4,
-        "detector_morse_b64": morse_b64,
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)/|F₀|",
+        "bragg_antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "bragg_antinodes_count": 4,
+        "bragg_antinodes_b64": antinodes_b64,
     }
     payload = {
         "instrument": "MANDI",
@@ -4727,9 +4375,8 @@ const {
 state.showStereo = true;
 state.wulffExpanded = true;
 state.wulffScope = "all_peaks";
-state.showMorseCapsules = true;
+state.showAntinodes = true;
 state.antinodePercentile = 0.20;
-state.morseMahalSigma = 1.0;
 state.dMin = 1.25;
 state.lamMin = 1.0;
 state.lamMax = 4.0;
@@ -4894,11 +4541,11 @@ const pureIsotropicDyadic = anisoRules.length >= 6 && anisoRules.every(
   r => r.kind === 0 && r.eh === r.ek && r.ek === r.el && r.stride === (1 << r.exp)
 );
 
-// 3. Simplified Morse Peak Highlights in 3D (Peaks OFF to inspect Morse spots cleanly!):
+// 3. Simplified Bragg Antinode Peak Highlights in 3D (Peaks OFF to inspect Antinode spots cleanly!):
 //    - No green circle (#4ade80 arc)
 //    - No crosshair ticks (#bbf7d0)
 //    - No 45-deg rotated square (#38bdf8 closed polygon "Z")
-//    - In-view Morse peak (6,0,-6) (Re > 0) filled in bright yellow (#fde047)!
+//    - In-view Antinode peak (6,0,-6) (score > 0) filled in bright yellow (#fde047)!
 state.showBraggPeaks = false;
 state.recip3dZoom = 0.18;
 state.wulffYawDeg = 18.0;
@@ -4908,15 +4555,15 @@ stereoFills.length = 0;
 stereoTexts.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
-const initialSummary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+const initialSummary = JSON.parse(JSON.stringify(nodalCtrl.getLastAntinode3DSummary()));
 const hasGreenCircleStroke = stereoStrokes.some(s => s.strokeStyle === "#4ade80" && s.ops.some(o => o[0] === "A"));
 const hasCrosshairTickStroke = stereoStrokes.some(s => s.strokeStyle === "#bbf7d0");
 const hasRotatedSquareStroke = stereoStrokes.some(s => s.strokeStyle === "#38bdf8" && s.ops.some(o => o[0] === "Z"));
 const hasBrightYellowFillInit = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
 const hasBrightPurpleFillInit = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
-const hudHasCleanMorsePill = stereoTexts.some(t => t.includes("Morse ∇Re=0") && t.includes("1/3 in view"));
+const hudHasCleanAntinodePill = stereoTexts.some(t => t.includes("Antinodes") && t.includes("1/3 in view"));
 
-// 4. Unlock φ (dof 2, z-axis) and rotate φ by -90° so (0, 6, -6) (Re = -92 < 0) lands on Bank 1
+// 4. Unlock φ (dof 2, z-axis) and rotate φ by -90° so (0, 6, -6) (score = -92 < 0) lands on Bank 1
 //    while (6, 0, -6) rotates off Bank 1 -> bright purple (#e879f9) replaces bright yellow (#fde047)!
 setGonioAxisLocked(2, false);
 applyGoniometerAngleChange([0.0, 0.0, -90.0], { dragging: false });
@@ -4924,7 +4571,7 @@ stereoStrokes.length = 0;
 stereoFills.length = 0;
 nodalCtrl.invalidate3D();
 renderStereoInset(true);
-const afterPhiMinus90Summary = JSON.parse(JSON.stringify(nodalCtrl.getLastMorse3DSummary()));
+const afterPhiMinus90Summary = JSON.parse(JSON.stringify(nodalCtrl.getLastAntinode3DSummary()));
 const hasBrightYellowFillAfter = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
 const hasBrightPurpleFillAfter = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
 
@@ -4996,7 +4643,7 @@ console.log(JSON.stringify({
   hasRotatedSquareStroke,
   hasBrightYellowFillInit,
   hasBrightPurpleFillInit,
-  hudHasCleanMorsePill,
+  hudHasCleanAntinodePill,
   afterPhiMinus90Summary,
   hasBrightYellowFillAfter,
   hasBrightPurpleFillAfter,
@@ -5066,7 +4713,7 @@ console.log(JSON.stringify({
     assert out["hasRotatedSquareStroke"] is False
     assert out["hasBrightYellowFillInit"] is True
     assert out["hasBrightPurpleFillInit"] is False
-    assert out["hudHasCleanMorsePill"] is True
+    assert out["hudHasCleanAntinodePill"] is True
 
     # 4. Rotating φ = -90° rotates (0,6,-6) (Re<0) onto Bank 1 -> bright purple (#e879f9) fill, while (6,0,-6) leaves Bank 1!
     by_rot = out["afterPhiMinus90Summary"]["byKey"]
