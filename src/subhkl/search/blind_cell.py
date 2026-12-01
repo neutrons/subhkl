@@ -15,6 +15,8 @@ solve-style file in space group P 1 that seeds ``solve --bootstrap``.
 """
 
 import contextlib
+import functools
+import itertools
 from dataclasses import dataclass, field
 
 import gemmi
@@ -24,9 +26,11 @@ import numpy as np
 from subhkl.config import beamlines, reduction_settings
 from subhkl.instrument.detector import Detector
 from subhkl.instrument.goniometer import Goniometer
-from subhkl.io.events import ANGSTROM_M_PER_US, EventStore
+from subhkl.io.events import ANGSTROM_M_PER_US, EventStore, read_tof_parallel
 
-EVENT_PAD = 1 << 21
+EVENT_PAD = 1 << 25  # events per accumulation batch
+EVENT_IMAGES = 64  # images per accumulation batch
+EVENT_CACHE_BYTES = 48e9  # events of files up to this size stay in memory
 
 
 def pixel_positions(instrument, bank, shape):
@@ -36,25 +40,80 @@ def pixel_positions(instrument, bank, shape):
     return det.pixel_to_lab(rows.ravel(), cols.ravel()).astype(np.float32)
 
 
-def _accumulate_impl(grid, tof, pix, pos, rot, l1, q_max, n):
-    """Add one image's events to the reciprocal-space histogram (sample frame)."""
+def _accumulate_impl(grid, tof, ends, bank_of, rots, pos, l1, q_max, n):
+    """Add a batch of events to the reciprocal-space histogram (sample frame).
+
+    ``tof`` holds the events of up to ``EVENT_IMAGES`` images, sorted by
+    (image, pixel); ``ends`` [images * pixels] is the running event count at
+    the end of every pixel, so a search gives each event its image and pixel.
+    ``pos`` [banks, pixels, 3] are the pixel positions, ``bank_of`` and
+    ``rots`` the bank and rotation of each image of the batch.
+    """
     import jax.numpy as jnp
 
-    xyz = pos[pix]
+    n_pix = pos.shape[1]
+    slot = jnp.searchsorted(
+        ends, jnp.arange(tof.shape[0], dtype=jnp.int32), side="right"
+    )  # events beyond the batch's total are dropped below
+    slot = jnp.minimum(slot, ends.shape[0] - 1)
+    img, pix = slot // n_pix, slot % n_pix
+    xyz = pos[bank_of[img], pix]
     l2 = jnp.linalg.norm(xyz, axis=1)
     lam = ANGSTROM_M_PER_US * tof / (l1 + l2)
     k_hat = xyz / l2[:, None]
     q_lab = (k_hat - jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)) / jnp.maximum(
         lam, 1e-6
     )[:, None]
-    q = q_lab @ rot  # R^T q_lab: lab -> sample
+    q = jnp.einsum("ej,ejk->ek", q_lab, rots[img])  # R^T q_lab: lab -> sample
     idx = jnp.floor((q + q_max) * (n / (2.0 * q_max))).astype(jnp.int32)
-    ok = (tof > 0) & jnp.all((idx >= 0) & (idx < n), axis=1)
+    ev = jnp.arange(tof.shape[0], dtype=jnp.int32)
+    ok = (ev < ends[-1]) & (tof > 0) & jnp.all((idx >= 0) & (idx < n), axis=1)
     flat = jnp.where(ok, (idx[:, 0] * n + idx[:, 1]) * n + idx[:, 2], n * n * n)
     # Out-of-range events get an out-of-bounds index and are dropped: sending
     # them all to one spare slot makes the scatter collide on that slot and
     # run orders of magnitude slower.
     return grid.at[flat].add(1.0, mode="drop")
+
+
+@functools.cache
+def _accumulate_fn():
+    import jax
+
+    return jax.jit(_accumulate_impl, static_argnames=["n"])
+
+
+_EVENTS = {}
+
+
+def _events_of(merged, store, images, wanted):
+    """Times of flight of the wanted images as one array indexed like the
+    file's event list (other parts are left unread).  Read in parallel, and
+    kept for the next call if the file is not too large: the search of
+    single runs is followed by one over all of them."""
+    key = _file_key(merged)
+    total = int(store.offsets[-1])
+    entry = _EVENTS.get(key)
+    if entry is None:
+        entry = {
+            "tof": np.empty(total, dtype=np.float32),
+            "have": np.zeros(len(images), bool),
+        }
+        if total * 4 <= EVENT_CACHE_BYTES:
+            _EVENTS.clear()  # one file at a time
+            _EVENTS[key] = entry
+    need = [i for i in wanted if not entry["have"][i]]
+    # contiguous runs of images are read in one go
+    a = 0
+    while a < len(need):
+        b = a
+        while b + 1 < len(need) and need[b + 1] == need[b] + 1:
+            b += 1
+        lo, hi = int(store.offsets[need[a]]), int(store.offsets[need[b] + 1])
+        if hi > lo:
+            read_tof_parallel(store.filename, lo, hi, entry["tof"][lo:hi])
+        a = b + 1
+    entry["have"][need] = True
+    return entry["tof"]
 
 
 def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=None):
@@ -71,12 +130,11 @@ def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=No
     Returns:
         (grid [counts] (n, n, n), q_max [1/Angstrom], events read)
     """
-    import jax
     import jax.numpy as jnp
 
     l1 = float(reduction_settings[instrument]["L1"])
     q_max = 1.0 / d_min
-    acc = jax.jit(_accumulate_impl, static_argnames=["n"])
+    acc = _accumulate_fn()
     with h5py.File(merged, "r") as f:
         images = f["images"][()]
         bank_ids = f["bank_ids"][()]
@@ -85,49 +143,283 @@ def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=No
         rot = np.broadcast_to(rot, (len(images), 3, 3))
     if rotations is not None:
         rot = np.asarray(rotations)
-    pos_cache = {}
+    use = list(range(len(images))) if frames is None else [int(i) for i in frames]
+    n_pix = images[0].size
+    counts = np.rint(images.reshape(len(images), n_pix)).astype(np.int64)
+    banks = sorted({int(bank_ids[i]) for i in use})
+    bank_row = {b: k for k, b in enumerate(banks)}
+    pos = jnp.asarray(
+        np.stack([pixel_positions(instrument, b, images[0].shape) for b in banks])
+    )
     grid = jnp.zeros(n * n * n, dtype=jnp.float32)
     n_events = 0
     with EventStore(merged) as store:
-        for i in range(len(images)) if frames is None else frames:
-            bank = int(bank_ids[i])
-            if bank not in pos_cache:
-                pos_cache[bank] = jnp.array(
-                    pixel_positions(instrument, bank, images[i].shape)
+        lens = (store.offsets[1:] - store.offsets[:-1]).astype(np.int64)
+        for i in use:
+            if counts[i].sum() != lens[i]:
+                raise ValueError(
+                    f"image {i} of {merged} holds {counts[i].sum()} counts but {lens[i]} "
+                    "events; the image is no longer the histogram of its events"
                 )
-            tof, off = store.image_events(i, images[i])
-            pix = np.repeat(np.arange(images[i].size, dtype=np.int32), np.diff(off))
-            n_pad = max(EVENT_PAD, -(-len(tof) // EVENT_PAD) * EVENT_PAD)
-            tof_p = np.zeros(n_pad, dtype=np.float32)
-            pix_p = np.zeros(n_pad, dtype=np.int32)
-            tof_p[: len(tof)] = tof
-            pix_p[: len(tof)] = pix
+        tof_all = _events_of(merged, store, images, use)
+        a = 0
+        while a < len(use):
+            # as many images as fit a batch (one oversized image gets its own)
+            b, total = a, 0
+            while (
+                b < len(use)
+                and b - a < EVENT_IMAGES
+                and (b == a or total + lens[use[b]] <= EVENT_PAD)
+            ):
+                total += int(lens[use[b]])
+                b += 1
+            group = use[a:b]
+            size = EVENT_PAD if total <= EVENT_PAD else _bucket(total)
+            first = int(store.offsets[group[0]])
+            together = all(j == i + 1 for i, j in itertools.pairwise(group))
+            if together and first + size <= len(tof_all):
+                # the images follow each other in the file: no copy; what
+                # lies beyond ``total`` is ignored through ``ends``
+                tof = tof_all[first : first + size]
+            else:
+                tof = np.zeros(size, dtype=np.float32)
+                at = 0
+                for i in group:
+                    lo = int(store.offsets[i])
+                    tof[at : at + lens[i]] = tof_all[lo : lo + lens[i]]
+                    at += int(lens[i])
+            ends = np.full(EVENT_IMAGES * n_pix, total, dtype=np.int32)
+            ends[: len(group) * n_pix] = np.cumsum(counts[group].ravel())
+            bank_of = np.zeros(EVENT_IMAGES, dtype=np.int32)
+            bank_of[: len(group)] = [bank_row[int(bank_ids[i])] for i in group]
+            rots = np.tile(np.eye(3, dtype=np.float32), (EVENT_IMAGES, 1, 1))
+            rots[: len(group)] = rot[group]
             grid = acc(
                 grid,
-                jnp.array(tof_p),
-                jnp.array(pix_p),
-                pos_cache[bank],
-                jnp.array(rot[i], dtype=jnp.float32),
+                jnp.asarray(tof),
+                jnp.asarray(ends),
+                jnp.asarray(bank_of),
+                jnp.asarray(rots),
+                pos,
                 jnp.float32(l1),
                 jnp.float32(q_max),
                 n=n,
             )
-            n_events += len(tof)
+            n_events += total
+            a = b
     return grid.reshape(n, n, n), q_max, n_events
 
 
-LAUE_PIXEL_PAD = 1 << 13
+LAUE_PIXEL_PAD = 1 << 14
 LAUE_SAMPLES = 64
+LAUE_IMAGE_BATCH = 32
+
+# Reductions of an images file that do not depend on geometry or rotations
+# (which pixels are reflections, which count bins are significant) are kept
+# for the life of the process: the detector shift search and the rounds of
+# ``determine_cell`` ask for them dozens of times.
+_REDUCTIONS = {}
+_REDUCTIONS_MAX = 6
 
 
-def _streak_impl(grid, weight, pos, rot, lam, shape, q_max, n):
-    """Add one image's significant pixels, each spread along its radial
-    streak over the wavelength samples, to the reciprocal-space histogram."""
+def _file_key(path):
+    import os
+
+    st = os.stat(path)
+    return (os.path.realpath(path), st.st_mtime_ns, st.st_size)
+
+
+def _cached(key, build):
+    if key not in _REDUCTIONS:
+        while len(_REDUCTIONS) >= _REDUCTIONS_MAX:
+            _REDUCTIONS.pop(next(iter(_REDUCTIONS)))
+        _REDUCTIONS[key] = build()
+    return _REDUCTIONS[key]
+
+
+def clear_reductions():
+    """Forget the cached image reductions and events (after an images file
+    changed in place, or to free the memory)."""
+    _REDUCTIONS.clear()
+    _EVENTS.clear()
+
+
+def _gauss_taps(sigma):
+    r = int(4.0 * sigma + 0.5)  # the truncation of scipy.ndimage.gaussian_filter
+    x = np.arange(-r, r + 1)
+    k = np.exp(-0.5 * (x / sigma) ** 2)
+    return (k / k.sum()).astype(np.float32), r
+
+
+@functools.cache
+def _reflection_filter():
+    """Jitted: (B, H, W) images -> (z, excess, is local maximum of the fine smooth)."""
+    import jax
     import jax.numpy as jnp
 
-    l2 = jnp.linalg.norm(pos, axis=1)
-    q_dir = pos / l2[:, None] - jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
-    q_dir = q_dir @ rot  # lab -> sample; |q| lambda = 2 sin(theta) is its length
+    k_fine, r_fine = _gauss_taps(1.5)
+    k_coarse, r_coarse = _gauss_taps(10.0)
+
+    def smooth(img, k, r):
+        # separable Gaussian with the mirrored border of scipy's "reflect"
+        x = jnp.pad(img, ((0, 0), (r, r), (r, r)), mode="symmetric")[:, None]
+        kj = jnp.asarray(k)
+        x = jax.lax.conv_general_dilated(x, kj[None, None, :, None], (1, 1), "VALID")
+        x = jax.lax.conv_general_dilated(x, kj[None, None, None, :], (1, 1), "VALID")
+        return x[:, 0]
+
+    def run(img):
+        fine, coarse = smooth(img, k_fine, r_fine), smooth(img, k_coarse, r_coarse)
+        excess = fine - coarse
+        z = excess / jnp.sqrt(jnp.maximum(coarse, 0.05) / (4.0 * jnp.pi * 1.5**2))
+        top = jax.lax.reduce_window(
+            fine, -jnp.inf, jax.lax.max, (1, 9, 9), (1, 1, 1), "SAME"
+        )
+        return z, excess, fine == top
+
+    return jax.jit(run)
+
+
+def _reflections_maxima(merged, min_z):
+    """One entry per reflection of every image: the local maximum of a patch
+    standing ``min_z`` standard errors above a smooth local background.
+
+    Returns:
+        dict with ``image`` (N,), ``row``, ``col`` [Pixel], ``weight``
+        (excess counts), ``shape`` (H, W)
+    """
+    import jax.numpy as jnp
+
+    filt = _reflection_filter()
+    out = {"image": [], "row": [], "col": [], "weight": []}
+    with h5py.File(merged, "r") as f:
+        dset = f["images"]
+        n_img, h, w = dset.shape
+        edge = max(4, h // 32)
+        for a in range(0, n_img, LAUE_IMAGE_BATCH):
+            img = dset[a : a + LAUE_IMAGE_BATCH].astype(np.float32)
+            m = len(img)
+            if m < LAUE_IMAGE_BATCH:  # one compiled shape
+                img = np.concatenate(
+                    [img, np.zeros((LAUE_IMAGE_BATCH - m, h, w), np.float32)]
+                )
+            z, excess, top = filt(jnp.asarray(img))
+            sig = np.array((z > min_z) & top)[:m]
+            sig[:, :edge], sig[:, -edge:], sig[:, :, :edge], sig[:, :, -edge:] = (
+                False,
+                False,
+                False,
+                False,
+            )
+            ii, rr, cc = np.nonzero(sig)
+            out["image"].append(ii + a)
+            out["row"].append(rr)
+            out["col"].append(cc)
+            out["weight"].append(np.asarray(excess)[ii, rr, cc])
+    res = {k: np.concatenate(v) for k, v in out.items()}
+    res["shape"] = (h, w)
+    return res
+
+
+def _count_bins(merged, binning=None, threshold=0.5):
+    """Significant count bins of every image, with the weights of the
+    orientation search (``blind_band.count_search_weights``).
+
+    Returns:
+        dict with ``image`` (N,), ``row``, ``col`` [Pixel] (bin centres),
+        ``weight``, ``shape`` (H, W)
+    """
+    from scipy.ndimage import median_filter
+
+    from subhkl.search.blind_band import count_search_weights
+
+    out = {"image": [], "row": [], "col": [], "weight": []}
+    with h5py.File(merged, "r") as f:
+        dset = f["images"]
+        n_img, h, w = dset.shape
+        b = binning or (8 if min(h, w) >= 512 else 4)
+        hb, wb = h // b, w // b
+        for a in range(0, n_img, LAUE_IMAGE_BATCH):
+            img = dset[a : a + LAUE_IMAGE_BATCH].astype(np.float64)
+            y = (
+                img[:, : hb * b, : wb * b]
+                .reshape(len(img), hb, b, wb, b)
+                .sum(axis=(2, 4))
+            )
+            mu = np.maximum(median_filter(y, size=(1, 7, 7), mode="nearest"), 0.5)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                dev = 2.0 * (np.where(y > 0, y * np.log(y / mu), 0.0) - (y - mu))
+            dev = np.where(y > mu, dev, 0.0)
+            wgt = np.stack([count_search_weights(d) for d in dev])
+            wgt[:, 0], wgt[:, -1], wgt[:, :, 0], wgt[:, :, -1] = 0.0, 0.0, 0.0, 0.0
+            ii, br, bc = np.nonzero(wgt > threshold)
+            out["image"].append(ii + a)
+            out["row"].append(br * b + b // 2)
+            out["col"].append(bc * b + b // 2)
+            out["weight"].append(wgt[ii, br, bc])
+    res = {k: np.concatenate(v) for k, v in out.items()}
+    res["shape"] = (h, w)
+    return res
+
+
+def _pixel_xyz(instrument, bank_of, row, col):
+    """[m] lab positions of pixels given by bank, row and column, with the
+    detector geometry currently in force."""
+    xyz = np.zeros((len(row), 3))
+    for bank in np.unique(bank_of):
+        m = bank_of == bank
+        det = Detector(beamlines[instrument][str(int(bank))])
+        xyz[m] = det.pixel_to_lab(row[m], col[m])
+    return xyz
+
+
+def _file_layout(merged, rotations=None):
+    with h5py.File(merged, "r") as f:
+        n_img = f["images"].shape[0]
+        bank_ids = f["bank_ids"][()]
+        offsets = f["file_offsets"][()] if "file_offsets" in f else np.array([0])
+        rot = Goniometer.from_h5_file(f).rotation
+    if rot.ndim == 2:
+        rot = np.broadcast_to(rot, (n_img, 3, 3))
+    if rotations is not None:
+        rot = np.asarray(rotations)
+    run_of = np.searchsorted(offsets, np.arange(n_img), side="right") - 1
+    return n_img, bank_ids, run_of, np.asarray(rot, dtype=float)
+
+
+def _drop_fixed(image, row, col, bank_ids, run_of, shape, reach=2):
+    """Mask of entries to keep: those not recurring at the same detector
+    position (within ``reach`` pixels) in three or more runs.  A reflection
+    moves when the crystal turns, a feature fixed in the laboratory does
+    not."""
+    keep = np.ones(len(image), dtype=bool)
+    h, w = shape
+    bank_of, run = bank_ids[image], run_of[image]
+    offs = np.arange(-reach, reach + 1)
+    dr, dc = (v.ravel() for v in np.meshgrid(offs, offs, indexing="ij"))
+    for bank in np.unique(bank_of):
+        sel = np.flatnonzero(bank_of == bank)
+        runs = np.unique(run[sel])
+        if len(runs) < 3:
+            continue
+        seen = np.zeros((h, w), dtype=np.int16)
+        for r in runs:
+            s = sel[run[sel] == r]
+            near = np.zeros((h, w), dtype=bool)
+            rr = np.clip(row[s][:, None] + dr[None, :], 0, h - 1)
+            cc = np.clip(col[s][:, None] + dc[None, :], 0, w - 1)
+            near[rr, cc] = True
+            seen += near
+        keep[sel] = seen[row[sel], col[sel]] < 3
+    return keep
+
+
+def _streak_impl(grid, weight, q_dir, lam, shape, q_max, n):
+    """Add reflections, each spread along its radial streak over the
+    wavelength samples, to the reciprocal-space histogram.  ``q_dir`` is the
+    scattering vector times the wavelength, sample frame."""
+    import jax.numpy as jnp
+
     q = q_dir[:, None, :] / lam[None, :, None]
     w = weight[:, None] * shape[None, :]
     both = jnp.concatenate([q, -q], axis=0).reshape(-1, 3)  # Friedel mate too
@@ -136,6 +428,13 @@ def _streak_impl(grid, weight, pos, rot, lam, shape, q_max, n):
     ok = (w > 0) & jnp.all((idx >= 0) & (idx < n), axis=1)
     flat = jnp.where(ok, (idx[:, 0] * n + idx[:, 1]) * n + idx[:, 2], n * n * n)
     return grid.at[flat].add(w, mode="drop")
+
+
+@functools.cache
+def _streak_fn():
+    import jax
+
+    return jax.jit(_streak_impl, static_argnames=["n"])
 
 
 def laue_histogram(
@@ -166,6 +465,9 @@ def laue_histogram(
     recur at the same place in three or more runs are left out: a reflection moves when
     the crystal turns, a feature fixed in the laboratory does not.
 
+    The search for those pixels does not depend on geometry or rotations; it
+    runs once per images file and is kept (``clear_reductions``).
+
     Args:
         merged: images file with goniometer angles (no events needed)
         instrument: instrument name (pixel positions)
@@ -195,9 +497,7 @@ def laue_histogram(
     Returns:
         (grid (n, n, n), q_max [1/Angstrom], number of bins or pixels used)
     """
-    import jax
     import jax.numpy as jnp
-    from scipy.ndimage import gaussian_filter, maximum_filter
 
     q_max = 1.0 / d_min
     lam_lo, lam_hi = float(wavelength[0]), float(wavelength[1])
@@ -209,120 +509,61 @@ def laue_histogram(
             lam, np.asarray(spectrum[0]), np.asarray(spectrum[1]), left=0.0, right=0.0
         )
     shape = np.maximum(shape, 0.0) / shape.sum()
-    with h5py.File(merged, "r") as f:
-        n_img = f["images"].shape[0]
-        bank_ids = f["bank_ids"][()]
-        offsets = f["file_offsets"][()] if "file_offsets" in f else np.array([0])
-        rot = Goniometer.from_h5_file(f).rotation
-        if rot.ndim == 2:
-            rot = np.broadcast_to(rot, (n_img, 3, 3))
-        if rotations is not None:
-            rot = np.asarray(rotations)
-        use = list(range(n_img)) if frames is None else list(frames)
-        run_of = np.searchsorted(offsets, np.arange(n_img), side="right") - 1
-        # first pass: significant pixels of every image, and how often each
-        # detector position is significant across runs
-        picked = {}
-        seen = {}
-        for i in use:
-            img = f["images"][i].astype(np.float64)
-            if weighting == "deviance":
-                from scipy.ndimage import median_filter
-
-                from subhkl.search.blind_band import count_search_weights
-
-                b = binning or (8 if min(img.shape) >= 512 else 4)
-                hb, wb = img.shape[0] // b, img.shape[1] // b
-                y = img[: hb * b, : wb * b].reshape(hb, b, wb, b).sum(axis=(1, 3))
-                mu = np.maximum(median_filter(y, size=7, mode="nearest"), 0.5)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    dev = 2.0 * (np.where(y > 0, y * np.log(y / mu), 0.0) - (y - mu))
-                wbin = count_search_weights(np.where(y > mu, dev, 0.0))
-                wbin[0], wbin[-1], wbin[:, 0], wbin[:, -1] = 0.0, 0.0, 0.0, 0.0
-                br, bc = np.nonzero(wbin > 1.0)
-                rr, cc = br * b + b // 2, bc * b + b // 2
-                picked[i] = (rr, cc, wbin[br, bc], img.shape)
-                key = (int(bank_ids[i]), img.shape)
-                runs = seen.setdefault(key, {})
-                near = np.zeros(img.shape, dtype=bool)
-                near[rr, cc] = True
-                prev = runs.setdefault(int(run_of[i]), np.zeros(img.shape, dtype=bool))
-                prev |= near
-                continue
-            fine, coarse = gaussian_filter(img, 1.5), gaussian_filter(img, 10.0)
-            excess = fine - coarse
-            z = excess / np.sqrt(np.maximum(coarse, 0.05) / (4.0 * np.pi * 1.5**2))
-            # one entry per reflection (the local maximum of a significant
-            # patch): with every pixel of a patch counted, broad and strong
-            # reflections outweigh the rest and the map loses the lattice
-            sig = (z > min_z) & (fine == maximum_filter(fine, size=9))
-            edge = max(4, img.shape[0] // 32)
-            sig[:edge], sig[-edge:], sig[:, :edge], sig[:, -edge:] = (
-                False,
-                False,
-                False,
-                False,
-            )
-            rr, cc = np.nonzero(sig)
-            picked[i] = (rr, cc, excess[rr, cc], img.shape)
-            key = (int(bank_ids[i]), img.shape)
-            runs = seen.setdefault(key, {})
-            near = np.zeros(img.shape, dtype=bool)
-            near[rr, cc] = True
-            near = maximum_filter(
-                near, size=5
-            )  # the same spot may peak a pixel or two away
-            prev = runs.setdefault(int(run_of[i]), np.zeros(img.shape, dtype=bool))
-            prev |= near
-    fixed = {}
-    for key, runs in seen.items():
-        if len(runs) >= 3:
-            fixed[key] = np.sum(list(runs.values()), axis=0) >= 3
+    n_img, bank_ids, run_of, rot = _file_layout(merged, rotations)
+    if weighting == "deviance":
+        red = _cached(
+            ("bins", _file_key(merged), binning, 1.0),
+            lambda: _count_bins(merged, binning, threshold=1.0),
+        )
+    else:
+        red = _cached(
+            ("maxima", _file_key(merged), float(min_z)),
+            lambda: _reflections_maxima(merged, min_z),
+        )
+    image, row, col, wgt = red["image"], red["row"], red["col"], red["weight"]
+    if frames is not None:
+        use = np.zeros(n_img, dtype=bool)
+        use[list(frames)] = True
+        sel = use[image]
+        image, row, col, wgt = image[sel], row[sel], col[sel], wgt[sel]
+    grid = jnp.zeros(n * n * n, dtype=jnp.float32)
+    if len(image) == 0:
+        return grid.reshape(n, n, n), q_max, 0
     # A few very strong reflections must not dominate the map: every lattice
     # point counts, so the weights are capped at their 95th percentile.
-    every = np.concatenate([p_[2] for p_ in picked.values()] or [np.zeros(1)])
-    cap = float(np.quantile(every, 0.95)) if len(every) else 0.0
-    if weighting == "deviance":
-        cap = np.inf  # already a significance
-    acc = jax.jit(_streak_impl, static_argnames=["n"])
-    grid = jnp.zeros(n * n * n, dtype=jnp.float32)
-    pos_cache = {}
-    n_used = 0
-    lam_j, shape_j = (
-        jnp.asarray(lam, dtype=jnp.float32),
-        jnp.asarray(shape, dtype=jnp.float32),
+    if weighting != "deviance":  # a deviance weight is already a significance
+        wgt = np.minimum(wgt, float(np.quantile(wgt, 0.95)))
+    keep = _drop_fixed(
+        image,
+        row,
+        col,
+        bank_ids,
+        run_of,
+        red["shape"],
+        reach=0 if weighting == "deviance" else 2,
     )
-    for i in use:
-        rr, cc, wgt, shp = picked[i]
-        wgt = np.minimum(wgt, cap)
-        bank = int(bank_ids[i])
-        mask = fixed.get((bank, shp))
-        if mask is not None and len(rr):
-            keep = ~mask[rr, cc]
-            rr, cc, wgt = rr[keep], cc[keep], wgt[keep]
-        if len(rr) == 0:
-            continue
-        if bank not in pos_cache:
-            pos_cache[bank] = pixel_positions(instrument, bank, shp)
-        xyz = pos_cache[bank][rr * shp[1] + cc]
-        n_used += len(rr)
-        for a in range(0, len(rr), LAUE_PIXEL_PAD):
-            w_p = np.zeros(LAUE_PIXEL_PAD, dtype=np.float32)
-            x_p = np.ones((LAUE_PIXEL_PAD, 3), dtype=np.float32)
-            m = min(LAUE_PIXEL_PAD, len(rr) - a)
-            w_p[:m] = wgt[a : a + m]
-            x_p[:m] = xyz[a : a + m]
-            grid = acc(
-                grid,
-                jnp.asarray(w_p),
-                jnp.asarray(x_p),
-                jnp.asarray(rot[i], dtype=jnp.float32),
-                lam_j,
-                shape_j,
-                jnp.float32(q_max),
-                n=n,
-            )
-    return grid.reshape(n, n, n), q_max, n_used
+    image, row, col, wgt = image[keep], row[keep], col[keep], wgt[keep]
+    xyz = _pixel_xyz(instrument, bank_ids[image], row, col)
+    q_dir = xyz / np.linalg.norm(xyz, axis=1)[:, None] - np.array([0.0, 0.0, 1.0])
+    q_dir = np.einsum("nj,njk->nk", q_dir, rot[image])  # lab -> sample
+    acc = _streak_fn()
+    lam_j, shape_j = jnp.asarray(lam, jnp.float32), jnp.asarray(shape, jnp.float32)
+    for a in range(0, len(image), LAUE_PIXEL_PAD):
+        w_p = np.zeros(LAUE_PIXEL_PAD, dtype=np.float32)
+        q_p = np.ones((LAUE_PIXEL_PAD, 3), dtype=np.float32)
+        m = min(LAUE_PIXEL_PAD, len(image) - a)
+        w_p[:m] = wgt[a : a + m]
+        q_p[:m] = q_dir[a : a + m]
+        grid = acc(
+            grid,
+            jnp.asarray(w_p),
+            jnp.asarray(q_p),
+            lam_j,
+            shape_j,
+            jnp.float32(q_max),
+            n=n,
+        )
+    return grid.reshape(n, n, n), q_max, len(image)
 
 
 def merge_radial_peaks(pos, height, angle_deg=2.0, rel_length=0.12):
@@ -414,57 +655,39 @@ def laue_observations(
     fluctuations suppressed), its scattering-vector direction in the sample
     frame, and the interval of |q| the wavelength band allows.
 
+    Which bins are significant does not depend on geometry or rotations; that
+    part runs once per images file and is kept (``clear_reductions``).
+
     Returns:
         dict with ``dirs`` (M, 3), ``q_lo``, ``q_hi`` [1/Angstrom] and
         ``weights`` (sum 1)
     """
-    from scipy.ndimage import median_filter
-
-    from subhkl.search.blind_band import count_search_weights
-
     lam_lo, lam_hi = float(wavelength[0]), float(wavelength[1])
-    dirs, wts, qlo, qhi = [], [], [], []
-    cache = {}
-    with h5py.File(merged, "r") as f:
-        n_img = f["images"].shape[0]
-        bank_ids = f["bank_ids"][()]
-        rot = Goniometer.from_h5_file(f).rotation
-        if rot.ndim == 2:
-            rot = np.broadcast_to(rot, (n_img, 3, 3))
-        if rotations is not None:
-            rot = np.asarray(rotations)
-        for i in range(n_img) if frames is None else frames:
-            img = f["images"][i].astype(np.float64)
-            b = binning or (8 if min(img.shape) >= 512 else 4)
-            hb, wb = img.shape[0] // b, img.shape[1] // b
-            y = img[: hb * b, : wb * b].reshape(hb, b, wb, b).sum(axis=(1, 3))
-            mu = np.maximum(median_filter(y, size=7, mode="nearest"), 0.5)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                dev = 2.0 * (np.where(y > 0, y * np.log(y / mu), 0.0) - (y - mu))
-            w = count_search_weights(np.where(y > mu, dev, 0.0))
-            w[0], w[-1], w[:, 0], w[:, -1] = 0.0, 0.0, 0.0, 0.0
-            br, bc = np.nonzero(w > 0.5)
-            if len(br) == 0:
-                continue
-            bank = int(bank_ids[i])
-            if bank not in cache:
-                cache[bank] = pixel_positions(instrument, bank, img.shape).astype(
-                    np.float64
-                )
-            xyz = cache[bank][(br * b + b // 2) * img.shape[1] + bc * b + b // 2]
-            q = xyz / np.linalg.norm(xyz, axis=1)[:, None] - np.array([0.0, 0.0, 1.0])
-            two_sin = np.linalg.norm(q, axis=1)
-            dirs.append((q / two_sin[:, None]) @ rot[i])
-            wts.append(w[br, bc])
-            qlo.append(two_sin / lam_hi)
-            qhi.append(np.minimum(two_sin / lam_lo, 1.0 / d_min))
-    if not dirs:
+    n_img, bank_ids, _run_of, rot = _file_layout(merged, rotations)
+    red = _cached(
+        ("bins", _file_key(merged), binning, 0.5),
+        lambda: _count_bins(merged, binning, threshold=0.5),
+    )
+    image, row, col, wts = red["image"], red["row"], red["col"], red["weight"]
+    if frames is not None:
+        use = np.zeros(n_img, dtype=bool)
+        use[list(frames)] = True
+        sel = use[image]
+        image, row, col, wts = image[sel], row[sel], col[sel], wts[sel]
+    if len(image) == 0:
         raise ValueError("No count bin stands above its background.")
-    dirs, wts, qlo, qhi = (np.concatenate(v) for v in (dirs, wts, qlo, qhi))
+    xyz = _pixel_xyz(instrument, bank_ids[image], row, col)
+    q = xyz / np.linalg.norm(xyz, axis=1)[:, None] - np.array([0.0, 0.0, 1.0])
+    two_sin = np.linalg.norm(q, axis=1)
+    dirs = np.einsum("nj,njk->nk", q / two_sin[:, None], rot[image])
+    qlo = two_sin / lam_hi
+    qhi = np.minimum(two_sin / lam_lo, 1.0 / d_min)
     ok = qhi > 1.02 * qlo
     dirs, wts, qlo, qhi = dirs[ok], wts[ok], qlo[ok], qhi[ok]
+    if len(wts) == 0:
+        raise ValueError("No count bin stands above its background.")
     if len(wts) > max_bins:
-        top = np.argsort(-wts)[:max_bins]
+        top = np.argsort(-wts, kind="stable")[:max_bins]
         dirs, wts, qlo, qhi = dirs[top], wts[top], qlo[top], qhi[top]
     return {"dirs": dirs, "q_lo": qlo, "q_hi": qhi, "weights": wts / wts.sum()}
 
@@ -489,52 +712,65 @@ def candidate_lattices(
     import itertools
 
     keep = [i for i in range(len(pos)) if tuple(pos[i]) > tuple(-pos[i])]
-    pos, height = pos[keep], height[keep]
+    pos, height = np.asarray(pos)[keep], np.asarray(height)[keep]
     top = pos[:n_peaks]
     fit_p, fit_h = pos[:n_fit], height[:n_fit]
+    if len(top) < 3:
+        return []
+    trip = np.array(list(itertools.combinations(range(len(top)), 3)))
+    A = np.stack([top[trip[:, 0]], top[trip[:, 1]], top[trip[:, 2]]], axis=2)  # columns
+    ok = np.abs(np.linalg.det(A)) >= 0.15 * np.prod(np.linalg.norm(A, axis=1), axis=1)
+    A = A[ok]
+    alive = np.ones(len(A), dtype=bool)
+    good = np.zeros((len(A), len(fit_p)), dtype=bool)
+    for _ in range(2):
+        # all triples at once; a triple whose fit broke down keeps its last basis
+        with np.errstate(all="ignore"):
+            c = np.einsum("tij,nj->tni", np.linalg.inv(A), fit_p)
+        nint = np.rint(c)
+        g = (np.abs(c - nint).max(axis=2) < tol) & (np.abs(nint).sum(axis=2) > 0)
+        good = np.where(alive[:, None], g, good)
+        alive &= good.sum(axis=1) >= 4
+        nw = nint * (good * fit_h[None, :])[:, :, None]
+        M = np.einsum("tni,tnj->tij", nw, nint)
+        XN = np.einsum("ni,tnj->tij", fit_p, nw)
+        solvable = alive & (np.abs(np.linalg.det(M)) >= 1e-9)
+        Minv = np.linalg.inv(np.where(solvable[:, None, None], M, np.eye(3)))
+        A = np.where(solvable[:, None, None], XN @ Minv, A)
+        alive &= solvable | (good.sum(axis=1) >= 4)
+        if not solvable.any():
+            break
+    share = (good * fit_h[None, :]).sum(axis=1) / fit_h.sum()
     found = []
-    for i, j, k in itertools.combinations(range(len(top)), 3):
-        A = np.stack([top[i], top[j], top[k]], 1)
-        if abs(np.linalg.det(A)) < 0.15 * np.prod(np.linalg.norm(A, axis=0)):
-            continue
-        good = None
-        for _ in range(2):
-            c = np.linalg.solve(A, fit_p.T).T
-            nint = np.rint(c)
-            good = (np.abs(c - nint).max(axis=1) < tol) & (np.abs(nint).sum(axis=1) > 0)
-            if good.sum() < 4:
-                break
-            N, X, W = nint[good].T, fit_p[good].T, fit_h[good]
-            M = (N * W) @ N.T
-            if abs(np.linalg.det(M)) < 1e-9:
-                break
-            A = (X * W) @ N.T @ np.linalg.inv(M)
-        if good is None or good.sum() < 4:
-            continue
-        A = reduce_basis(A)
+    for t in np.flatnonzero(good.sum(axis=1) >= 4):
+        B = reduce_basis(A[t])
         # The peaks were searched beyond ``min_length`` only; a basis with a
         # shorter vector is a combination of errors, and the score would
         # favour it, because every bin satisfies the Laue condition of a
         # vector that is short enough.
-        if np.linalg.norm(A, axis=0).min() < min_length:
+        if np.linalg.norm(B, axis=0).min() < min_length:
             continue
-        found.append((A, float(fit_h[good].sum() / fit_h.sum())))
+        found.append((B, float(share[t])))
     found.sort(key=lambda t: -t[1])
-    unique = []
-    for A, share in found:
-        cell = np.array(cell_of(A))
+    if not found:
+        return []
+    cells = np.array([cell_of(B) for B, _s in found])
+    unique, kept_cells, kept_inv = [], np.zeros((0, 6)), np.zeros((0, 3, 3))
+    for (B, s), cell in zip(found, cells):
         same = False
-        for B, _s in unique:
-            other = np.array(cell_of(B))
-            if np.allclose(cell[:3], other[:3], rtol=0.03) and np.allclose(
-                cell[3:], other[3:], atol=2.0
-            ):
-                T = np.linalg.solve(B, A)
-                if np.abs(T - np.rint(T)).max() < 0.15:
-                    same = True
-                    break
+        if len(unique):
+            alike = np.all(
+                np.abs(kept_cells[:, :3] - cell[:3])
+                <= 0.03 * np.abs(kept_cells[:, :3]),
+                axis=1,
+            ) & np.all(np.abs(kept_cells[:, 3:] - cell[3:]) <= 2.0, axis=1)
+            if alike.any():
+                T = kept_inv[alike] @ B
+                same = bool((np.abs(T - np.rint(T)).max(axis=(1, 2)) < 0.15).any())
         if not same:
-            unique.append((A, share))
+            unique.append((B, s))
+            kept_cells = np.concatenate([kept_cells, cell[None]])
+            kept_inv = np.concatenate([kept_inv, np.linalg.inv(B)[None]])
         if len(unique) >= max_candidates:
             break
     return unique
@@ -561,9 +797,114 @@ def _ladder_vectors(A, n_zones):
         )
     X = _LADDER_UVW @ np.asarray(A).T
     length = np.linalg.norm(X, axis=1)
-    order = np.argsort(length)[:n_zones]
+    order = np.argsort(length, kind="stable")[:n_zones]
     w = 1.0 / length[order]
     return X[order], w / w.sum(), _LADDER_UVW[order]
+
+
+def _bucket(n, floor=4096):
+    """Padded length: the next power of two, so that few shapes are compiled."""
+    return max(floor, 1 << int(np.ceil(np.log2(max(n, 1)))))
+
+
+def _padded_obs(obs, size=None):
+    """Observations as float32 device arrays padded with zero weights."""
+    import jax.numpy as jnp
+
+    m = len(obs["weights"])
+    size = size or _bucket(m)
+    pad = size - m
+    return tuple(
+        jnp.asarray(
+            np.pad(obs[k], [(0, pad)] + [(0, 0)] * (obs[k].ndim - 1)), jnp.float32
+        )
+        for k in ("dirs", "q_lo", "q_hi", "weights")
+    )
+
+
+@functools.cache
+def _ladder_fns():
+    """Jitted once per process; data and lattices are arguments, not closures."""
+    import jax
+    import jax.numpy as jnp
+
+    from subhkl.search.scan_band import band_sum, rodrigues_jax
+
+    def many(X, ZW, D, LO, HI, W):  # X (C, K, 3), ZW (C, K)
+        return jax.lax.map(
+            lambda a: band_sum(a[0], D, LO, HI, W, a[1]), (X, ZW), batch_size=8
+        )
+
+    def free(delta, A0, uvw, zw, D, LO, HI, W):  # all nine components of the basis
+        return -band_sum(uvw @ (A0 + delta.reshape(3, 3)).T, D, LO, HI, W, zw)
+
+    def turned(
+        delta, A0, uvw, zw, D, LO, HI, W
+    ):  # the basis turned by a rotation vector
+        return band_sum(uvw @ (rodrigues_jax(delta) @ A0).T, D, LO, HI, W, zw)
+
+    def turned_many(G, A0, uvw, zw, D, LO, HI, W):
+        return jax.lax.map(
+            lambda d: turned(d, A0, uvw, zw, D, LO, HI, W), G, batch_size=32
+        )
+
+    def scaled(F, X, zw, D, LO, HI, W):
+        return jax.lax.map(
+            lambda f: band_sum(f * X, D, LO, HI, W, zw), F, batch_size=16
+        )
+
+    def shares(
+        F, A, dirs, q_lo, q_hi, w, tol, t
+    ):  # indexed share at every scale factor
+        q = q_lo[:, None] + t[None, :] * (q_hi - q_lo)[:, None]
+        h0 = (dirs @ A)[:, None, :] * q[:, :, None]
+
+        def one(f):
+            h = f * h0
+            miss = jnp.min(jnp.max(jnp.abs(h - jnp.round(h)), axis=2), axis=1)
+            return jnp.sum(w * (miss < tol)) / jnp.sum(w)
+
+        return jax.lax.map(one, F, batch_size=8)
+
+    def neg_turned(d, A0, uvw, zw, D, LO, HI, W):
+        return -turned(d, A0, uvw, zw, D, LO, HI, W)
+
+    def per_run(fn, n_lead):
+        """Map ``fn(lead..., A0, uvw, zw, D, LO, HI, W)`` over runs: the leading
+        arguments and the observations carry a run axis, the lattice does not."""
+        return jax.vmap(fn, in_axes=(0,) * n_lead + (None, None, None, 0, 0, 0, 0))
+
+    def share_turned(turns, A, dirs, q_lo, q_hi, w, tol, t):  # turns (3, 3, 3)
+        q = q_lo[:, None] + t[None, :] * (q_hi - q_lo)[:, None]
+
+        def one(M):
+            h = (dirs @ (M @ A))[:, None, :] * q[:, :, None]
+            miss = jnp.min(jnp.max(jnp.abs(h - jnp.round(h)), axis=2), axis=1)
+            return jnp.sum(w * (miss < tol)) / jnp.maximum(jnp.sum(w), 1e-30)
+
+        return jax.lax.map(one, turns)
+
+    return {
+        "runs_value": jax.jit(per_run(turned, 1)),
+        "runs_grid": jax.jit(
+            jax.vmap(turned_many, in_axes=(None, None, None, None, 0, 0, 0, 0))
+        ),
+        "runs_grad": jax.jit(
+            per_run(
+                jax.vmap(jax.value_and_grad(neg_turned), in_axes=(0,) + (None,) * 7), 1
+            )
+        ),
+        "runs_share": jax.jit(
+            jax.vmap(share_turned, in_axes=(0, None, 0, 0, 0, 0, None, None))
+        ),
+        "many": jax.jit(many),
+        "free": jax.jit(jax.value_and_grad(free)),
+        "turned": jax.jit(turned),
+        "turned_many": jax.jit(turned_many),
+        "turned_grad": jax.jit(jax.value_and_grad(lambda d, *a: -turned(d, *a))),
+        "scaled": jax.jit(scaled),
+        "shares": jax.jit(shares),
+    }
 
 
 def ladder_scores(bases, obs, n_zones=60, n_null=24, polish=True):
@@ -585,39 +926,41 @@ def ladder_scores(bases, obs, n_zones=60, n_null=24, polish=True):
         (scores (len(bases),), index of the best, its basis after the
         polish, its score, its z-score against random orientations)
     """
-    import jax
     import jax.numpy as jnp
     from scipy.optimize import minimize
     from scipy.spatial.transform import Rotation
 
-    from subhkl.search.scan_band import band_sum
+    fns = _ladder_fns()
+    data = _padded_obs(obs)
 
-    D, LO, HI, W = (
-        jnp.asarray(obs[k], dtype=jnp.float32)
-        for k in ("dirs", "q_lo", "q_hi", "weights")
-    )
-    score = jax.jit(lambda X, zw: band_sum(X, D, LO, HI, W, zw))
-    scores = np.zeros(len(bases))
-    for n, A in enumerate(bases):
-        X, zw, _uvw = _ladder_vectors(A, n_zones)
-        scores[n] = float(
-            score(jnp.asarray(X, jnp.float32), jnp.asarray(zw, jnp.float32))
-        )
+    def many(vectors, weights):
+        # padded to a multiple of 32 lattices so that few shapes are compiled
+        c = len(vectors)
+        size = -(-c // 32) * 32
+        X = np.zeros((size, n_zones, 3), np.float32)
+        Z = np.zeros((size, n_zones), np.float32)
+        X[:c], Z[:c] = vectors, weights
+        X[c:], Z[c:] = X[0], Z[0]
+        return np.asarray(
+            fns["many"](jnp.asarray(X), jnp.asarray(Z), *data), dtype=float
+        )[:c]
+
+    vec = [_ladder_vectors(A, n_zones) for A in bases]
+    scores = many([v[0] for v in vec], [v[1] for v in vec])
     best = int(np.argmax(scores))
     A = np.array(bases[best], dtype=float)
     top = float(scores[best])
     if polish:
         _X, zw, uvw = _ladder_vectors(A, n_zones)
-        uvw_j, zw_j = jnp.asarray(uvw, jnp.float32), jnp.asarray(zw, jnp.float32)
-        A0 = jnp.asarray(A, jnp.float32)
-
-        def neg(delta):
-            return -band_sum(uvw_j @ (A0 + delta.reshape(3, 3)).T, D, LO, HI, W, zw_j)
-
-        fun = jax.jit(jax.value_and_grad(neg))
+        fixed = (
+            jnp.asarray(A, jnp.float32),
+            jnp.asarray(uvw, jnp.float32),
+            jnp.asarray(zw, jnp.float32),
+            *data,
+        )
 
         def f(delta):
-            v, g = fun(jnp.asarray(delta, jnp.float32))
+            v, g = fns["free"](jnp.asarray(delta, jnp.float32), *fixed)
             return float(v), np.asarray(g, dtype=np.float64)
 
         res = minimize(
@@ -634,14 +977,8 @@ def ladder_scores(bases, obs, n_zones=60, n_null=24, polish=True):
             )
             A, top = reduce_basis(moved), float(-res.fun)
     X, zw, _uvw = _ladder_vectors(A, n_zones)
-    null = np.array(
-        [
-            float(
-                score(jnp.asarray(X @ Rn.T, jnp.float32), jnp.asarray(zw, jnp.float32))
-            )
-            for Rn in Rotation.random(n_null, random_state=1).as_matrix()
-        ]
-    )
+    turns = Rotation.random(n_null, random_state=1).as_matrix()
+    null = many([X @ Rn.T for Rn in turns], [zw] * n_null)
     z = (top - null.mean()) / max(float(null.std()), 1e-12)
     return scores, best, A, top, float(z)
 
@@ -681,42 +1018,60 @@ def direct_space_map(density, voxel, half_extent=330.0):
     return np.array(g[c - half : c + half, c - half : c + half, c - half : c + half])
 
 
+@functools.cache
+def _peak_fn():
+    """Jitted: the ``n_keep`` highest local maxima of a map inside a shell."""
+    import jax
+    import jax.numpy as jnp
+
+    def run(g, r2_min, r2_max, n_keep, size):
+        n = g.shape[0]
+        half = size // 2
+        ax = (jnp.arange(n) - n // 2).astype(jnp.float32)
+        r2 = ax[:, None, None] ** 2 + ax[None, :, None] ** 2 + ax[None, None, :] ** 2
+        wrapped = jnp.pad(g, half, mode="wrap")
+        top = jax.lax.reduce_window(
+            wrapped, -jnp.inf, jax.lax.max, (size,) * 3, (1, 1, 1), "VALID"
+        )
+        is_max = (g == top) & (r2 > r2_min) & (r2 < r2_max)
+        return jax.lax.top_k(jnp.where(is_max, g, -1.0).ravel(), n_keep)
+
+    return jax.jit(run, static_argnames=["n_keep", "size"])
+
+
 def find_peaks(g, voxel, x_min=12.0, x_max=None, n_keep=400, size=5):
     """Local maxima of |G| away from the origin, strongest first.
 
     Returns positions [Angstrom] (refined to a fraction of a voxel) and heights.
     """
-    from scipy.ndimage import maximum_filter
+    import jax.numpy as jnp
 
+    g = np.asarray(g)
     n = g.shape[0]
     c = n // 2
-    ax = (np.arange(n) - c) * voxel
-    r2 = ax[:, None, None] ** 2 + ax[None, :, None] ** 2 + ax[None, None, :] ** 2
     x_max = x_max or (0.5 * n * voxel - 3 * voxel)
-    mask = (r2 > x_min**2) & (r2 < x_max**2)
-    is_max = (g == maximum_filter(g, size=size, mode="wrap")) & mask
-    idx = np.argwhere(is_max)
-    h = g[is_max]
-    order = np.argsort(h)[::-1][:n_keep]
-    idx, h = idx[order], h[order]
-    pos = np.zeros((len(idx), 3))
-    for j, (i0, i1, i2) in enumerate(idx):
-        p = np.array([i0, i1, i2], dtype=float)
-        for a in range(3):
-            lo = [i0, i1, i2]
-            hi = [i0, i1, i2]
-            lo[a] = (lo[a] - 1) % n
-            hi[a] = (hi[a] + 1) % n
-            ym, y0, yp = (
-                np.log(g[tuple(lo)] + 1e-9),
-                np.log(g[i0, i1, i2] + 1e-9),
-                np.log(g[tuple(hi)] + 1e-9),
-            )
-            den = ym - 2 * y0 + yp
-            if den < 0:
-                p[a] += np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)
-        pos[j] = (p - c) * voxel
-    return pos, h
+    h, flat = _peak_fn()(
+        jnp.asarray(g),
+        jnp.float32((x_min / voxel) ** 2),
+        jnp.float32((x_max / voxel) ** 2),
+        n_keep=int(min(n_keep, g.size)),
+        size=size,
+    )
+    h, flat = np.asarray(h, dtype=g.dtype), np.asarray(flat)
+    h, flat = h[h >= 0], flat[h >= 0]
+    idx = np.stack(np.unravel_index(flat, g.shape), axis=1)
+    pos = idx.astype(float)
+    y0 = np.log(g[tuple(idx.T)] + 1e-9)
+    for a in range(3):  # parabola through the logarithm along each axis
+        lo, hi = idx.copy(), idx.copy()
+        lo[:, a] = (lo[:, a] - 1) % n
+        hi[:, a] = (hi[:, a] + 1) % n
+        ym, yp = np.log(g[tuple(lo.T)] + 1e-9), np.log(g[tuple(hi.T)] + 1e-9)
+        den = ym - 2 * y0 + yp
+        with np.errstate(divide="ignore", invalid="ignore"):
+            step = np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)
+        pos[:, a] += np.where(den < 0, step, 0.0)
+    return (pos - c) * voxel, h
 
 
 def _map_at(g, voxel, x):
@@ -809,7 +1164,6 @@ def refine_basis(A, q, w, extent=330.0):
     Returns:
         (A, score before, score after), scores as a share of the maximum
     """
-    import jax
     import jax.numpy as jnp
     from scipy.optimize import minimize
 
@@ -818,27 +1172,20 @@ def refine_basis(A, q, w, extent=330.0):
         [(i, j, k) for i in r for j in r for k in r if (i, j, k) > (0, 0, 0)]
     )
     n_use = n_all[np.linalg.norm(n_all @ A.T, axis=1) < extent]
-    qj = jnp.array(q, dtype=jnp.float32)
-    wj = jnp.array(w, dtype=jnp.float32)
-    nj = jnp.array(n_use, dtype=jnp.float32)
-    norm = float(np.sum(w)) * len(n_use)
-    A0 = jnp.array(A, dtype=jnp.float32)
-
-    def neg_score(delta):
-        # The phase is evaluated for the starting basis plus a small change,
-        # and reduced to a turn before the cosine, to stay accurate in
-        # single precision (q.x reaches a hundred turns).
-        x = nj @ (A0 + delta.reshape(3, 3)).T  # lattice points [Angstrom]
-        turns = qj @ x.T
-        return (
-            -jnp.sum(wj[:, None] * jnp.cos(2.0 * jnp.pi * (turns - jnp.round(turns))))
-            / norm
-        )
-
-    fun = jax.jit(jax.value_and_grad(neg_score))
+    # padded with zero weights so that one compiled function serves all calls
+    q_size, n_size = _bucket(len(w), 1 << 16), -(-len(n_use) // 64) * 64
+    qj = jnp.asarray(np.pad(np.asarray(q, np.float32), ((0, q_size - len(w)), (0, 0))))
+    wj = jnp.asarray(np.pad(np.asarray(w, np.float32), (0, q_size - len(w))))
+    nj = jnp.asarray(
+        np.pad(n_use.astype(np.float32), ((0, n_size - len(n_use)), (0, 0)))
+    )
+    mj = jnp.asarray((np.arange(n_size) < len(n_use)).astype(np.float32))
+    norm = jnp.float32(float(np.sum(w)) * len(n_use))
+    A0 = jnp.asarray(A, dtype=jnp.float32)
+    fun = _refine_basis_fn()
 
     def f(delta):
-        v, g = fun(jnp.array(delta, dtype=jnp.float32))
+        v, g = fun(jnp.asarray(delta, dtype=jnp.float32), A0, qj, wj, nj, mj, norm)
         return float(v), np.array(g, dtype=np.float64)
 
     before = -f(np.zeros(9))[0]
@@ -849,6 +1196,23 @@ def refine_basis(A, q, w, extent=330.0):
     if after < before:
         return A, before, before
     return A + res.x.reshape(3, 3), before, after
+
+
+@functools.cache
+def _refine_basis_fn():
+    import jax
+    import jax.numpy as jnp
+
+    def neg_score(delta, A0, q, w, n_use, mask, norm):
+        # The phase is evaluated for the starting basis plus a small change,
+        # and reduced to a turn before the cosine, to stay accurate in
+        # single precision (q.x reaches a hundred turns).
+        x = n_use @ (A0 + delta.reshape(3, 3)).T  # lattice points [Angstrom]
+        turns = q @ x.T
+        c = jnp.cos(2.0 * jnp.pi * (turns - jnp.round(turns)))
+        return -jnp.sum(w[:, None] * c * mask[None, :]) / norm
+
+    return jax.jit(jax.value_and_grad(neg_score))
 
 
 def reduce_basis(A):
@@ -1358,14 +1722,14 @@ def find_cell(
             f"({100 * diag['indexed_weight']:.0f}% of the peak weight), "
             f"rms misfit {diag['rms_misfit']:.2f} A, third-axis comb {diag['third_axis_score']:.2f}"
         )
-        dens = np.array(density)
-        nz = np.argwhere(dens > 0)
-        wts = dens[dens > 0]
-        if (
-            len(wts) > 400000
-        ):  # streaks fill many voxels: the heaviest carry the lattice
-            top = np.argsort(-wts)[:400000]
-            nz, wts = nz[top], wts[top]
+        # the heaviest voxels carry the lattice (and are all there is to
+        # refine on when streaks fill many of them)
+        import jax
+
+        wts, flat = jax.lax.top_k(density.ravel(), min(400000, density.size))
+        wts, flat = np.asarray(wts, dtype=np.float64), np.asarray(flat)
+        nz = np.stack(np.unravel_index(flat[wts > 0], density.shape), axis=1)
+        wts = wts[wts > 0]
         q_pts = (nz + 0.5) * (2.0 * q_max / grid) - q_max
         extent = 330.0 if wavelength is None else min(330.0, 0.45 * grid * voxel)
         A, before, after = refine_basis(A, q_pts, wts, extent=extent)
@@ -1601,21 +1965,16 @@ def ladder_scale(basis, obs, n_zones=60, span=0.25, steps=101):
         (scale factors (steps,), scores (steps,)); the lattice is
         ``factor * basis``
     """
-    import jax
     import jax.numpy as jnp
 
-    from subhkl.search.scan_band import band_sum
-
-    D, LO, HI, W = (
-        jnp.asarray(obs[k], dtype=jnp.float32)
-        for k in ("dirs", "q_lo", "q_hi", "weights")
-    )
     X, zw, _uvw = _ladder_vectors(basis, n_zones)
-    Xj, zwj = jnp.asarray(X, jnp.float32), jnp.asarray(zw, jnp.float32)
     factors = np.linspace(1.0 - span, 1.0 + span, steps)
-    scores = jax.jit(
-        lambda F: jax.lax.map(lambda f: band_sum(f * Xj, D, LO, HI, W, zwj), F)
-    )(jnp.asarray(factors, jnp.float32))
+    scores = _ladder_fns()["scaled"](
+        jnp.asarray(factors, jnp.float32),
+        jnp.asarray(X, jnp.float32),
+        jnp.asarray(zw, jnp.float32),
+        *_padded_obs(obs),
+    )
     return factors, np.asarray(scores)
 
 
@@ -1663,10 +2022,23 @@ def laue_scale(
         the factor is 1)
     """
     top = np.argsort(-obs["weights"])[:max_bins]
+    import jax.numpy as jnp
+
     sub = {k: v[top] for k, v in obs.items()}
     factors = np.linspace(1.0 - span, 1.0 + span, steps)
-    share = np.array(
-        [indexed_share(f * np.asarray(basis), sub, tol=tol) for f in factors]
+    dirs, q_lo, q_hi, w = _padded_obs(sub, _bucket(max_bins))
+    share = np.asarray(
+        _ladder_fns()["shares"](
+            jnp.asarray(factors, jnp.float32),
+            jnp.asarray(basis, jnp.float32),
+            dirs,
+            q_lo,
+            q_hi,
+            w,
+            jnp.float32(tol),
+            jnp.linspace(0.0, 1.0, 81, dtype=jnp.float32),
+        ),
+        dtype=float,
     )
     contrast = float((share.max() - share.min()) / max(share.max(), 1e-12))
     if contrast < min_contrast:
@@ -1716,12 +2088,9 @@ def refine_run_rotations(
         score before and after and the share of bins indexed before and
         after (n_runs, 4))
     """
-    import jax
     import jax.numpy as jnp
     from scipy.optimize import minimize
     from scipy.spatial.transform import Rotation
-
-    from subhkl.search.scan_band import band_sum, rodrigues_jax
 
     say = log or (lambda *_: None)
     with h5py.File(merged, "r") as f:
@@ -1733,31 +2102,25 @@ def refine_run_rotations(
     rot = np.array(r_nom if rotations is None else rotations, dtype=float)
     bounds = [*offsets, n_img]
     _X, zw, uvw = _ladder_vectors(basis, n_zones)
-    uvw_j, zw_j = jnp.asarray(uvw, jnp.float32), jnp.asarray(zw, jnp.float32)
-    A0 = jnp.asarray(basis, jnp.float32)
-
-    def score(delta, D, LO, HI, W):
-        return band_sum(uvw_j @ (rodrigues_jax(delta) @ A0).T, D, LO, HI, W, zw_j)
-
-    score_j = jax.jit(score)
-    grid_j = jax.jit(
-        lambda G, D, LO, HI, W: jax.lax.map(lambda d: score(d, D, LO, HI, W), G)
-    )
-    grad_j = jax.jit(
-        jax.value_and_grad(lambda d, D, LO, HI, W: -score(d, D, LO, HI, W))
+    fns = _ladder_fns()
+    lattice = (
+        jnp.asarray(basis, jnp.float32),
+        jnp.asarray(uvw, jnp.float32),
+        jnp.asarray(zw, jnp.float32),
     )
     steps = np.arange(-span_deg, span_deg + 0.01, 1.0)
     G = jnp.asarray(
         np.radians([(a, b, c) for a in steps for b in steps for c in steps]),
         jnp.float32,
     )
-    out = rot.copy()
-    angles, gains = [], []
-    for r in range(len(offsets)):
-        frames = range(bounds[r], bounds[r + 1])
+    n_runs = len(offsets)
+    angles = [0.0] * n_runs
+    gains = [(np.nan, np.nan, np.nan, np.nan)] * n_runs
+    # every run's bins side by side, so that all runs are refined in one call
+    size = _bucket(max_bins)
+    todo, stack = [], []
+    for r in range(n_runs):
         if runs is not None and r not in runs:
-            angles.append(0.0)
-            gains.append((np.nan, np.nan, np.nan, np.nan))
             continue
         try:
             obs = laue_observations(
@@ -1765,54 +2128,95 @@ def refine_run_rotations(
                 instrument,
                 wavelength,
                 d_min,
-                frames=frames,
+                frames=range(bounds[r], bounds[r + 1]),
                 rotations=rot,
                 max_bins=max_bins,
             )
         except ValueError:
-            angles.append(0.0)
-            gains.append((np.nan, np.nan, np.nan, np.nan))
             continue
-        m = len(obs["weights"])
-        pad = max_bins - m
-        data = tuple(
-            jnp.asarray(
-                np.pad(obs[k], [(0, pad)] + [(0, 0)] * (obs[k].ndim - 1)), jnp.float32
-            )
-            for k in ("dirs", "q_lo", "q_hi", "weights")
+        todo.append(r)
+        stack.append(
+            [
+                np.pad(
+                    obs[k],
+                    [(0, size - len(obs["weights"]))] + [(0, 0)] * (obs[k].ndim - 1),
+                )
+                for k in ("dirs", "q_lo", "q_hi", "weights")
+            ]
         )
-        before = float(score_j(jnp.zeros(3, jnp.float32), *data))
-        coarse = np.asarray(grid_j(G, *data))
+    out = rot.copy()
+    if not todo:
+        return out, angles, np.array(gains)
+    slots = -(-len(todo) // 8) * 8  # padded with empty runs: few compiled shapes
+    data = tuple(
+        jnp.asarray(
+            np.concatenate(
+                [
+                    np.stack([run[k] for run in stack]),
+                    np.zeros((slots - len(todo), *stack[0][k].shape)),
+                ]
+            ),
+            jnp.float32,
+        )
+        for k in range(4)
+    )
+    # Two proposals per run, the nearest maximum and the best of the grid; the
+    # share of bins the full lattice indexes decides between them and
+    # staying put (the objective alone has false maxima).
+    coarse = np.asarray(fns["runs_grid"](G, *lattice, *data))
+    starts = np.zeros((slots, 2, 3), np.float32)
+    starts[:, 1] = np.asarray(G)[np.argmax(coarse, axis=1)]
+    # All runs and both starts are independent problems; they are polished
+    # together, as one sum, so that every step is a single call.
+    last = {}
 
-        def f(d, data=data):
-            v, g = grad_j(jnp.asarray(d, jnp.float32), *data)
-            return float(v), np.asarray(g, dtype=np.float64)
+    def f(x):
+        v, g = fns["runs_grad"](
+            jnp.asarray(x.reshape(slots, 2, 3), jnp.float32), *lattice, *data
+        )
+        last["x"], last["v"] = x.copy(), np.asarray(v, dtype=float)
+        return float(last["v"].sum()), np.asarray(g, dtype=np.float64).ravel()
 
-        # Two proposals, the nearest maximum and the best of the grid; the
-        # share of bins the full lattice indexes decides between them and
-        # staying put (the objective alone has false maxima).
-        delta, after = np.zeros(3), before
-        share = share0 = indexed_share(basis, obs)
-        for start in (
-            np.zeros(3),
-            np.asarray(G[int(np.argmax(coarse))], dtype=np.float64),
-        ):
-            res = minimize(
-                f, start, jac=True, method="L-BFGS-B", options={"maxiter": 60}
-            )
-            got = indexed_share(
-                basis, obs, turn=Rotation.from_rotvec(res.x).as_matrix()
-            )
-            if got > share:
-                delta, after, share = res.x, float(-res.fun), got
+    res = minimize(
+        f,
+        starts.ravel().astype(float),
+        jac=True,
+        method="L-BFGS-B",
+        options={"maxiter": 300},
+    )
+    if not np.array_equal(last["x"], res.x):
+        f(res.x)
+    polished, value = res.x.reshape(slots, 2, 3), -last["v"]
+    trial = np.concatenate([np.zeros((slots, 1, 3)), polished], axis=1)  # (slots, 3, 3)
+    turn = (
+        Rotation.from_rotvec(trial.reshape(-1, 3)).as_matrix().reshape(slots, 3, 3, 3)
+    )
+    share = np.asarray(
+        fns["runs_share"](
+            jnp.asarray(turn, jnp.float32),
+            lattice[0],
+            *data,
+            jnp.float32(0.08),
+            jnp.linspace(0.0, 1.0, 81, dtype=jnp.float32),
+        ),
+        dtype=float,
+    )
+    before = np.asarray(
+        fns["runs_value"](jnp.zeros((slots, 3), jnp.float32), *lattice, *data)
+    )
+    for k, r in enumerate(todo):
+        delta, after, best = np.zeros(3), float(before[k]), share[k, 0]
+        for c in (1, 2):
+            if share[k, c] > best:
+                delta, after, best = trial[k, c], float(value[k, c - 1]), share[k, c]
         M = Rotation.from_rotvec(delta).as_matrix()
-        for i in frames:
+        for i in range(bounds[r], bounds[r + 1]):
             out[i] = rot[i] @ M
-        angles.append(float(np.degrees(np.linalg.norm(delta))))
-        gains.append((before, after, share0, share))
+        angles[r] = float(np.degrees(np.linalg.norm(delta)))
+        gains[r] = (float(before[k]), after, float(share[k, 0]), float(best))
         say(
-            f"run {r}: turned by {angles[-1]:.2f} deg, score {1e3 * before:.2f} -> {1e3 * after:.2f}, "
-            f"bins indexed {100 * share0:.0f}% -> {100 * share:.0f}%"
+            f"run {r}: turned by {angles[r]:.2f} deg, score {1e3 * before[k]:.2f} -> {1e3 * after:.2f}, "
+            f"bins indexed {100 * share[k, 0]:.0f}% -> {100 * best:.0f}%"
         )
     return out, angles, np.array(gains)
 

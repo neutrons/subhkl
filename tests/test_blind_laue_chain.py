@@ -298,3 +298,60 @@ def test_detector_shift_search_finds_the_best_scoring_translation(
     monkeypatch.setattr(blind_cell, "find_cell", lost)
     _shift, score, _tried = search_detector_shift("unused.h5", instrument, BAND)
     assert score == 0.0
+
+
+def test_image_analysis_runs_once_and_geometry_is_applied_afterwards(
+    instrument, lattice, tmp_path, monkeypatch
+):
+    """Which pixels are reflections does not depend on geometry or
+    rotations: it is found once per file, and a moved detector or a turned
+    run only changes where those reflections go."""
+    path = tmp_path / "laue.h5"
+    true = _write_images(path, instrument, lattice, [(0, 0, 0)] * 2)
+    blind_cell.clear_reductions()
+    calls = []
+    real_maxima, real_bins = blind_cell._reflections_maxima, blind_cell._count_bins
+    monkeypatch.setattr(
+        blind_cell,
+        "_reflections_maxima",
+        lambda *a, **k: (calls.append("maxima"), real_maxima(*a, **k))[1],
+    )
+    monkeypatch.setattr(
+        blind_cell,
+        "_count_bins",
+        lambda *a, **k: (calls.append("bins"), real_bins(*a, **k))[1],
+    )
+
+    def density(**kw):
+        return np.asarray(
+            blind_cell.laue_histogram(path, instrument, BAND, D_MIN, 96, **kw)[0]
+        )
+
+    base = density()
+    assert np.array_equal(base, density())
+    with scaled_detectors(instrument, shift=(0.01, 0.0, 0.0)):
+        moved = density()
+    turned = density(
+        rotations=true @ Rotation.from_euler("y", 3, degrees=True).as_matrix()
+    )
+    one_run = density(frames=range(len(true) // 2))
+    assert calls == ["maxima"]
+    assert not np.allclose(moved, base) and not np.allclose(turned, base)
+    assert 0 < one_run.sum() < base.sum()
+    assert np.isclose(moved.sum(), base.sum(), rtol=0.05)  # the same reflections
+
+    a = laue_observations(path, instrument, BAND, D_MIN)
+    with scaled_detectors(instrument, shift=(0.01, 0.0, 0.0)):
+        b = laue_observations(path, instrument, BAND, D_MIN)
+    assert calls == ["maxima", "bins"]
+    assert np.allclose(a["weights"], b["weights"]) and not np.allclose(
+        a["dirs"], b["dirs"]
+    )
+
+    blind_cell.clear_reductions()
+    density()
+    assert calls == ["maxima", "bins", "maxima"]
+    # a file written again is analysed again
+    _write_images(path, instrument, lattice, [(0, 0, 0)] * 2, seed=5)
+    density()
+    assert calls[-1] == "maxima" and len(calls) == 4

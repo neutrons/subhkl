@@ -33,6 +33,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     from the logged angles, it brings the per-run orientation error from
     1.0 to 0.17 degrees (IMAGINE-X L1 MBL) and from 1.8 to 0.12 degrees
     (MANDI Mpro as Laue), measured against full refinements.
+  - The blind cell search is several times faster and does its heavy work on
+    the GPU. Laue: the image analysis (which pixels are reflections, which
+    count bins are significant) runs once per file instead of once per
+    trial, lattice scoring is compiled once, and all runs are refined in
+    one batched call; the detector translation search went from about 25
+    minutes to about one, the cell-plus-orientation chain from four minutes
+    to 40 s. Time of flight: events are decompressed by parallel worker
+    processes, kept in memory between the single-run and pooled searches,
+    and histogrammed in large batches; the full chain on seven MANDI runs
+    went from 115 s to 39 s. Results are unchanged within the method's
+    noise. `blind_cell.clear_reductions()` frees the cached data.
   - `solve --refinement band` no longer needs a cell: with none on the command
     line or in the frames file it is determined from the images
     (`blind_cell.determine_cell`), together with the lattice group that

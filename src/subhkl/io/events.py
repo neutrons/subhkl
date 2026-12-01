@@ -16,6 +16,8 @@ histogram of its own events over pixels, so the per-pixel offsets are
 contiguous slice, already sorted in time.
 """
 
+import itertools
+
 import h5py
 import numpy as np
 
@@ -262,6 +264,69 @@ class EventStore:
         if out_pix_offsets.shape[0] > m_imgs:
             out_pix_offsets[m_imgs:, :] = total_ev
         return out_tof, out_pix_offsets, total_ev
+
+
+READ_WORKERS = 16
+READ_PARALLEL_MIN = 1 << 26  # events; below this one process is as fast
+
+
+def read_tof_parallel(filename, lo, hi, out, workers=None):
+    """Read ``events/tof[lo:hi]`` into ``out`` with several processes.
+
+    The dataset is compressed in chunks and one process decompresses about
+    300 MB/s; the range is split on chunk boundaries and each part is
+    decompressed by its own process (``subhkl.io._tof_reader``, started as a
+    plain subprocess so that it never imports the calling program) into
+    shared memory.  Falls back to one read if a worker fails.
+
+    Args:
+        filename: images file with events
+        lo, hi: [-] event range
+        out: float32 array of length hi - lo, filled in place
+        workers: number of processes; default ``READ_WORKERS``
+    """
+    n = hi - lo
+    workers = READ_WORKERS if workers is None else workers
+    with h5py.File(filename, "r") as f:
+        dset = f[EVENTS_TOF]
+        chunk = int(dset.chunks[0]) if dset.chunks else 1 << 20
+        if n < READ_PARALLEL_MIN or workers < 2:
+            dset.read_direct(out, np.s_[lo:hi], np.s_[0:n])
+            return
+    import subprocess
+    import sys
+    from multiprocessing import shared_memory
+
+    piece = max(chunk, -(-n // workers // chunk) * chunk)
+    first = (lo // chunk + 1) * chunk  # parts start on chunk boundaries
+    cuts = sorted({lo, hi, *range(first, hi, piece)})
+    shm = shared_memory.SharedMemory(create=True, size=4 * n)
+    try:
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "subhkl.io._tof_reader",
+                    str(filename),
+                    str(a),
+                    str(b),
+                    shm.name,
+                    str(a - lo),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for a, b in itertools.pairwise(cuts)
+        ]
+        if all(proc.wait() == 0 for proc in procs):
+            out[:] = np.ndarray((n,), dtype=np.float32, buffer=shm.buf)
+        else:
+            with h5py.File(filename, "r") as f:
+                f[EVENTS_TOF].read_direct(out, np.s_[lo:hi], np.s_[0:n])
+    finally:
+        shm.close()
+        shm.unlink()
 
 
 def box_events(tof, pix_offsets, width, r0, r1, c0, c1):
