@@ -939,19 +939,36 @@ class MainApp:
                 body = await request.json()
             except (OSError, RuntimeError, ValueError, TypeError):
                 body = {}
+            from subhkl.viz.blind_workflow import parse_blind_flags
+
             stage_id = body.get("stage_id", "solve")
             params = dict(body.get("params") or {})
+            blind_flags = parse_blind_flags(params)
             data = self.view_model.model.subhkl.data
             params.setdefault("instrument", data.instrument.value)
-            params.setdefault("space_group", data.space_group)
-            params["cell"] = [
-                float(params.get("a", data.a)),
-                float(params.get("b", data.b)),
-                float(params.get("c", data.c)),
-                float(params.get("alpha", data.alpha)),
-                float(params.get("beta", data.beta)),
-                float(params.get("gamma", data.gamma)),
-            ]
+            if not blind_flags["blind_symmetry"]:
+                params.setdefault("space_group", data.space_group)
+            if not blind_flags["blind_cell"]:
+                params["cell"] = [
+                    float(params["a"] if params.get("a") not in (None, "") else data.a),
+                    float(params["b"] if params.get("b") not in (None, "") else data.b),
+                    float(params["c"] if params.get("c") not in (None, "") else data.c),
+                    float(
+                        params["alpha"]
+                        if params.get("alpha") not in (None, "")
+                        else data.alpha
+                    ),
+                    float(
+                        params["beta"]
+                        if params.get("beta") not in (None, "")
+                        else data.beta
+                    ),
+                    float(
+                        params["gamma"]
+                        if params.get("gamma") not in (None, "")
+                        else data.gamma
+                    ),
+                ]
             wl_min = float(params.get("wavelength_min", data.wavelength_min))
             wl_max = float(params.get("wavelength_max", data.wavelength_max))
             params["wavelength_range"] = [wl_min, wl_max]
@@ -998,10 +1015,13 @@ class MainApp:
                             data.instrument = InstrumentOptions(
                                 str(params["instrument"])
                             )
-                        for attr in ("a", "b", "c", "alpha", "beta", "gamma"):
-                            if attr in params:
-                                setattr(data, attr, float(params[attr]))
-                        if "space_group" in params:
+                        if not blind_flags["blind_cell"]:
+                            for attr in ("a", "b", "c", "alpha", "beta", "gamma"):
+                                if params.get(attr) not in (None, ""):
+                                    setattr(data, attr, float(params[attr]))
+                        if not blind_flags["blind_symmetry"] and params.get(
+                            "space_group"
+                        ):
                             data.space_group = str(params["space_group"])
                         if "wavelength_min" in params:
                             data.wavelength_min = float(params["wavelength_min"])
@@ -1248,6 +1268,64 @@ class MainApp:
             res = await asyncio.to_thread(self.pipeline_runner.handle_oncat_auth, body)
             return web.json_response(res)
 
+        async def handle_detect_symmetry(request: web.Request) -> web.Response:
+            import asyncio
+
+            try:
+                body = await request.json()
+            except (OSError, RuntimeError, ValueError, TypeError):
+                body = {}
+            sub_m = self.view_model.model.subhkl
+            body.setdefault("instrument", sub_m.data.instrument.value)
+            body.setdefault("d_min", sub_m.data.d_min)
+            try:
+                res = await asyncio.to_thread(
+                    self.pipeline_runner.detect_symmetry,
+                    body,
+                    replay_h5=sub_m.data.peaks_file or None,
+                    images_h5=sub_m.data.images_file or None,
+                )
+                with payload_lock:
+                    sub_m.refresh_payload(
+                        frame_index=sub_m.frame_index,
+                        preserve_params=True,
+                    )
+                    res["payload"] = sub_m.payload
+                return web.json_response(res)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                return web.json_response(
+                    {"status": "error", "error": str(exc)}, status=400
+                )
+
+        async def handle_apply_space_group(request: web.Request) -> web.Response:
+            import asyncio
+
+            try:
+                body = await request.json()
+            except (OSError, RuntimeError, ValueError, TypeError):
+                body = {}
+            sub_m = self.view_model.model.subhkl
+            try:
+                res = await asyncio.to_thread(
+                    self.pipeline_runner.apply_space_group,
+                    body,
+                    replay_h5=sub_m.data.peaks_file or None,
+                    images_h5=sub_m.data.images_file or None,
+                )
+                with payload_lock:
+                    sub_m.data.space_group = res["space_group"]
+                    sub_m.data.blind_symmetry = False
+                    sub_m.refresh_payload(
+                        frame_index=sub_m.frame_index,
+                        preserve_params=True,
+                    )
+                    res["payload"] = sub_m.payload
+                return web.json_response(res)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                return web.json_response(
+                    {"status": "error", "error": str(exc)}, status=400
+                )
+
         app._client_max_size = 4 * 1024**3
         app.add_routes(
             [
@@ -1261,6 +1339,8 @@ class MainApp:
                 web.post("/api/nodal_surfaces", handle_nodal_surfaces),
                 web.get("/api/datasets/{ds_id}/display", handle_dataset_display),
                 web.post("/api/pipeline/run", handle_run),
+                web.post("/api/pipeline/detect_symmetry", handle_detect_symmetry),
+                web.post("/api/pipeline/apply_space_group", handle_apply_space_group),
                 web.post("/api/pipeline/cancel", handle_cancel),
                 web.post("/api/pipeline/exit", handle_exit),
                 web.post("/api/pipeline/upload_h5", handle_upload_h5),

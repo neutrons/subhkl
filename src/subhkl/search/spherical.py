@@ -95,7 +95,20 @@ from scipy.special import gammaln
 
 
 def enable_jax_compilation_cache():
-    """Persist XLA compilations across CLI runs under ~/.cache/subhkl/jax."""
+    """Persist XLA compilations across CLI runs under ~/.cache/subhkl/jax.
+
+    JAX by default persists only what took more than a second to compile.
+    A solve compiles over a hundred small functions of about 0.1 s each
+    (operations run outside ``jit``, one compilation per shape); none of
+    them would be kept, and every new process would spend ten seconds and
+    more compiling them again.  So everything is kept.  A threshold already
+    changed from its default is left alone.
+
+    The cache is not bounded here: JAX's size limit
+    (``jax_compilation_cache_max_size``) made every write fail on a cache
+    directory shared by several processes and JAX versions.  Clear the
+    directory by hand if it grows too large.
+    """
     import contextlib
     import os
 
@@ -111,6 +124,11 @@ def enable_jax_compilation_cache():
                     "jax",
                 ),
             )
+    with contextlib.suppress(ImportError, AttributeError, RuntimeError, OSError):
+        import jax
+
+        if jax.config.jax_persistent_cache_min_compile_time_secs == 1.0:
+            jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
 
 
 def _precise(fn):

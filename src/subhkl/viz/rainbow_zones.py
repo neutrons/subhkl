@@ -10276,6 +10276,76 @@ def _serialize_sample_peaks(
     return sample_peaks
 
 
+def _zone_direction_key(uvw) -> str:
+    """Canonical key of a zone-axis direction: smallest integers, first
+    non-zero index positive ("1,0,-1").  Centred lattices list zone axes with
+    fractional indices; they name the same direction."""
+    v = np.asarray(uvw, dtype=float)
+    scale = next(
+        (
+            m
+            for m in (1, 2, 3, 4, 6, 12)
+            if np.allclose(v * m, np.rint(v * m), atol=1e-6)
+        ),
+        1,
+    )
+    ints = np.rint(v * scale).astype(int)
+    g = int(np.gcd.reduce(np.abs(ints))) or 1
+    ints = ints // g
+    first = next((x for x in ints if x != 0), 1)
+    if first < 0:
+        ints = -ints
+    return ",".join(str(int(x)) for x in ints)
+
+
+def _zonal_payload(solve_h5: str | os.PathLike | None) -> dict[str, Any]:
+    """Zonal error and zone share stored by ``solve`` (``subhkl.search.zonal``)
+    for the viewer: per run, and per zone-axis direction and run."""
+    if not solve_h5 or not os.path.isfile(str(solve_h5)):
+        return {"available": False}
+    from subhkl.search.zonal import read_zonal
+
+    try:
+        zonal = read_zonal(str(solve_h5))
+    except (OSError, KeyError, ValueError):
+        zonal = None
+    if not zonal or "runs" not in zonal:
+        return {"available": False}
+
+    def num(x, digits=4):
+        return round(float(x), digits) if np.isfinite(x) else None
+
+    runs = [int(r) for r in zonal["runs"]]
+    n_zones = len(zonal["uvw"])
+    per_run = {
+        str(r): {
+            "zone_share": num(zonal["zone_share"][i]),
+            "median_deg": num(zonal["median_deg"][i]),
+            "rms_deg": num(zonal["rms_deg"][i]),
+            "n_observed": int(zonal["n_observed"][i]),
+            "n_zones": n_zones,
+        }
+        for i, r in enumerate(runs)
+    }
+    by_zone: dict[str, dict[str, Any]] = {}
+    for z, uvw in enumerate(zonal["uvw"]):
+        by_zone[_zone_direction_key(uvw)] = {
+            str(r): (
+                num(zonal["delta_deg"][i][z]) if bool(zonal["observed"][i][z]) else None
+            )
+            for i, r in enumerate(runs)
+        }
+    return {
+        "available": True,
+        "zone_share_all": num(zonal.get("zone_share_all", float("nan"))),
+        "median_deg_all": num(zonal.get("median_deg_all", float("nan"))),
+        "n_zones": n_zones,
+        "capture_deg": num(zonal.get("capture_deg", 0.6)),
+        "runs": per_run,
+        "by_zone": by_zone,
+    }
+
+
 def build_rainbow_zone_payload(
     peaks_xyz: np.ndarray | None = None,
     ub_matrix: np.ndarray | None = None,
@@ -11320,12 +11390,22 @@ def build_rainbow_zone_payload(
             or "—"
         )
 
+    from subhkl.viz.blind_workflow import read_blind_metadata
+
+    sib_solve_blind = (
+        os.path.join(os.path.dirname(os.path.abspath(str(replay_h5))), "solve.h5")
+        if replay_h5
+        else None
+    )
+    blind_info = read_blind_metadata(replay_h5, sib_solve_blind, images_h5)
+
     out_payload: dict[str, Any] = {
         "subhkl_version": get_subhkl_version(),
         "instrument": str(instrument),
         "default_projection": resolved_proj,
         "space_group": str(space_group),
         "space_group_ops": _serialize_space_group_ops(str(space_group)),
+        "blind_info": blind_info,
         "intensity_source": intensity_source,
         "render_binning": int(render_binning),
         "all_runs_min_isigi": 2.5,
@@ -11348,6 +11428,7 @@ def build_rainbow_zone_payload(
         "has_tof_data": bool(has_tof_data),
         "has_tof_events": bool(has_tof_events),
         "angular_error_mode": angular_error_mode,
+        "zonal": _zonal_payload(replay_h5),
         "tof_l1": round(float(tof_l1_resolved), 6) if tof_l1_resolved else None,
         "tof_gate": tof_gate_meta,
         "cell": [round(float(x), 4) for x in cell] if cell else None,
@@ -11478,6 +11559,7 @@ def merge_frame_only_payload(
         "careless_i_asu_lookup",
         "careless_f_asu_lookup",
         "pixel_mask_bits",
+        "blind_info",
         "mtz_is_external",
         "mtz_overlay_name",
         "mtz_overlay_reflections",
@@ -13605,7 +13687,7 @@ def render_rainbow_html(
         <span class="hud-label">PEAKS</span>
         <span class="hud-value" id="val-indexed">0 / 0</span>
       </div>
-      <div class="hud-pill" id="hud-rms-pill" title="Δθ: RMS angular discrepancy between observed detector spot centroids and theoretical UB·hkl Bragg directions across active-zone spots (indexing &amp; calibration quality diagnostic)">
+      <div class="hud-pill" id="hud-rms-pill" title="Δθ: zonal error and zone share from solve when available (median angle between predicted and observed zone axes · share of predicted zone axes observed); otherwise the RMS angular discrepancy between observed detector spot centroids and theoretical UB·hkl Bragg directions across active-zone spots">
         <span class="hud-label">Δθ</span>
         <span class="hud-value" id="val-rms">—</span>
       </div>
@@ -13921,13 +14003,23 @@ def render_rainbow_html(
       </div>
     </div>
     <div id="params-drawer" class="params-drawer">
-      <span>SG <input id="inp-sg" type="text" list="subhkl-sg-datalist" value="{sg}" style="width:78px;" title="Space group (determines crystal system symmetry constraints for unit cell parameters; paste full unit cell in any field)" /></span>
-      <span>a <input id="inp-a" type="number" step="0.1" value="68.7" /></span>
-      <span>b <input id="inp-b" type="number" step="0.1" value="69.8" /></span>
-      <span>c <input id="inp-c" type="number" step="0.1" value="156.9" /></span>
-      <span>α <input id="inp-alpha" type="number" step="0.5" value="90.0" style="width:44px;" /></span>
-      <span>β <input id="inp-beta" type="number" step="0.5" value="90.0" style="width:44px;" /></span>
-      <span>γ <input id="inp-gamma" type="number" step="0.5" value="90.0" style="width:44px;" /></span>
+      <button id="btn-blind-cell" type="button" style="padding:1px 6px;font-size:0.62rem;font-family:var(--font-display);" title="Blind unit-cell discovery: find cell &amp; centring automatically in Step 2 (Solve) without prior cell parameters">Blind Cell</button>
+      <button id="btn-blind-sg" type="button" style="padding:1px 6px;font-size:0.62rem;font-family:var(--font-display);" title="Blind crystal symmetry: integrate in lattice P 1 (or centred 1) and rank point-group &amp; space-group hypotheses">Blind SG</button>
+      <span>SG <input id="inp-sg" type="text" list="subhkl-sg-datalist" value="{sg}" style="width:78px;" title="Space group (determines crystal system symmetry constraints for unit cell parameters; paste full unit cell in any field, or toggle Blind SG)" /></span>
+      <span id="wrap-inp-cell" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span>a <input id="inp-a" type="number" step="0.1" value="68.7" /></span>
+        <span>b <input id="inp-b" type="number" step="0.1" value="69.8" /></span>
+        <span>c <input id="inp-c" type="number" step="0.1" value="156.9" /></span>
+        <span>α <input id="inp-alpha" type="number" step="0.5" value="90.0" style="width:44px;" /></span>
+        <span>β <input id="inp-beta" type="number" step="0.5" value="90.0" style="width:44px;" /></span>
+        <span>γ <input id="inp-gamma" type="number" step="0.5" value="90.0" style="width:44px;" /></span>
+      </span>
+      <span id="blind-scale-hints-wrap" style="display:none;align-items:center;gap:5px;" title="Optional scale hints for wide-band Laue blind cell discovery (TOF determines absolute scale automatically)">
+        <span>L₀ <input id="inp-cell-length" type="number" step="0.5" min="0" value="" placeholder="auto" style="width:46px;" title="Optional shortest cell edge hint in Å (for wide-band Laue octave disambiguation)" /></span>
+        <span>V₀ <input id="inp-cell-volume" type="number" step="10" min="0" value="" placeholder="auto" style="width:56px;" title="Optional primitive cell volume hint in Å³ (for wide-band Laue octave disambiguation)" /></span>
+      </span>
+      <button id="btn-detect-symmetry" type="button" style="padding:1px 7px;font-size:0.62rem;font-family:var(--font-display);border:1px solid rgba(251,191,36,0.55);color:var(--accent-gold);background:rgba(251,191,36,0.08);" title="Open Crystal Symmetry &amp; Space-Group Discovery (centring, Laue class, systematic absences, and one-click space group selection)">Detect SG</button>
+      <span id="blind-status-pill" style="display:none;font-family:var(--font-display);font-size:0.58rem;padding:1px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:rgba(56,189,248,0.12);color:var(--accent-cyan);cursor:pointer;white-space:nowrap;" title="Click to inspect discovered lattice &amp; space-group hypotheses"></span>
       <span title="Panel border rejection width (fraction of image size; visualized in Mask view)">border <input id="inp-border" type="number" min="0" max="0.25" step="0.005" value="{init_border:.3g}" style="width:52px;" /></span>
       <span title="Solve step spatial pixel binning (auto = cell- &amp; resolution-aware default)">binning <select id="inp-binning"><option value=""{sel_bin_auto}>auto</option><option value="16"{sel_bin_16}>16</option><option value="8"{sel_bin_8}>8</option><option value="4"{sel_bin_4}>4</option><option value="2"{sel_bin_2}>2</option></select></span>
     </div>
@@ -14044,20 +14136,30 @@ def render_rainbow_html(
       </div>
 
       <div style="background:var(--bg-card);border:1px solid var(--border-color);border-radius:6px;padding:7px 10px;margin-bottom:8px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
           <span style="font-family:var(--font-display);font-size:0.65rem;color:var(--accent-gold);white-space:nowrap;">
             SAMPLE UNIT CELL (LENGTHS &amp; ANGLES) &amp; SPACE GROUP
           </span>
-          <span id="nd-symmetry-badge" style="font-family:var(--font-display);font-size:0.58rem;padding:1px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.35);background:rgba(56,189,248,0.1);color:var(--accent-cyan);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="Crystal system symmetry proposals automatically fill/mirror linked lengths and fixed angles (type in any locked field to override)">
-            Paste cell in any field
-          </span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-family:var(--font-display);font-size:0.6rem;color:var(--accent-cyan);" title="Unknown unit cell: discover lattice &amp; cell parameters blindly in Step 2 (Solve)">
+              <input id="chk-nd-blind-cell" type="checkbox" style="margin:0;accent-color:var(--accent-cyan);" />
+              Blind Cell
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-family:var(--font-display);font-size:0.6rem;color:var(--accent-gold);" title="Unknown crystal symmetry: integrate in lattice P 1 (or centred 1) and discover Laue class &amp; space group">
+              <input id="chk-nd-blind-sg" type="checkbox" style="margin:0;accent-color:var(--accent-gold);" />
+              Blind SG
+            </label>
+            <span id="nd-symmetry-badge" style="font-family:var(--font-display);font-size:0.58rem;padding:1px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.35);background:rgba(56,189,248,0.1);color:var(--accent-cyan);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="Crystal system symmetry proposals automatically fill/mirror linked lengths and fixed angles (type in any locked field to override)">
+              Paste cell or toggle Blind
+            </span>
+          </div>
         </div>
         <datalist id="subhkl-sg-datalist"></datalist>
         <!-- Compact single row: Space group + a, b, c, alpha, beta, gamma + per-field hoverable autocomplete dropdown -->
         <div id="nd-cell-fields-row" style="position:relative;display:grid;grid-template-columns:1.45fr repeat(6,minmax(0,1fr));gap:6px;margin-bottom:6px;">
           <label style="display:flex;flex-direction:column;gap:2px;font-size:0.6rem;color:var(--text-dim);min-width:0;">
             <span id="nd-lbl-sg" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">SPACE GROUP</span>
-            <input id="nd-sg" type="text" value="" autocomplete="off" placeholder="e.g. P 21 21 21" title="Enter space group or paste full unit cell (e.g. '68.84 98.07 90.92 90.07 106.11 90.01 P21')" style="width:100%;min-width:0;box-sizing:border-box;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:3px 5px;font-family:var(--font-display);font-size:0.7rem;" />
+            <input id="nd-sg" type="text" value="" autocomplete="off" placeholder="e.g. P 21 21 21 or auto" title="Enter space group, paste full unit cell, or leave blank / check Blind SG" style="width:100%;min-width:0;box-sizing:border-box;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:3px 5px;font-family:var(--font-display);font-size:0.7rem;" />
           </label>
           <label style="display:flex;flex-direction:column;gap:2px;font-size:0.6rem;color:var(--text-dim);min-width:0;">
             <span id="nd-lbl-a" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">a (Å)</span>
@@ -14084,6 +14186,20 @@ def render_rainbow_html(
             <input id="nd-gamma" type="number" step="any" value="" autocomplete="off" placeholder="90" style="width:100%;min-width:0;box-sizing:border-box;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:3px 5px;font-family:var(--font-display);font-size:0.7rem;" />
           </label>
           <div id="nd-cell-suggestions" role="listbox" style="display:none;position:absolute;top:100%;left:0;z-index:9500;margin-top:2px;max-height:160px;overflow-y:auto;flex-direction:column;background:#0b1021;border:1px solid var(--accent-cyan);border-radius:5px;box-shadow:0 10px 26px rgba(0,0,0,0.9);padding:2px;"></div>
+        </div>
+        <div id="nd-blind-hints-row" style="display:none;grid-template-columns:1fr 1fr 1.6fr;gap:6px;margin-bottom:6px;padding:5px 7px;border-radius:4px;background:rgba(7,9,19,0.55);border:1px dashed rgba(56,189,248,0.32);">
+          <label style="display:flex;flex-direction:column;gap:2px;font-size:0.58rem;color:var(--text-dim);">
+            <span>SHORTEST AXIS L₀ (Å, OPT.)</span>
+            <input id="nd-cell-length" type="number" step="any" min="0" value="" placeholder="auto (TOF / band edge)" style="width:100%;box-sizing:border-box;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:3px 5px;font-family:var(--font-display);font-size:0.68rem;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;font-size:0.58rem;color:var(--text-dim);">
+            <span>CELL VOLUME V₀ (Å³, OPT.)</span>
+            <input id="nd-cell-volume" type="number" step="any" min="0" value="" placeholder="auto" style="width:100%;box-sizing:border-box;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:3px 5px;font-family:var(--font-display);font-size:0.68rem;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;font-size:0.58rem;color:var(--text-dim);">
+            <span>CALIBRATED DETECTOR SOLVE.H5 (OPT.)</span>
+            <input id="nd-geometry-h5" type="text" value="" placeholder="optional path for wide-band Laue metrology" style="width:100%;box-sizing:border-box;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:3px 5px;font-family:var(--font-display);font-size:0.68rem;" />
+          </label>
         </div>
         <div id="nd-preview-path" style="font-family:var(--font-display);font-size:0.64rem;color:var(--accent-cyan);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:2px;">
           Preview: specify IPTS + run range or explicit file path(s)
@@ -14149,6 +14265,100 @@ def render_rainbow_html(
 
   <div id="hist-bin-tooltip" role="tooltip" style="display:none;position:fixed;z-index:9600;pointer-events:none;background:rgba(7,9,19,0.96);border:1px solid var(--accent-cyan);border-radius:5px;padding:4px 8px;box-shadow:0 8px 22px rgba(0,0,0,0.82);font-family:var(--font-display);font-size:0.64rem;line-height:1.35;color:var(--text-main);white-space:nowrap;"></div>
   <div id="ui-hover-tooltip" role="tooltip" style="display:none;position:fixed;z-index:9650;pointer-events:none;max-width:340px;background:rgba(7,9,19,0.96);border:1px solid var(--accent-cyan);border-radius:5px;padding:5px 9px;box-shadow:0 8px 22px rgba(0,0,0,0.82);font-family:var(--font-ui, sans-serif);font-size:0.68rem;line-height:1.4;color:var(--text-main);white-space:normal;word-break:break-word;"></div>
+
+  <!-- Modal Dialog: Crystal Symmetry & Space-Group Discovery -->
+  <div id="modal-symmetry-detect" role="dialog" aria-modal="true" aria-labelledby="sym-modal-title" style="display:none;position:fixed;inset:0;z-index:9420;background:rgba(4,6,14,0.84);backdrop-filter:blur(4px);align-items:center;justify-content:center;padding:14px;">
+    <div style="width:min(920px,96vw);max-height:90vh;display:flex;flex-direction:column;border-radius:10px;overflow:hidden;background:var(--bg-panel);border:1px solid var(--accent-gold);box-shadow:0 20px 55px rgba(0,0,0,0.85);color:var(--text-main);font-size:0.74rem;">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:11px 16px;border-bottom:1px solid var(--border-color);flex-shrink:0;">
+        <div>
+          <div id="sym-modal-title" style="font-family:var(--font-display);font-size:0.86rem;font-weight:700;color:var(--accent-gold);letter-spacing:0.04em;">
+            CRYSTAL SYMMETRY &amp; SPACE-GROUP DISCOVERY
+          </div>
+          <div id="sym-modal-subtitle" style="font-family:var(--font-display);font-size:0.64rem;color:var(--text-dim);margin-top:2px;">
+            Metric lattice holohedry, point-group / Laue-class test, and screw/glide systematic absences
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label style="display:inline-flex;align-items:center;gap:4px;font-family:var(--font-display);font-size:0.64rem;color:var(--text-main);cursor:pointer;" title="Restrict space-group candidates to the 65 chiral (Sohncke) biological / non-centrosymmetric space groups">
+            <input id="chk-sym-sohncke" type="checkbox" checked style="margin:0;accent-color:var(--accent-gold);" />
+            Chiral (Sohncke) only
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-family:var(--font-display);font-size:0.64rem;color:var(--text-dim);" title="High-resolution cutoff for symmetry mate &amp; systematic absence testing">
+            d_min
+            <input id="inp-sym-dmin" type="number" step="0.1" min="0.4" value="2.0" style="width:52px;background:#070913;color:var(--text-main);border:1px solid var(--border-color);border-radius:4px;padding:2px 5px;font-family:var(--font-display);font-size:0.66rem;" />
+            Å
+          </label>
+          <button id="btn-sym-run" type="button" class="active-btn" style="padding:4px 10px;font-size:0.66rem;font-family:var(--font-display);font-weight:700;">
+            Run Symmetry Test
+          </button>
+          <button id="btn-sym-close" type="button" style="padding:3px 8px;font-size:0.74rem;">✕</button>
+        </div>
+      </div>
+      <div style="padding:12px 16px;overflow:auto;flex:1 1 auto;display:flex;flex-direction:column;gap:10px;">
+        <div id="sym-summary-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:8px;">
+          <div style="background:var(--bg-card);border:1px solid var(--border-color);border-radius:6px;padding:7px 9px;">
+            <div style="font-family:var(--font-display);font-size:0.56rem;color:var(--text-dim);">METRIC LATTICE &amp; CENTRING</div>
+            <div id="sym-card-lattice" style="font-family:var(--font-display);font-size:0.74rem;color:var(--accent-cyan);margin-top:2px;font-weight:700;">—</div>
+          </div>
+          <div style="background:var(--bg-card);border:1px solid var(--border-color);border-radius:6px;padding:7px 9px;">
+            <div style="font-family:var(--font-display);font-size:0.56rem;color:var(--text-dim);">SCALE &amp; P1 INTEGRATION SETTING</div>
+            <div id="sym-card-scale" style="font-family:var(--font-display);font-size:0.72rem;color:var(--text-main);margin-top:2px;">—</div>
+          </div>
+          <div style="background:var(--bg-card);border:1px solid var(--border-color);border-radius:6px;padding:7px 9px;">
+            <div style="font-family:var(--font-display);font-size:0.56rem;color:var(--text-dim);">DETECTED POINT / LAUE GROUP</div>
+            <div id="sym-card-pointgroup" style="font-family:var(--font-display);font-size:0.74rem;color:#34d399;margin-top:2px;font-weight:700;">—</div>
+          </div>
+          <div style="background:var(--bg-card);border:1px solid var(--border-color);border-radius:6px;padding:7px 9px;">
+            <div style="font-family:var(--font-display);font-size:0.56rem;color:var(--text-dim);">RECOMMENDED HYPOTHESIS</div>
+            <div id="sym-card-best" style="font-family:var(--font-display);font-size:0.74rem;color:var(--accent-gold);margin-top:2px;font-weight:700;">—</div>
+          </div>
+        </div>
+        <div id="sym-warnings-box" style="display:none;padding:7px 10px;border-radius:6px;background:rgba(251,191,36,0.10);border:1px solid rgba(251,191,36,0.45);color:var(--accent-gold);font-family:var(--font-display);font-size:0.66rem;line-height:1.45;"></div>
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span style="font-family:var(--font-display);font-size:0.64rem;color:var(--accent-cyan);font-weight:700;">1. POINT-GROUP ROTATION TEST</span>
+            <span id="sym-yardstick-line" style="font-family:var(--font-display);font-size:0.6rem;color:var(--text-dim);"></span>
+          </div>
+          <div style="border:1px solid var(--border-color);border-radius:6px;overflow:auto;background:#070913;max-height:190px;">
+            <table style="width:100%;border-collapse:collapse;font-family:var(--font-display);font-size:0.64rem;">
+              <thead>
+                <tr style="background:rgba(255,255,255,0.04);color:var(--text-dim);text-align:left;">
+                  <th style="padding:5px 8px;">Lattice Operation</th>
+                  <th style="padding:5px 8px;text-align:right;">Pairs</th>
+                  <th id="sym-ops-metric-th" style="padding:5px 8px;text-align:right;">Score</th>
+                  <th style="padding:5px 8px;">Verdict</th>
+                </tr>
+              </thead>
+              <tbody id="sym-ops-tbody">
+                <tr><td colspan="4" style="padding:8px;color:var(--text-dim);">No symmetry test run yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span style="font-family:var(--font-display);font-size:0.64rem;color:var(--accent-gold);font-weight:700;">2. SPACE-GROUP HYPOTHESES &amp; SYSTEMATIC ABSENCES</span>
+            <span style="font-family:var(--font-display);font-size:0.58rem;color:var(--text-dim);">Click a space group button to stamp HDF5 + re-export reflections.mtz</span>
+          </div>
+          <div style="border:1px solid var(--border-color);border-radius:6px;overflow:auto;background:#070913;max-height:240px;">
+            <table style="width:100%;border-collapse:collapse;font-family:var(--font-display);font-size:0.64rem;">
+              <thead>
+                <tr style="background:rgba(255,255,255,0.04);color:var(--text-dim);text-align:left;">
+                  <th style="padding:5px 8px;">Verdict</th>
+                  <th style="padding:5px 8px;text-align:right;">Forbidden / Tested</th>
+                  <th style="padding:5px 8px;text-align:right;">Worst Class</th>
+                  <th style="padding:5px 8px;">Apply Space Group (incl. enantiomorphic mates)</th>
+                </tr>
+              </thead>
+              <tbody id="sym-cands-tbody">
+                <tr><td colspan="4" style="padding:8px;color:var(--text-dim);">Integrate in P 1 (Step 3) to evaluate systematic absences.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Modal Dialog: Merging and Scaling Statistics by Resolution Shell -->
   <div id="modal-merge-table" role="dialog" aria-modal="true" aria-labelledby="merge-tbl-modal-title" style="display:none;position:fixed;inset:0;z-index:9400;background:rgba(4,6,14,0.84);backdrop-filter:blur(4px);align-items:center;justify-content:center;padding:14px;">
@@ -18046,8 +18256,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     : ((DATA.default_color_mode === "ipred_isigi" && isMergedInit && hasInitExternalMtz)
       ? "ipred_isigi"
       : (isMergedInit ? "residual" : "wavelength"));
+  const initBlindInfo = (DATA.blind_info && typeof DATA.blind_info === "object")
+    ? DATA.blind_info
+    : {{}};
+  const initArtKindLow = String(DATA.artifact_kind || "").toLowerCase();
   const state = {{
     projection: "{initial_proj}", // "cylindrical" (CG4D) | "spherical" (MANDI)
+    blindCell: Boolean(initBlindInfo.blind_cell && (initArtKindLow === "merged" || initArtKindLow === "raw_nexus" || initArtKindLow === "empty")),
+    blindSymmetry: Boolean(initBlindInfo.blind_symmetry),
+    symmetryReport: initBlindInfo.symmetry_report || null,
+    sohnckeOnly: true,
+    geometryFromH5: "",
     maxZoneOrder: order1ZoneIds.length > 0 ? 1 : 2, // 1 | 2 | 3
     showZoneArcs: true,           // single vibrant arc per zone (not multi-band rainbow)
     showNodalPoints: true,        // Laue zone intersections + {{a*, b*, c*}} reciprocal nodal circles
@@ -20117,15 +20336,37 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const binEl = document.getElementById("inp-binning");
     const rawBin = binEl ? parseInt(String(binEl.value || "").trim(), 10) : NaN;
     const solveBinning = (Number.isFinite(rawBin) && rawBin >= 1) ? rawBin : null;
+    const rawSg = (sgEl && sgEl.value.trim()) || "";
+    const blindCell = Boolean(state.blindCell);
+    const blindSymmetry = Boolean(
+      state.blindSymmetry ||
+      /^auto(\\b|\\s*\\()/i.test(rawSg) ||
+      rawSg.toLowerCase() === "unknown"
+    );
+    const rawLen = parseFloat(document.getElementById("inp-cell-length")?.value || "");
+    const rawVol = parseFloat(document.getElementById("inp-cell-volume")?.value || "");
+    const cellLength = (Number.isFinite(rawLen) && rawLen > 0) ? rawLen : null;
+    const cellVolume = (Number.isFinite(rawVol) && rawVol > 0) ? rawVol : null;
+    const blindP1Sg = (DATA.blind_info && DATA.blind_info.p1_symbol)
+      ? String(DATA.blind_info.p1_symbol)
+      : "auto";
     return {{
       instrument: DATA.instrument || "CG4D",
-      space_group: (sgEl && sgEl.value.trim()) || DATA.space_group || "P 21 21 21",
-      a: getNum("inp-a", cell[0]),
-      b: getNum("inp-b", cell[1]),
-      c: getNum("inp-c", cell[2]),
-      alpha: getNum("inp-alpha", cell[3]),
-      beta: getNum("inp-beta", cell[4]),
-      gamma: getNum("inp-gamma", cell[5]),
+      space_group: blindSymmetry
+        ? blindP1Sg
+        : (rawSg || DATA.space_group || "P 21 21 21"),
+      a: blindCell ? null : getNum("inp-a", cell[0]),
+      b: blindCell ? null : getNum("inp-b", cell[1]),
+      c: blindCell ? null : getNum("inp-c", cell[2]),
+      alpha: blindCell ? null : getNum("inp-alpha", cell[3]),
+      beta: blindCell ? null : getNum("inp-beta", cell[4]),
+      gamma: blindCell ? null : getNum("inp-gamma", cell[5]),
+      blind_cell: blindCell,
+      blind_symmetry: blindSymmetry,
+      cell_length: cellLength,
+      cell_volume: cellVolume,
+      geometry_from_h5: state.geometryFromH5 ? String(state.geometryFromH5) : null,
+      sohncke: Boolean(state.sohnckeOnly),
       d_min: dminVal,
       rel_border_width: Math.max(0.0, Math.min(0.25, getNum("inp-border", defaultRelBorderForInstrument(DATA.instrument)))),
       binning: solveBinning,
@@ -21603,7 +21844,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const spotsTitle = hasHolz
         ? `${{z.n_peaks}} ZOLZ + ${{holzSpots}} HOLZ spots`
         : `${{z.n_peaks}} spots`;
-      item.title = `${{z.label}} (order ${{z.order || 1}}) • ${{spotsTitle}} • Δθ=${{z.angular_rms_deg.toFixed(2)}}°`;
+      const zonalZ = typeof zonalForZone === "function" ? zonalForZone(z) : null;
+      const dThetaTitle = zonalZ
+        ? (zonalZ.observed ? `zonal ΔΘ=${{zonalZ.delta_deg.toFixed(2)}}°` : "zone axis not observed in this run")
+        : `Δθ=${{z.angular_rms_deg.toFixed(2)}}°`;
+      item.title = `${{z.label}} (order ${{z.order || 1}}) • ${{spotsTitle}} • ${{dThetaTitle}}`;
       item.innerHTML = `
         <div style="display:flex;align-items:center;min-width:0;overflow:hidden;">
           <span class="zone-swatch" style="background:${{color}};"></span>
@@ -21873,9 +22118,13 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const eqStr = holzN ? `G · ${{z.label}} = ${{holzN > 0 ? "+" : ""}}${{holzN}} (HOLZ)` : `G · ${{z.label}} = 0`;
     const dStr = typeof z.d_direct === "number" && z.d_direct > 0 ? ` • |t_uvw|=<strong>${{z.d_direct.toFixed(2)}} Å</strong>` : "";
     const rmsVal = typeof z.angular_rms_deg === "number" ? z.angular_rms_deg.toFixed(3) : "0.000";
+    const zonalZ = typeof zonalForZone === "function" ? zonalForZone(z) : null;
+    const errStr = zonalZ
+      ? (zonalZ.observed ? `zonal ΔΘ=${{zonalZ.delta_deg.toFixed(3)}}°` : "zone axis not observed in this run")
+      : `RMS Δθ=${{rmsVal}}°`;
     setStatusLine(
       `[ZONE ${{z.label}}${{holzN ? ` N=${{holzN > 0 ? "+" : ""}}${{holzN}}` : ""}}]`,
-      `<strong style="color:var(--accent-gold);">Zone ${{z.label}}</strong> • Captures <strong>${{z.n_peaks || 0}}</strong> spots (RMS Δθ=${{rmsVal}}°)${{dStr}} • ${{eqStr}}`
+      `<strong style="color:var(--accent-gold);">Zone ${{z.label}}</strong> • Captures <strong>${{z.n_peaks || 0}}</strong> spots (${{errStr}})${{dStr}} • ${{eqStr}}`
     );
   }}
 
@@ -22138,7 +22387,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       );
     }}
     const rmsPill = document.getElementById("hud-rms-pill");
-    if (rmsPill && stats) {{
+    if (rmsPill && stats && stats.zonalRun) {{
+      const zr = stats.zonalRun;
+      const cap = DATA.zonal && typeof DATA.zonal.capture_deg === "number" ? DATA.zonal.capture_deg : 0.6;
+      setElementTooltip(
+        rmsPill,
+        `Zonal ΔΘ = ${{typeof zr.median_deg === "number" ? zr.median_deg.toFixed(3) + "°" : "—"}} · zone share ${{Math.round(100 * (zr.zone_share || 0))}}% ` +
+        `(${{zr.n_observed}} of ${{zr.n_zones}} predicted zone axes observed in this run): median angle arccos(x̂_obs · x̂_pred) between each predicted zone axis [uvw] ` +
+        `and the nearest maximum (within ${{cap}}°) of the indexer's zone objective on the count bins. Computed by solve from the same quantity the indexer optimises; ` +
+        `no spot centroids are fitted. A single zone locates to about 0.2–0.3°, so the share is the sharper diagnostic.`
+      );
+    }} else if (rmsPill && stats) {{
       const isTof3d = DATA.angular_error_mode === "tof_3d";
       const tg = DATA.tof_gate && typeof DATA.tof_gate === "object" ? DATA.tof_gate : null;
       const gateDesc = (isTof3d && tg && typeof tg.lo === "number" && typeof tg.hi === "number")
@@ -22202,6 +22461,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
+  // Zonal error of one zone [uvw] in the active run, as stored by solve:
+  // {{observed, delta_deg}}, or null if the solve file carries none for it.
+  function zonalForZone(z) {{
+    const zonal = DATA.zonal;
+    if (!zonal || !zonal.available || !zonal.by_zone || !z || !Array.isArray(z.uvw)) return null;
+    const gcd2 = (a, b) => (b ? gcd2(b, a % b) : Math.abs(a));
+    let v = z.uvw.map(x => Math.round(Number(x)));
+    const g = v.reduce((a, b) => gcd2(a, b), 0) || 1;
+    v = v.map(x => x / g);
+    const first = v.find(x => x !== 0);
+    if (first !== undefined && first < 0) v = v.map(x => -x);
+    const entry = zonal.by_zone[v.map(x => String(x === 0 ? 0 : x)).join(",")];
+    if (!entry) return null;
+    const run = String(typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    if (!(run in entry)) return null;
+    const d = entry[run];
+    return typeof d === "number" ? {{ observed: true, delta_deg: d }} : {{ observed: false, delta_deg: null }};
+  }}
+
   function updateHUD() {{
     const visiblePeaks = PEAKS.filter(isPeakVisible);
     const capturedPeaks = visiblePeaks.filter(p => p.indexed && isPeakCapturedByActiveZone(p));
@@ -22220,7 +22498,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const rms = nErr > 0
       ? Math.sqrt(errPeaks.reduce((s, p) => s + p.angular_error_deg * p.angular_error_deg, 0) / nErr)
       : 0.0;
-    const rmsText = nErr > 0 ? `${{rms.toFixed(3)}}°` : "—";
+    // Zonal ΔΘ and zone share stored by solve take the place of the spot
+    // centroids: they are measured on the zone axes the indexer scores.
+    const zonalRun = (DATA.zonal && DATA.zonal.available && DATA.zonal.runs)
+      ? (DATA.zonal.runs[String(typeof DATA.frame_index === "number" ? DATA.frame_index : 0)] || null)
+      : null;
+    const rmsText = zonalRun
+      ? `${{typeof zonalRun.median_deg === "number" ? zonalRun.median_deg.toFixed(2) + "°" : "—"}} · ${{Math.round(100 * (zonalRun.zone_share || 0))}}%`
+      : (nErr > 0 ? `${{rms.toFixed(3)}}°` : "—");
     document.getElementById("val-rms").textContent = rmsText;
     const zonesText = `${{state.activeZones.size}} (≤${{state.maxZoneOrder}})`;
     const elZones = document.getElementById("val-zones");
@@ -22259,7 +22544,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         elGonio.textContent = gonioText || "—";
       }}
     }}
-    syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText }});
+    syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText, zonalRun }});
     drawHistogram(visiblePeaks);
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
   }}
@@ -30753,6 +31038,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (typeof newPayload.has_tof_data === "boolean") DATA.has_tof_data = newPayload.has_tof_data;
     if (typeof newPayload.has_tof_events === "boolean") DATA.has_tof_events = newPayload.has_tof_events;
     if (newPayload.angular_error_mode) DATA.angular_error_mode = newPayload.angular_error_mode;
+    if (newPayload.zonal !== undefined) DATA.zonal = newPayload.zonal;
     if (typeof newPayload.tof_l1 === "number") DATA.tof_l1 = newPayload.tof_l1;
     if (newPayload.tof_gate !== undefined) DATA.tof_gate = newPayload.tof_gate;
     _lastTofDeltaThetaSig = "";
@@ -31013,14 +31299,40 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? `MTZ • ${{newPayload.mtz_overlay_name}}`
         : `${{artBadge}} • MTZ: ${{newPayload.mtz_overlay_name}}`;
     }}
+    if (newPayload.blind_info && typeof newPayload.blind_info === "object") {{
+      DATA.blind_info = newPayload.blind_info;
+      if (newPayload.blind_info.symmetry_report && typeof newPayload.blind_info.symmetry_report === "object") {{
+        state.symmetryReport = newPayload.blind_info.symmetry_report;
+      }}
+      if (!isFrameSwitch) {{
+        const artLow = String(artKind || "").toLowerCase();
+        if (artLow === "merged" || artLow === "raw_nexus") {{
+          if (typeof newPayload.blind_info.blind_cell === "boolean") {{
+            state.blindCell = newPayload.blind_info.blind_cell;
+          }}
+        }} else if (DATA.cell && DATA.cell.length === 6) {{
+          // Once Step 2 (Solve) discovers a concrete unit cell, display the solved cell directly!
+          state.blindCell = false;
+        }}
+        if (typeof newPayload.blind_info.blind_symmetry === "boolean") {{
+          state.blindSymmetry = newPayload.blind_info.blind_symmetry;
+        }}
+      }}
+    }}
     if (subEl) {{
-      subEl.textContent = `${{DATA.instrument || "CG4D"}} • ${{DATA.space_group || "P 1"}} • ${{artBadge}}`;
+      const sgTag = state.blindSymmetry
+        ? `${{DATA.space_group || "P 1"}} (BLIND SG)`
+        : (DATA.space_group || "P 1");
+      subEl.textContent = `${{DATA.instrument || "CG4D"}} • ${{sgTag}} • ${{artBadge}}`;
     }}
     if (DATA.space_group) {{
       const sgEl = document.getElementById("inp-sg");
       if (sgEl) sgEl.value = DATA.space_group;
     }}
-    if (DATA.cell && DATA.cell.length === 6) {{
+    if (state.blindCell && String(artKind || "").toLowerCase() === "merged") {{
+      const cellSumEl = document.getElementById("cell-summary");
+      if (cellSumEl) cellSumEl.textContent = "BLIND CELL (SOLVE TO FIND)";
+    }} else if (DATA.cell && DATA.cell.length === 6) {{
       const c = DATA.cell;
       document.getElementById("cell-summary").textContent = `${{c[0].toFixed(1)}}, ${{c[1].toFixed(1)}}, ${{c[2].toFixed(1)}} Å`;
       const ids = ["inp-a", "inp-b", "inp-c", "inp-alpha", "inp-beta", "inp-gamma"];
@@ -31031,6 +31343,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (typeof recordUnitCellInLocalStorage === "function" && DATA.artifact_kind !== "empty") {{
         recordUnitCellInLocalStorage(c, DATA.space_group || "P 1", DATA.images_h5 ? String(DATA.images_h5).split("/").pop() : "Active dataset");
       }}
+    }}
+    if (typeof syncBlindModeUI === "function") {{
+      syncBlindModeUI();
     }}
     if (typeof applyUnitCellSymmetryConstraints === "function") {{
       applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
@@ -34219,36 +34534,65 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   if (btnNdSubmit) {{
     btnNdSubmit.addEventListener("click", async () => {{
       const sgVal = (document.getElementById("nd-sg")?.value || "").trim();
-      const cellVals = ["nd-a", "nd-b", "nd-c", "nd-alpha", "nd-beta", "nd-gamma"].map(
-        id => parseFloat(document.getElementById(id)?.value || "")
+      const rawCellStrs = ["nd-a", "nd-b", "nd-c", "nd-alpha", "nd-beta", "nd-gamma"].map(
+        id => (document.getElementById(id)?.value || "").trim()
       );
-      if (!sgVal || cellVals.some(v => !Number.isFinite(v) || v <= 0)) {{
+      const cellVals = rawCellStrs.map(s => parseFloat(s));
+      const allCellBlank = rawCellStrs.every(s => s === "");
+      const chkBlindCell = Boolean(document.getElementById("chk-nd-blind-cell")?.checked);
+      const chkBlindSg = Boolean(document.getElementById("chk-nd-blind-sg")?.checked);
+      const ndBlindCell = chkBlindCell || allCellBlank;
+      const ndBlindSg = chkBlindSg || !sgVal || /^auto(\\b|\\s*\\()/i.test(sgVal) || sgVal.toLowerCase() === "unknown" || ndBlindCell && !sgVal;
+      if (!ndBlindCell && cellVals.some(v => !Number.isFinite(v) || v <= 0)) {{
         const statusBox = document.getElementById("nd-validation-status");
         const msgEl = document.getElementById("nd-validation-msg");
         if (statusBox) statusBox.style.borderColor = "rgba(248,113,113,0.6)";
         if (msgEl) {{
           msgEl.style.color = "#f87171";
-          msgEl.textContent = "Enter space group and unit cell parameters (a, b, c, α, β, γ).";
+          msgEl.textContent = "Enter all 6 unit cell parameters (a, b, c, α, β, γ), or check Blind Cell / leave all 6 blank.";
         }}
         return;
       }}
+      state.blindCell = ndBlindCell;
+      state.blindSymmetry = ndBlindSg;
+      const ndLenStr = (document.getElementById("nd-cell-length")?.value || "").trim();
+      const ndVolStr = (document.getElementById("nd-cell-volume")?.value || "").trim();
+      const ndGeomStr = (document.getElementById("nd-geometry-h5")?.value || "").trim();
+      const inpLenEl = document.getElementById("inp-cell-length");
+      const inpVolEl = document.getElementById("inp-cell-volume");
+      if (inpLenEl) inpLenEl.value = ndLenStr;
+      if (inpVolEl) inpVolEl.value = ndVolStr;
+      state.geometryFromH5 = ndGeomStr;
       // Sync sample unit cell and space group back to the main parameters bar,
       // and auto-populate λ_min / λ_max from reduction_settings.json defaults for the chosen instrument
-      const syncPair = [
-        ["nd-sg", "inp-sg"], ["nd-a", "inp-a"], ["nd-b", "inp-b"], ["nd-c", "inp-c"],
-        ["nd-alpha", "inp-alpha"], ["nd-beta", "inp-beta"], ["nd-gamma", "inp-gamma"],
-      ];
-      syncPair.forEach(([srcId, dstId]) => {{
-        const s = document.getElementById(srcId), d = document.getElementById(dstId);
-        if (s && d && s.value.trim() !== "") d.value = s.value;
-      }});
-      applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
-      syncDataCellFromParamsInputs();
-      const iptsForHist = (document.getElementById("nd-ipts")?.value || "").trim().replace(/^IPTS-/i, "");
-      const runsForHist = (document.getElementById("nd-runs")?.value || "").trim();
-      const histLbl = iptsForHist ? `IPTS-${{iptsForHist}}${{runsForHist ? " #" + runsForHist : ""}}` : "Load Neutron Data";
-      recordUnitCellInLocalStorage(cellVals, sgVal, histLbl);
-      renderUnitCellHistoryDropdown();
+      if (!ndBlindSg && sgVal) {{
+        const inpSg = document.getElementById("inp-sg");
+        if (inpSg) inpSg.value = sgVal;
+      }} else if (ndBlindSg) {{
+        const inpSg = document.getElementById("inp-sg");
+        if (inpSg) inpSg.value = "P 1";
+        DATA.space_group = "P 1";
+      }}
+      if (!ndBlindCell) {{
+        const syncPair = [
+          ["nd-a", "inp-a"], ["nd-b", "inp-b"], ["nd-c", "inp-c"],
+          ["nd-alpha", "inp-alpha"], ["nd-beta", "inp-beta"], ["nd-gamma", "inp-gamma"],
+        ];
+        syncPair.forEach(([srcId, dstId]) => {{
+          const s = document.getElementById(srcId), d = document.getElementById(dstId);
+          if (s && d && s.value.trim() !== "") d.value = s.value;
+        }});
+        applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
+        syncDataCellFromParamsInputs();
+        const iptsForHist = (document.getElementById("nd-ipts")?.value || "").trim().replace(/^IPTS-/i, "");
+        const runsForHist = (document.getElementById("nd-runs")?.value || "").trim();
+        const histLbl = iptsForHist ? `IPTS-${{iptsForHist}}${{runsForHist ? " #" + runsForHist : ""}}` : "Load Neutron Data";
+        recordUnitCellInLocalStorage(cellVals, sgVal || "P 1", histLbl);
+        renderUnitCellHistoryDropdown();
+      }}
+      if (typeof syncBlindModeUI === "function") {{
+        syncBlindModeUI();
+      }}
       const prevInst = (DATA.instrument || "").trim();
       const instVal = (document.getElementById("nd-instrument")?.value || DATA.instrument || "CG4D").trim();
       DATA.instrument = instVal;
@@ -35723,6 +36067,510 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }});
   }}
 
+  // --- Blind Unit Cell & Crystal Symmetry Discovery UI ---
+  const btnBlindCell = document.getElementById("btn-blind-cell");
+  const btnBlindSg = document.getElementById("btn-blind-sg");
+  const btnDetectSymmetry = document.getElementById("btn-detect-symmetry");
+  const blindStatusPill = document.getElementById("blind-status-pill");
+  const modalSymmetry = document.getElementById("modal-symmetry-detect");
+  const btnSymClose = document.getElementById("btn-sym-close");
+  const btnSymRun = document.getElementById("btn-sym-run");
+  const chkSymSohncke = document.getElementById("chk-sym-sohncke");
+  const inpSymDmin = document.getElementById("inp-sym-dmin");
+  const chkNdBlindCell = document.getElementById("chk-nd-blind-cell");
+  const chkNdBlindSg = document.getElementById("chk-nd-blind-sg");
+
+  function syncNdBlindDialogUI() {{
+    const bc = Boolean(chkNdBlindCell && chkNdBlindCell.checked);
+    const bsg = Boolean(chkNdBlindSg && chkNdBlindSg.checked);
+    const hintsRow = document.getElementById("nd-blind-hints-row");
+    if (hintsRow) hintsRow.style.display = bc ? "grid" : "none";
+    ["nd-a", "nd-b", "nd-c", "nd-alpha", "nd-beta", "nd-gamma"].forEach(id => {{
+      const el = document.getElementById(id);
+      if (el) {{
+        el.disabled = bc;
+        el.style.opacity = bc ? "0.42" : "1";
+      }}
+    }});
+    const ndSgEl = document.getElementById("nd-sg");
+    if (ndSgEl) {{
+      ndSgEl.placeholder = bsg ? "auto (P 1 / centred 1)" : "e.g. P 21 21 21 or auto";
+      ndSgEl.style.opacity = bsg ? "0.68" : "1";
+    }}
+    const badgeEl = document.getElementById("nd-symmetry-badge");
+    if (badgeEl && (bc || bsg)) {{
+      badgeEl.textContent = bc && bsg
+        ? "BLIND CELL + BLIND SG"
+        : (bc ? "BLIND CELL DISCOVERY" : "BLIND SG (INTEGRATE IN P 1)");
+    }}
+  }}
+
+  if (chkNdBlindCell) {{
+    chkNdBlindCell.addEventListener("change", () => {{
+      if (chkNdBlindCell.checked && chkNdBlindSg && !document.getElementById("nd-sg")?.value.trim()) {{
+        chkNdBlindSg.checked = true;
+      }}
+      syncNdBlindDialogUI();
+    }});
+  }}
+  if (chkNdBlindSg) {{
+    chkNdBlindSg.addEventListener("change", syncNdBlindDialogUI);
+  }}
+
+  function syncBlindModeUI() {{
+    const bc = Boolean(state.blindCell);
+    const bsg = Boolean(state.blindSymmetry);
+    if (btnBlindCell) {{
+      btnBlindCell.classList.toggle("active-btn", bc);
+      btnBlindCell.style.borderColor = bc ? "var(--accent-cyan)" : "";
+      btnBlindCell.style.color = bc ? "var(--accent-cyan)" : "";
+    }}
+    if (btnBlindSg) {{
+      btnBlindSg.classList.toggle("active-btn", bsg);
+      btnBlindSg.style.borderColor = bsg ? "var(--accent-gold)" : "";
+      btnBlindSg.style.color = bsg ? "var(--accent-gold)" : "";
+    }}
+    const wrapCell = document.getElementById("wrap-inp-cell");
+    if (wrapCell) {{
+      wrapCell.style.opacity = bc ? "0.42" : "1";
+      wrapCell.querySelectorAll("input").forEach(inp => {{ inp.disabled = bc; }});
+    }}
+    const scaleWrap = document.getElementById("blind-scale-hints-wrap");
+    if (scaleWrap) {{
+      scaleWrap.style.display = bc ? "inline-flex" : "none";
+    }}
+    const sgEl = document.getElementById("inp-sg");
+    if (sgEl) {{
+      sgEl.style.borderColor = bsg ? "rgba(251,191,36,0.65)" : "";
+    }}
+    const bInfo = (DATA.blind_info && typeof DATA.blind_info === "object") ? DATA.blind_info : {{}};
+    const rep = state.symmetryReport || bInfo.symmetry_report || null;
+    if (blindStatusPill) {{
+      const bestSgs = rep && Array.isArray(rep.best_space_groups || rep.recommended_space_groups)
+        ? (rep.best_space_groups || rep.recommended_space_groups)
+        : [];
+      const latGrp = (rep && rep.lattice_group) || bInfo.lattice_group || "";
+      const cent = (rep && rep.centring) || bInfo.centring || "";
+      const scaleUndet = bInfo.scale_determined === false;
+      if (bestSgs.length > 0) {{
+        blindStatusPill.style.display = "inline-block";
+        blindStatusPill.style.borderColor = "rgba(52,211,153,0.65)";
+        blindStatusPill.style.background = "rgba(52,211,153,0.14)";
+        blindStatusPill.style.color = "#34d399";
+        blindStatusPill.textContent = `SG: ${{bestSgs.slice(0, 2).join(" / ")}}`;
+      }} else if (scaleUndet) {{
+        blindStatusPill.style.display = "inline-block";
+        blindStatusPill.style.borderColor = "rgba(251,191,36,0.7)";
+        blindStatusPill.style.background = "rgba(251,191,36,0.14)";
+        blindStatusPill.style.color = "var(--accent-gold)";
+        blindStatusPill.textContent = `${{latGrp || cent || "BLIND"}} • SCALE UNSET`;
+      }} else if (latGrp) {{
+        blindStatusPill.style.display = "inline-block";
+        blindStatusPill.style.borderColor = "rgba(56,189,248,0.45)";
+        blindStatusPill.style.background = "rgba(56,189,248,0.12)";
+        blindStatusPill.style.color = "var(--accent-cyan)";
+        blindStatusPill.textContent = `LATTICE: ${{latGrp}}`;
+      }} else {{
+        blindStatusPill.style.display = "none";
+      }}
+    }}
+    if (typeof fitHorizontalBars === "function") {{
+      fitHorizontalBars(false);
+    }}
+  }}
+
+  function renderSymmetryReportModal(rep) {{
+    const bInfo = (DATA.blind_info && typeof DATA.blind_info === "object") ? DATA.blind_info : {{}};
+    const cardLat = document.getElementById("sym-card-lattice");
+    const cardScale = document.getElementById("sym-card-scale");
+    const cardPg = document.getElementById("sym-card-pointgroup");
+    const cardBest = document.getElementById("sym-card-best");
+    const warnBox = document.getElementById("sym-warnings-box");
+    const yardLine = document.getElementById("sym-yardstick-line");
+    const opsTh = document.getElementById("sym-ops-metric-th");
+    const opsTbody = document.getElementById("sym-ops-tbody");
+    const candsTbody = document.getElementById("sym-cands-tbody");
+
+    const cent = (rep && rep.centring) || bInfo.centring || "P";
+    const mult = (rep && rep.multiplicity) || 1;
+    const latGrp = (rep && rep.lattice_group) || bInfo.lattice_group || "P 1";
+    const p1Sym = (rep && rep.p1_symbol) || bInfo.p1_symbol || "P 1";
+    if (cardLat) {{
+      cardLat.textContent = `${{cent}}-centred (${{mult}}×) • ${{latGrp}}`;
+    }}
+    const scaleDet = bInfo.scale_determined;
+    const scaleSrc = bInfo.scale_source || (DATA.has_tof_data ? "TOF events" : "known cell / band");
+    if (cardScale) {{
+      cardScale.innerHTML = scaleDet === false
+        ? `<span style="color:var(--accent-gold);">Undetermined (${{escTxt(scaleSrc)}})</span> • ${{escTxt(p1Sym)}}`
+        : `${{escTxt(scaleSrc)}} • Integrate in <strong>${{escTxt(p1Sym)}}</strong>`;
+    }}
+    if (cardPg) {{
+      const laueStr = rep && (rep.laue_class || rep.laue_group);
+      if (rep && rep.mode !== "lattice_only" && (rep.point_group || laueStr)) {{
+        const modeTag = rep.mode === "quasi_laue" ? " (Quasi-Laue)" : (rep.mode === "tof" || rep.mode === "tof_events" ? " (TOF)" : "");
+        cardPg.textContent = `PG ${{rep.point_group || "?"}} • Laue ${{laueStr || "?"}}${{modeTag}}`;
+      }} else {{
+        cardPg.textContent = "Pending P 1 integration";
+      }}
+    }}
+    const bestSgs = (rep && Array.isArray(rep.best_space_groups || rep.recommended_space_groups))
+      ? (rep.best_space_groups || rep.recommended_space_groups)
+      : [];
+    if (cardBest) {{
+      cardBest.textContent = (rep && rep.mode !== "lattice_only" && bestSgs.length > 0)
+        ? bestSgs.join(" / ")
+        : "—";
+    }}
+
+    const warnings = [];
+    if (bInfo.scale_determined === false) {{
+      warnings.push("Absolute cell scale is undetermined (octave/wide-band Laue without band-edge hits); supply L₀ or V₀ in Blind Cell mode to lock Å scale.");
+    }}
+    if (rep && Array.isArray(rep.warnings)) {{
+      rep.warnings.forEach(w => {{ if (w) warnings.push(String(w)); }});
+    }}
+    if (rep && rep.crosscheck && rep.crosscheck.point_group) {{
+      const okCross = Boolean(rep.crosscheck.agrees);
+      warnings.push(
+        okCross
+          ? `Matched-wavelength intensity cross-check agrees: point group ${{rep.crosscheck.point_group}}.`
+          : `Matched-wavelength intensity cross-check gave ${{rep.crosscheck.point_group}} (disagrees with presence test — inspect weak/borderline axes).`
+      );
+    }}
+    if (warnBox) {{
+      if (warnings.length > 0) {{
+        warnBox.style.display = "block";
+        warnBox.innerHTML = warnings.map(w => `• ${{escTxt(w)}}`).join("<br/>");
+      }} else {{
+        warnBox.style.display = "none";
+        warnBox.innerHTML = "";
+      }}
+    }}
+
+    const isLaueRep = rep && rep.mode === "quasi_laue";
+    if (opsTh) {{
+      opsTh.textContent = isLaueRep ? "Merged CC" : "Mate Absent %";
+    }}
+    if (yardLine) {{
+      const ys = rep && rep.yardsticks;
+      if (ys && typeof ys.same === "number" && Number.isFinite(ys.same)) {{
+        yardLine.textContent = isLaueRep
+          ? `Yardstick: CC½=${{ys.same.toFixed(3)}} vs unrelated=${{Number(ys.unrelated || 0).toFixed(3)}} (cut ${{Number(ys.cut || 0).toFixed(3)}})`
+          : `Mate yardstick: same=${{(100 * ys.same).toFixed(1)}}% vs unrelated=${{(100 * Number(ys.unrelated || 0)).toFixed(1)}}% (cut ${{(100 * Number(ys.cut || 0)).toFixed(1)}}%)`;
+      }} else {{
+        yardLine.textContent = "";
+      }}
+    }}
+
+    if (opsTbody) {{
+      opsTbody.innerHTML = "";
+      const ops = (rep && Array.isArray(rep.operations)) ? rep.operations : [];
+      if (ops.length === 0) {{
+        opsTbody.innerHTML = `<tr><td colspan="4" style="padding:8px;color:var(--text-dim);">No non-trivial metric lattice rotations to test (triclinic P 1) or P 1 integration not yet run.</td></tr>`;
+      }} else {{
+        ops.forEach(op => {{
+          const tr = document.createElement("tr");
+          tr.style.borderTop = "1px solid rgba(255,255,255,0.05)";
+          const vStr = String(op.verdict || "");
+          const isAcc = vStr.startsWith("symmetry");
+          const vColor = isAcc ? "#34d399" : (vStr.includes("not") ? "#f87171" : "var(--text-dim)");
+          let scoreTxt = "—";
+          const rawScore = (typeof op.metric === "number") ? op.metric : op.score;
+          if (typeof rawScore === "number" && Number.isFinite(rawScore)) {{
+            scoreTxt = isLaueRep ? rawScore.toFixed(3) : `${{(100 * rawScore).toFixed(1)}}%`;
+          }}
+          const nPairs = Number(op.strong ?? op.pairs ?? op.n_pairs ?? 0);
+          tr.innerHTML = `
+            <td style="padding:5px 8px;color:var(--text-main);">${{escTxt(op.name || op.description || "")}}</td>
+            <td style="padding:5px 8px;text-align:right;color:var(--text-dim);">${{nPairs}}</td>
+            <td style="padding:5px 8px;text-align:right;color:var(--accent-cyan);">${{scoreTxt}}</td>
+            <td style="padding:5px 8px;color:${{vColor}};font-weight:700;">${{escTxt(vStr)}}</td>
+          `;
+          opsTbody.appendChild(tr);
+        }});
+      }}
+    }}
+
+    if (candsTbody) {{
+      candsTbody.innerHTML = "";
+      const cands = (rep && Array.isArray(rep.candidates)) ? rep.candidates : [];
+      if (cands.length === 0) {{
+        candsTbody.innerHTML = `<tr><td colspan="4" style="padding:8px;color:var(--text-dim);">Run Step 3 (Integrate in ${{escTxt(p1Sym)}})${{DATA.has_tof_data ? "" : " and Step 4 (Careless Merge in P 1)"}} to score space-group hypotheses.</td></tr>`;
+      }} else {{
+        let markedBest = false;
+        cands.forEach(c => {{
+          const tr = document.createElement("tr");
+          tr.style.borderTop = "1px solid rgba(255,255,255,0.05)";
+          const ok = Boolean(c.consistent);
+          const isBest = ok && !markedBest;
+          if (isBest) {{
+            markedBest = true;
+            tr.style.background = "rgba(52,211,153,0.08)";
+          }}
+          const verdictHtml = isBest
+            ? `<span style="color:#34d399;font-weight:700;">★ BEST</span>`
+            : (ok
+              ? `<span style="color:var(--accent-cyan);font-weight:700;">consistent</span>`
+              : `<span style="color:#f87171;">rejected</span>`);
+          // fields of space_group.space_group_candidates: nodes the hypothesis
+          // forbids (with data), those of them that can be tested, the rest
+          const nForbidden = Number.isFinite(c.forbidden_nodes) ? c.forbidden_nodes : c.n_forbidden;
+          const nTested = Number.isFinite(c.tested_nodes) ? c.tested_nodes : c.n_present_forbidden;
+          const nUntestable = Number.isFinite(c.untestable_nodes) ? c.untestable_nodes : c.n_untestable;
+          const worstFrac = typeof c.worst_class_fraction === "number" ? c.worst_class_fraction : c.worst_fraction;
+          const worstPct = typeof worstFrac === "number" && Number.isFinite(worstFrac)
+            ? (nTested > 0 ? `${{(100 * worstFrac).toFixed(1)}}%` : "—")
+            : "—";
+          const untestNote = nUntestable > 0 ? ` (+${{nUntestable}} untest.)` : "";
+          const tdVerdict = document.createElement("td");
+          tdVerdict.style.padding = "5px 8px";
+          tdVerdict.innerHTML = verdictHtml;
+          const tdCounts = document.createElement("td");
+          tdCounts.style.cssText = "padding:5px 8px;text-align:right;color:var(--text-dim);";
+          tdCounts.textContent = `${{Number.isFinite(nForbidden) ? nForbidden : "—"}} / ${{Number.isFinite(nTested) ? nTested : "—"}}${{untestNote}}`;
+          tdCounts.title = "nodes this hypothesis forbids that have data / of those, nodes that can be tested (no allowed node within the resolution blur)";
+          const tdWorst = document.createElement("td");
+          tdWorst.style.cssText = "padding:5px 8px;text-align:right;color:var(--text-main);";
+          tdWorst.textContent = worstPct;
+          const tdBtns = document.createElement("td");
+          tdBtns.style.cssText = "padding:5px 8px;display:flex;flex-wrap:wrap;gap:5px;align-items:center;";
+          const sgs = Array.isArray(c.space_groups) ? c.space_groups : [];
+          sgs.forEach(sgSym => {{
+            const b = document.createElement("button");
+            b.type = "button";
+            b.style.cssText = `padding:2px 8px;font-size:0.62rem;font-family:var(--font-display);border-radius:4px;cursor:pointer;border:1px solid ${{isBest ? "#34d399" : (ok ? "var(--accent-cyan)" : "var(--border-color)")}};color:${{isBest ? "#34d399" : (ok ? "var(--accent-cyan)" : "var(--text-dim)")}};background:rgba(7,9,19,0.75);`;
+            b.textContent = `Apply ${{sgSym}}`;
+            b.title = `Set active space group to ${{sgSym}} and re-export reflections.mtz`;
+            b.addEventListener("click", () => applyDetectedSpaceGroup(sgSym, b));
+            tdBtns.appendChild(b);
+          }});
+          tr.appendChild(tdVerdict);
+          tr.appendChild(tdCounts);
+          tr.appendChild(tdWorst);
+          tr.appendChild(tdBtns);
+          candsTbody.appendChild(tr);
+        }});
+      }}
+    }}
+  }}
+
+  // Busy state of the symmetry dialog.  Both the test and applying a space
+  // group take seconds to tens of seconds (the first test reads the raw
+  // events; applying rebuilds the whole view): the dialog says what is
+  // running and for how long, dims its results, and its buttons do not
+  // react until it is done.
+  let symBusyTimer = null;
+  function setSymmetryBusy(message) {{
+    const busy = Boolean(message);
+    state.symmetryBusy = busy;
+    const warnBox = document.getElementById("sym-warnings-box");
+    let line = document.getElementById("sym-busy-line");
+    if (!line && warnBox && warnBox.parentNode) {{
+      line = document.createElement("div");
+      line.id = "sym-busy-line";
+      line.style.cssText = "display:none;margin:6px 0;padding:6px 10px;border-radius:6px;font-size:0.7rem;" +
+        "border:1px solid rgba(148,163,184,0.48);background:rgba(51,65,85,0.42);color:#cbd5e1;";
+      warnBox.parentNode.insertBefore(line, warnBox);
+    }}
+    if (symBusyTimer) {{
+      clearInterval(symBusyTimer);
+      symBusyTimer = null;
+    }}
+    if (line) {{
+      line.style.display = busy ? "block" : "none";
+      if (busy) {{
+        const t0 = Date.now();
+        const show = () => {{
+          line.textContent = `⏳ ${{message}} (${{Math.round((Date.now() - t0) / 1000)}} s)`;
+        }};
+        show();
+        symBusyTimer = setInterval(show, 1000);
+      }}
+    }}
+    ["sym-ops-tbody", "sym-cands-tbody"].forEach(id => {{
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.style.opacity = busy ? "0.45" : "";
+      el.style.pointerEvents = busy ? "none" : "";
+      el.querySelectorAll("button").forEach(b => {{ b.disabled = busy; }});
+    }});
+    if (btnSymRun) btnSymRun.disabled = busy;
+    // The toolbar button stays clickable (it reopens the dialog, which then
+    // shows the progress) but is dimmed like the footer's MTZ badge.
+    [btnSymRun, btnDetectSymmetry].forEach(b => {{
+      if (!b) return;
+      b.style.opacity = busy ? "0.55" : "";
+      b.style.cursor = busy ? "progress" : "";
+    }});
+    if (chkSymSohncke) chkSymSohncke.disabled = busy;
+  }}
+
+  async function runSymmetryDetection() {{
+    if (state.symmetryBusy) return;  // one at a time: a second request would only queue behind the first
+    const firstRun = !state.symmetryReport;
+    setSymmetryBusy(firstRun
+      ? "Running the symmetry test: reading the raw events and testing every lattice rotation; the first run can take up to a minute"
+      : "Running the symmetry test");
+    if (btnSymRun) {{
+      btnSymRun.textContent = "Testing…";
+    }}
+    try {{
+      const dminTest = parseFloat(inpSymDmin?.value || "") || state.dMin || 2.0;
+      const sohncke = chkSymSohncke ? Boolean(chkSymSohncke.checked) : true;
+      state.sohnckeOnly = sohncke;
+      const resp = await fetch("api/pipeline/detect_symmetry", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          d_min: dminTest,
+          sohncke: sohncke,
+        }}),
+      }});
+      const doc = await resp.json();
+      if (!resp.ok || doc.status === "error") {{
+        throw new Error(doc.error || `HTTP ${{resp.status}}`);
+      }}
+      const rep = doc.report || doc;
+      state.symmetryReport = rep;
+      if (!DATA.blind_info || typeof DATA.blind_info !== "object") DATA.blind_info = {{}};
+      DATA.blind_info.symmetry_report = rep;
+      renderSymmetryReportModal(rep);
+      syncBlindModeUI();
+    }} catch (err) {{
+      const warnBox = document.getElementById("sym-warnings-box");
+      if (warnBox) {{
+        warnBox.style.display = "block";
+        warnBox.innerHTML = `<span style="color:#f87171;">Symmetry detection error: ${{escTxt(err.message || String(err))}}</span>`;
+      }}
+    }} finally {{
+      setSymmetryBusy(null);
+      if (btnSymRun) {{
+        btnSymRun.textContent = "Run Symmetry Test";
+      }}
+    }}
+  }}
+
+  async function applyDetectedSpaceGroup(sgName, pressedBtn) {{
+    if (!sgName || state.symmetryBusy) return;
+    const pressedLabel = pressedBtn ? pressedBtn.textContent : null;
+    if (pressedBtn) pressedBtn.textContent = `Applying ${{sgName}}…`;
+    setSymmetryBusy(`Applying ${{sgName}}: stamping the files, re-exporting reflections.mtz and rebuilding the view`);
+    setStatusLine(
+      "[APPLYING SPACE GROUP]",
+      `Applying <strong>${{escTxt(sgName)}}</strong> — re-exporting reflections and rebuilding the view…`
+    );
+    try {{
+      const resp = await fetch("api/pipeline/apply_space_group", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ space_group: sgName }}),
+      }});
+      const doc = await resp.json();
+      if (!resp.ok || doc.status === "error") {{
+        throw new Error(doc.error || `HTTP ${{resp.status}}`);
+      }}
+      const appliedSg = doc.space_group || sgName;
+      state.blindSymmetry = false;
+      DATA.space_group = appliedSg;
+      DATA.space_group_ops = null;
+      if (DATA.blind_info && typeof DATA.blind_info === "object") {{
+        DATA.blind_info.blind_symmetry = false;
+        DATA.blind_info.applied_space_group = appliedSg;
+      }}
+      const sgEl = document.getElementById("inp-sg");
+      if (sgEl) sgEl.value = appliedSg;
+      applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
+      syncBlindModeUI();
+      if (state.symmetryReport && typeof state.symmetryReport === "object") {{
+        state.symmetryReport.current_space_group = appliedSg;
+      }}
+      try {{
+        if (doc.payload && typeof doc.payload === "object") {{
+          recomputeBoundsAndReload(doc.payload, {{ preserveParams: false }});
+        }} else {{
+          const pr = await fetch(`api/payload?frame=${{state.selectedFrameIndex || 0}}${{getRenderBinningQuery()}}`, {{ cache: "no-store" }});
+          if (pr.ok) {{
+            const newP = await pr.json();
+            recomputeBoundsAndReload(newP, {{ preserveParams: false }});
+          }}
+        }}
+      }} catch (_re) {{}}
+      // the dialog stays, showing progress, until the view has been rebuilt
+      if (modalSymmetry) modalSymmetry.style.display = "none";
+      setStatusLine(
+        "[SPACE GROUP APPLIED]",
+        `Selected space group <strong style="color:#34d399;">${{escTxt(appliedSg)}}</strong> — stamped HDF5 metadata${{doc.mtz_path ? " &amp; updated reflections.mtz" : ""}}. Ready for Careless Merge!`
+      );
+    }} catch (err) {{
+      setStatusLine(
+        "[SPACE GROUP ERROR]",
+        `<span style="color:#f87171;">${{escTxt(err.message || String(err))}}</span>`
+      );
+    }} finally {{
+      if (pressedBtn && pressedLabel !== null) pressedBtn.textContent = pressedLabel;
+      setSymmetryBusy(null);
+    }}
+  }}
+
+  async function openSymmetryModal() {{
+    if (!modalSymmetry) return;
+    if (inpSymDmin && Number.isFinite(state.dMin) && state.dMin > 0) {{
+      inpSymDmin.value = Number(state.dMin).toFixed(2);
+    }}
+    modalSymmetry.style.display = "flex";
+    if (state.symmetryBusy) return;  // still running: the dialog shows its progress
+    if (state.symmetryReport) {{
+      renderSymmetryReportModal(state.symmetryReport);
+      return;
+    }}
+    renderSymmetryReportModal(null);
+    await runSymmetryDetection();
+  }}
+
+  if (btnBlindCell) {{
+    btnBlindCell.addEventListener("click", () => {{
+      state.blindCell = !state.blindCell;
+      if (state.blindCell && !state.blindSymmetry) {{
+        state.blindSymmetry = true;
+      }}
+      syncBlindModeUI();
+    }});
+  }}
+  if (btnBlindSg) {{
+    btnBlindSg.addEventListener("click", () => {{
+      state.blindSymmetry = !state.blindSymmetry;
+      syncBlindModeUI();
+    }});
+  }}
+  if (btnDetectSymmetry) {{
+    btnDetectSymmetry.addEventListener("click", openSymmetryModal);
+  }}
+  if (blindStatusPill) {{
+    blindStatusPill.addEventListener("click", openSymmetryModal);
+  }}
+  if (btnSymClose) {{
+    btnSymClose.addEventListener("click", () => {{
+      if (modalSymmetry) modalSymmetry.style.display = "none";
+    }});
+  }}
+  if (modalSymmetry) {{
+    modalSymmetry.addEventListener("click", (ev) => {{
+      if (ev.target === modalSymmetry) modalSymmetry.style.display = "none";
+    }});
+    document.addEventListener("keydown", (ev) => {{
+      if (ev.key === "Escape" && modalSymmetry.style.display !== "none") {{
+        modalSymmetry.style.display = "none";
+      }}
+    }});
+  }}
+  if (btnSymRun) {{
+    btnSymRun.addEventListener("click", runSymmetryDetection);
+  }}
+  if (chkSymSohncke) {{
+    chkSymSohncke.addEventListener("change", runSymmetryDetection);
+  }}
+
   const btnGonioResetEl = document.getElementById("btn-gonio-reset");
   if (btnGonioResetEl) {{
     btnGonioResetEl.addEventListener("click", (ev) => {{
@@ -35759,6 +36607,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   renderPipeline();
   renderLadder();
   applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
+  syncBlindModeUI();
   renderUnitCellHistoryDropdown();
   updateHUD();
   updateMtzStatusBadge(false);

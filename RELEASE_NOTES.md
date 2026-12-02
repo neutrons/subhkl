@@ -4,6 +4,147 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Blind cell and space-group determination for time-of-flight data (`blind_cell`, `space_group`, `examples/blind_reduction_tof.py`)**:
+  - `subhkl.search.blind_cell.find_cell` finds the unit cell with its absolute
+    scale, the orientation and the lattice symmetry from the 3D Fourier
+    transform of the raw events, with no cell, peaks or space group given.
+    `write_seed` stores the result as a P 1 solve file for
+    `solve --refinement band --bootstrap`.
+  - `find_cell(wavelength=(lam_min, lam_max))` finds the cell from Laue images
+    without event times, on the same code path: each reflection is spread
+    along its radial streak over the band before the Fourier transform. The
+    map proposes candidate lattices and the orientation search's band
+    objective, evaluated on the count bins (`ladder_scores`), decides among
+    them. On IMAGINE-X T4 lysozyme and L1 MBL and on MANDI T4 lysozyme and
+    Mpro with the time of flight ignored it returns the right lattice, with
+    centring. Where the band limits hold the scale (`laue_scale`: IMAGINE-X's
+    3.0 to 4.3 Angstrom) the edges are within about 1%; with a band spanning
+    an octave the data hold no scale and it is reported as undetermined
+    (about 10%) unless given: `find_cell(volume=...)` or `length=...`, for
+    example from the events of one time-of-flight run.
+  - `refine_run_rotations` finds each run's orientation against the shared
+    lattice from Laue images: the band objective proposes a turn, the share
+    of count bins the full lattice indexes (`indexed_share`) accepts it.
+    Alternated with `find_cell` (`examples/blind_cell_laue.py`) and started
+    from the logged angles, it brings the per-run orientation error from
+    1.0 to 0.17 degrees (IMAGINE-X L1 MBL) and from 1.8 to 0.12 degrees
+    (MANDI Mpro as Laue), measured against full refinements.
+  - Small cells with pseudo-symmetry (YbAl garnet, 11.9 A, I a -3 d) now come
+    out right from the blind time-of-flight route. Three things were wrong:
+    the cell search could return a multiple of the true cell (a primitive
+    cubic or doubled cell instead of the body-centred one), because with a
+    small cell thousands of lattice vectors are equally strong in the map;
+    the point-group test discarded every rotation for having fewer than 100
+    pairs; and space groups of another centring than the lattice were
+    candidates. Now the cell search tests for lattice vectors inside the
+    cell it found by extinction (`finest_lattice`: a lattice vector forbids
+    reflections outright, a pseudo-translation only weakens them), on a
+    finer-resolution histogram when the cell has few reflections; the
+    presence test gives a verdict when the distinct strong reflections rule
+    out the other answer (binomial), not at a fixed number of pairs; and
+    space-group candidates are limited to the centring the blind cell
+    search established.
+  - `solve --refinement band` reports the zonal error of its solution and
+    stores it in the result (group `zonal`): for each of the 40 shortest
+    zone axes the indexer scores, the angle between the predicted axis and
+    the nearest maximum of the single-zone objective on the count bins, and
+    per run the share of predicted zone axes that have such a maximum
+    (`subhkl.search.zonal`). It is measured on the quantity the indexer
+    optimises, with no spot fit. On IMAGINE-X a converged solve has 45 to
+    60% of zone axes observed at a median error of 0.2 to 0.3 degrees; the
+    same orientation on uncalibrated detectors has under 10%. Rainbow Zones
+    shows the run's zonal error and zone share in the top bar and the
+    per-zone value in the zone list when the solve file carries them, and
+    falls back to spot centroids otherwise.
+  - The blind cell search is several times faster and does its heavy work on
+    the GPU. Laue: the image analysis (which pixels are reflections, which
+    count bins are significant) runs once per file instead of once per
+    trial, lattice scoring is compiled once, and all runs are refined in
+    one batched call; the detector translation search went from about 25
+    minutes to about one, the cell-plus-orientation chain from four minutes
+    to 40 s. Time of flight: events are read with the event store's threaded
+    chunk decoder (`EventStore.read_ranges`, up to 32 threads), kept in
+    memory and on the device between the single-run and pooled searches,
+    and histogrammed in large batches; the full chain on seven MANDI runs
+    went from 115 s to 39 s. Results are unchanged within the method's
+    noise. `blind_cell.clear_reductions()` frees the cached data.
+  - `solve --refinement band` no longer needs a cell: with none on the command
+    line or in the frames file it is determined from the images
+    (`blind_cell.determine_cell`), together with the lattice group that
+    constrains the refinement. On an uncalibrated detector the translation
+    of the detector against the sample is searched first
+    (`search_detector_shift`). On IMAGINE-X from nominal geometry the
+    refined cell has the shape of the one refined from the known cell
+    (T4 lysozyme c/a 1.562 both; L1 MBL all edges 1.3% short) and the same
+    fit (median 3.9 px both for T4 lysozyme). The overall scale is tied to
+    the wavelength band; `--cell-volume` or `--cell-length` set it.
+  - `solve --refinement band --geometry-from-h5 other_solve.h5` starts from the
+    refined detector geometry of another solve on the same instrument
+    instead of the instrument metrology. It carries over between crystals:
+    IMAGINE-X L1 MBL with the geometry of a T4 lysozyme solve and no cell
+    given converges with the radial and axial corrections at -0.1% and
+    -0.5% (+6.3% and +5.1% from nominal) and skips the translation search.
+    `--runs` now also restricts the cell determination.
+  - `align_runs` measures the goniometer's rotation errors from the data,
+    with no cell and no model of the goniometer: each run on its own gives
+    the lattice in its nominal frame, and the rotation between the per-run
+    lattices is the error. The corrected rotations go to
+    `find_cell(rotations=...)`. On MANDI T4 lysozyme it reproduces the
+    corrections of the full refinement to within 0.06° (they reach 2.9° over a
+    60° scan) and reports the common rotation axis, 2.9° from the nominal one.
+  - `subhkl.search.space_group.laue_class` tests every rotation of the lattice
+    on intensities integrated once in P 1, comparing symmetry mates at matched
+    wavelength, so no wavelength normalisation is needed. It returns the point
+    group and its setting.
+  - `laue_class_presence` decides the point group without any scaling or
+    wavelength matching: under a symmetry the mate of a strong reflection must
+    be present, so only a strong reflection with an absent mate counts against
+    a rotation. It is the default in the time-of-flight example, with the
+    matched-wavelength comparison as a cross-check. On the four MANDI crystals
+    true symmetries leave 1–9% of mates absent and other rotations 36–49%.
+  - `space_group_candidates` scores every space group of that point symmetry
+    by its systematic absences on raw event counts at the reciprocal-lattice
+    nodes (`event_node_counts`), and returns all hypotheses with their
+    evidence. Enantiomorphic pairs are reported together.
+  - `examples/blind_reduction_tof.py` chains these with the existing `solve`,
+    `peak-predictor` and `integrator` commands.
+  - The conventional cell and centring are derived for every lattice type, and
+    a centred lattice is indexed and integrated in its conventional cell
+    (`I 1`, `C 1`, ...). Candidates include non-reference settings such as
+    `I 1 2 1`.
+  - Experimental, for quasi-Laue data (no event times, hardly any symmetry
+    mates at matched wavelength): `laue_class_merged` correlates reflections
+    merged once in P 1 with their mates under each lattice rotation,
+    `Observations.scaled` lets `laue_class` compare observations divided by
+    the scale the merge assigned to them, and `merged_node_counts` feeds the
+    merged intensities to the space-group test
+    (`examples/blind_symmetry_quasi_laue.py`; the cell must be given). Both
+    tests refuse a verdict when the merge has no signal or when repeated
+    measurements disagree almost as much as unrelated reflections. On
+    IMAGINE-X T4 lysozyme (IPTS-37331 runs 1808–1828, even) the right point
+    group (32, 321 setting) came out with one merge setup and no verdict with
+    another, so a result is a hypothesis to check.
+  - Diagnostics that need no merge: `examples/diagnose_band_and_decay.py`
+    (share of strong reflections against wavelength and per run, which shows
+    the effective band and a decaying crystal) and
+    `examples/diagnose_signal_by_resolution.py` (raw image patches stacked at
+    the predicted positions by resolution shell, against a displaced control,
+    giving the signal-to-noise of one observation).
+  - Prototype `examples/quasi_laue_cell_shape.py`: cell shape (axial ratios
+    and angles, no scale) from quasi-Laue images through the zone-axis peaks
+    of the Funk transform. It recovered the T4 lysozyme cell shape to about 1%
+    and failed on L1 MBL.
+  - Tried on four MANDI datasets: IPTS-30763 runs 11324–11338 (P6₁22 or
+    P6₅22 found), a garnet from IPTS-34720 (Ia-3d found), T4 lysozyme,
+    IPTS-34720 runs 13239–13245, a trigonal crystal in a hexagonal lattice
+    (point group 32 in the 321 setting, then P3₁21 or P3₂21 found), and an
+    Mpro complex, IPTS-36185 runs 13171–13188, with a body-centred monoclinic
+    lattice (I 1 2 1 found).
+
 ## [1.7.3]
 
 ### Added
