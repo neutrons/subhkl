@@ -110,8 +110,6 @@ def _event_entry(merged):
             "tof": np.empty(total, dtype=np.float32),
             "have": np.zeros(len(images), bool),
             "dev": None,
-            "rotation": None,
-            "pos": {},
         }
         if total * 4 <= EVENT_CACHE_BYTES:
             _EVENTS.clear()  # one file at a time
@@ -266,36 +264,18 @@ def reciprocal_histogram(merged, instrument, d_min, n, frames=None, rotations=No
     entry = _event_entry(merged)
     bank_ids = entry["bank_ids"]
     n_img = len(bank_ids)
+    with h5py.File(merged, "r") as f:
+        rot = Goniometer.from_h5_file(f).rotation
+    if rot.ndim == 2:
+        rot = np.broadcast_to(rot, (n_img, 3, 3))
     if rotations is not None:
         rot = np.asarray(rotations)
-    else:
-        if entry["rotation"] is None:
-            with h5py.File(merged, "r") as f:
-                rot = Goniometer.from_h5_file(f).rotation
-            if rot.ndim == 2:
-                rot = np.broadcast_to(rot, (n_img, 3, 3))
-            entry["rotation"] = np.asarray(rot, dtype=float)
-        rot = entry["rotation"]
     use = list(range(n_img)) if frames is None else [int(i) for i in frames]
     banks = sorted({int(bank_ids[i]) for i in use})
     bank_row = {b: k for k, b in enumerate(banks)}
-    # pixel positions on the device, kept while the geometry stays the same
-    geometry = tuple(
-        (b, *np.round(beamlines[instrument][str(b)]["center"], 9))
-        + tuple(np.round(beamlines[instrument][str(b)]["uhat"], 9))
-        + tuple(np.round(beamlines[instrument][str(b)]["vhat"], 9))
-        + (
-            beamlines[instrument][str(b)]["width"],
-            beamlines[instrument][str(b)]["height"],
-        )
-        for b in banks
+    pos = jnp.asarray(
+        np.stack([pixel_positions(instrument, b, entry["shape"]) for b in banks])
     )
-    if geometry not in entry["pos"]:
-        entry["pos"].clear()
-        entry["pos"][geometry] = jnp.asarray(
-            np.stack([pixel_positions(instrument, b, entry["shape"]) for b in banks])
-        )
-    pos = entry["pos"][geometry]
     acc = _accumulate_fn()
     grid = jnp.zeros(n * n * n, dtype=jnp.float32)
     n_events = 0
@@ -1346,7 +1326,7 @@ def _box_sum_fn():
     return jax.jit(run, static_argnames=["r"])
 
 
-def finest_lattice(A, density, q_max, level=0.03, min_nodes=6, nodes=None):
+def finest_lattice(A, density, q_max, level=0.03, min_nodes=6):
     """The lattice itself, given a basis that may span only part of it.
 
     A basis read off some peaks of the direct-space map can be a multiple
@@ -1373,8 +1353,6 @@ def finest_lattice(A, density, q_max, level=0.03, min_nodes=6, nodes=None):
         level: [-] largest mean excess of the forbidden nodes, as a share of
             the allowed nodes', for a lattice vector
         min_nodes: fewest forbidden nodes inside the grid for a verdict
-        nodes: optional result of ``node_excess`` for the reduced form of
-            ``A`` on this density, if the caller has it already
     Returns:
         (basis, index, tested): the reduced basis of the finer lattice, how
         many times smaller its cell is (1 if ``A`` was primitive already),
@@ -1383,12 +1361,8 @@ def finest_lattice(A, density, q_max, level=0.03, min_nodes=6, nodes=None):
     given = np.asarray(A, dtype=float)
     A = reduce_basis(given)
     index, accepted = 1, []
-    for step in range(6):
-        hkl, excess = (
-            nodes
-            if (step == 0 and nodes is not None)
-            else node_excess(A, density, q_max)
-        )
+    for _ in range(6):
+        hkl, excess = node_excess(A, density, q_max)
         best, best_share = None, level
         for div in (2, 3, 4):
             for f in itertools.product(range(div), repeat=3):
@@ -1897,11 +1871,10 @@ def find_cell(
         )
         voxel = 1.0 / (2.0 * q_max)
         density = bragg_excess(counts)
-        if log is not None:  # two device round trips: only when someone listens
-            say(
-                f"{float(counts.sum()):.3g} of {n_events:.3g} events inside |q_i| <= {q_max:.3f} 1/A; "
-                f"{float(density.sum()):.3g} counts above the local background"
-            )
+        say(
+            f"{float(counts.sum()):.3g} of {n_events:.3g} events inside |q_i| <= {q_max:.3f} 1/A; "
+            f"{float(density.sum()):.3g} counts above the local background"
+        )
         g = direct_space_map(density, voxel, to_host=False)
         pos, height = find_peaks(g, voxel, x_min=x_min)
     else:
@@ -2010,17 +1983,17 @@ def find_cell(
             # search (a dozen for a 12 A cell at 3 A): the extinction test
             # then reads a finer-resolution histogram of the same events.
             dens_test, q_test, d_test = density, q_max, d_min
-            reduced = reduce_basis(A)
-            nodes = node_excess(reduced, dens_test, q_test)
-            while d_test > 1.0 and int((nodes[1] > 0).sum()) < 60:
+            while (
+                d_test > 1.0
+                and int((node_excess(A, dens_test, q_test)[1] > 0).sum()) < 60
+            ):
                 d_test = max(1.0, 0.7 * d_test)
                 fine, q_test, _n = reciprocal_histogram(
                     merged, instrument, d_test, grid, frames=frames, rotations=rotations
                 )
                 dens_test = bragg_excess(fine)
-                nodes = node_excess(reduced, dens_test, q_test)
             diag["centring_test_d_min"] = float(d_test)
-            A, index, combs = finest_lattice(A, dens_test, q_test, nodes=nodes)
+            A, index, combs = finest_lattice(A, dens_test, q_test)
             diag["sublattice_index"] = int(index)
             if index > 1:
                 coords = np.linalg.solve(A, pos.T).T
@@ -2034,7 +2007,13 @@ def find_cell(
                 )
         # the heaviest voxels carry the lattice (and are all there is to
         # refine on when streaks fill many of them)
-        q_pts, wts = heavy_voxels(density, q_max)
+        import jax
+
+        wts, flat = jax.lax.top_k(density.ravel(), min(400000, density.size))
+        wts, flat = np.asarray(wts, dtype=np.float64), np.asarray(flat)
+        nz = np.stack(np.unravel_index(flat[wts > 0], density.shape), axis=1)
+        wts = wts[wts > 0]
+        q_pts = (nz + 0.5) * (2.0 * q_max / grid) - q_max
         extent = 330.0 if wavelength is None else min(330.0, 0.45 * grid * voxel)
         A, before, after = refine_basis(A, q_pts, wts, extent=extent)
         diag.update(fourier_sum_before=before, fourier_sum_after=after, events=n_events)
@@ -2051,22 +2030,6 @@ def find_cell(
         + f"; centring {info['centring']}; lattice rotations: {len(info['operations'])} ({info['lattice_group']})"
     )
     return BlindCell(**info, diagnostics=diag)
-
-
-def heavy_voxels(density, q_max, n_keep=400000):
-    """The heaviest voxels of a reciprocal-space density: they carry the
-    lattice, and are what a basis is refined on.
-
-    Returns:
-        (q (n, 3) [1/Angstrom] voxel centres, weights (n,))
-    """
-    import jax
-
-    grid = density.shape[0]
-    wts, flat = jax.lax.top_k(density.ravel(), min(n_keep, density.size))
-    wts, flat = np.asarray(wts, dtype=np.float64), np.asarray(flat)
-    nz = np.stack(np.unravel_index(flat[wts > 0], density.shape), axis=1)
-    return (nz + 0.5) * (2.0 * q_max / grid) - q_max, wts[wts > 0]
 
 
 def _nearest_rotation(M):
@@ -2095,191 +2058,6 @@ def relate_lattices(basis, reference, tol=0.05):
     if resid > tol * np.linalg.norm(reference, axis=0).min():
         return np.eye(3), False
     return M, True
-
-
-MIN_STANDOUT = 3.0  # map height on a placed lattice over the height off it
-ROTATION_POINTS = (
-    1024  # lattice points a map is read at when a known lattice is turned onto it
-)
-
-
-def _lattice_points(A, extent, n_max=ROTATION_POINTS, short=100.0):
-    """Direct-lattice points of a basis within ``extent``, one of each +-pair:
-    all the short ones first (they find the orientation), then an even
-    sample of the longer ones (they pin it down).
-
-    Returns:
-        (points (n, 3) [Angstrom], lengths (n,))
-    """
-    A = np.asarray(A, dtype=float)
-    recip = np.linalg.inv(A)  # rows: reciprocal vectors
-    reach = np.ceil(extent * np.linalg.norm(recip, axis=1)).astype(int)
-    grids = np.meshgrid(*[np.arange(-m, m + 1) for m in reach], indexing="ij")
-    n = np.stack([v.ravel() for v in grids], axis=1)
-    lead = np.where(n[:, 0] != 0, n[:, 0], np.where(n[:, 1] != 0, n[:, 1], n[:, 2]))
-    n = n[lead > 0]
-    x = n @ A.T
-    r = np.linalg.norm(x, axis=1)
-    keep = r < extent
-    x, r = x[keep], r[keep]
-    order = np.argsort(r, kind="stable")
-    x, r = x[order], r[order]
-    near = np.flatnonzero(r <= short)[: n_max // 4]
-    far = np.setdiff1d(np.arange(len(r)), near)
-    if len(far) > n_max - len(near):
-        far = far[np.linspace(0, len(far) - 1, n_max - len(near)).astype(int)]
-    pick = np.sort(np.concatenate([near, far]))
-    return x[pick], r[pick]
-
-
-@functools.cache
-def _rotation_search_fn():
-    """Jitted: the rotation that carries lattice points onto the maxima of a
-    direct-space map, by nested grids of rotation vectors."""
-    import jax
-    import jax.numpy as jnp
-    from jax.scipy.ndimage import map_coordinates
-
-    from subhkl.search.scan_band import rodrigues_jax
-
-    def run(g, pts, w_short, w_mid, w_all, voxel, grids):
-        centre = g.shape[0] // 2
-
-        def score(M, w):
-            coords = (pts @ M.T) / voxel + centre
-            vals = map_coordinates(
-                g, [coords[:, 0], coords[:, 1], coords[:, 2]], order=1, mode="constant"
-            )
-            return jnp.sum(w * vals) / jnp.maximum(jnp.sum(w), 1e-30)
-
-        M = jnp.eye(3, dtype=jnp.float32)
-        for G, w in zip(grids, (w_short, w_mid, w_all, w_all)):
-            M0 = M
-            scores = jax.lax.map(
-                lambda d, M0=M0, w=w: score(rodrigues_jax(d) @ M0, w), G, batch_size=512
-            )
-            best = jnp.argmax(scores)
-            M = rodrigues_jax(G[best]) @ M0
-        off = 0.5 * (score(1.06 * M, w_all) + score(0.94 * M, w_all))
-        return M, score(M, w_all), score(jnp.eye(3, dtype=jnp.float32), w_all), off
-
-    return jax.jit(run)
-
-
-def _rotation_grids(span_deg):
-    """Nested grids of rotation vectors [rad]: from +-span down to a few
-    thousandths of a degree."""
-    out = []
-    for half, step in ((span_deg, 0.75), (0.75, 0.15), (0.15, 0.03), (0.03, 0.006)):
-        v = np.radians(np.arange(-half, half + 1e-9, step))
-        out.append(
-            np.array([(a, b, c) for a in v for b in v for c in v], dtype=np.float32)
-        )
-    return out
-
-
-def rotation_from_map(g, voxel, basis, span_deg=6.0, extent=330.0):
-    """How a known lattice is turned in a direct-space map.
-
-    The map of a run has a peak on every direct-lattice vector.  If the
-    lattice is known (from another run of the same crystal), the run's own
-    orientation is the rotation that carries the lattice points onto those
-    peaks: no peak search, no basis selection, no refinement of the cell.
-    The rotation is found by reading the map (interpolated) at the rotated
-    lattice points on nested grids of rotation vectors, the short lattice
-    vectors first, in one call on the device.
-
-    Args:
-        g, voxel: direct-space map (``direct_space_map``) and its voxel [Angstrom]
-        basis: (3, 3) the known direct basis, columns [Angstrom]
-        span_deg: [degree] largest rotation searched, per component
-        extent: [Angstrom] lattice points up to this length are used
-    Returns:
-        (M, standout, heights): the rotation (the run's lattice is
-        ``M @ basis``); the mean map height at the rotated lattice points
-        over that at the points of the same lattice 6% larger and smaller
-        (about 1 when the lattice is not in the map); and the mean height
-        at the lattice points after and before the rotation
-    """
-    import jax.numpy as jnp
-
-    reach = min(float(extent), (g.shape[0] // 2 - 4) * voxel)
-    pts, r = _lattice_points(basis, reach)
-    if len(pts) < 6:
-        raise ValueError("Too few lattice points inside the map to place the lattice.")
-    pad = ROTATION_POINTS - len(pts)
-    pts_p = np.pad(pts, ((0, pad), (0, 0))).astype(np.float32)
-
-    def weights(limit):
-        w = np.pad((r <= limit).astype(np.float32), (0, pad))
-        return w if w.sum() >= 6 else np.pad(np.ones(len(r), np.float32), (0, pad))
-
-    key = float(span_deg)
-    if key not in _ROTATION_GRIDS:
-        _ROTATION_GRIDS[key] = [jnp.asarray(G) for G in _rotation_grids(span_deg)]
-    M, after, before, off = _rotation_search_fn()(
-        g,
-        jnp.asarray(pts_p),
-        jnp.asarray(weights(100.0)),
-        jnp.asarray(weights(200.0)),
-        jnp.asarray(np.pad(np.ones(len(r), np.float32), (0, pad))),
-        jnp.float32(voxel),
-        tuple(_ROTATION_GRIDS[key]),
-    )
-    standout = float(after) / max(float(off), 1e-30)
-    return np.asarray(M, dtype=float), standout, (float(after), float(before))
-
-
-def place_lattice(
-    merged,
-    instrument,
-    basis,
-    frames=None,
-    rotations=None,
-    d_min=3.0,
-    grid=768,
-    min_standout=MIN_STANDOUT,
-):
-    """The lattice of some frames, given the lattice of the same crystal
-    from other frames: turned onto this map, then refined on its events.
-
-    A run of a scan holds the same crystal as the run before it, turned by
-    a little more or less than the goniometer says.  Its lattice then needs
-    no search of its own: the known basis is turned onto the run's
-    direct-space map (``rotation_from_map``) and refined on the run's
-    heaviest reciprocal-space voxels, as the basis of a full search is.
-    That is a histogram, three transforms and two compiled calls, against
-    the peak search, basis selection and centring test of ``find_cell``.
-
-    Args:
-        merged, instrument, frames, rotations, d_min, grid: as for ``find_cell``
-        basis: (3, 3) direct basis of the crystal from other frames [Angstrom]
-        min_standout: least ratio of the map at the lattice points to the
-            map off them for the lattice to count as found
-    Returns:
-        (basis (3, 3) of these frames, standout)
-    Raises:
-        ValueError: the lattice does not stand out of this map
-    """
-    counts, q_max, _n = reciprocal_histogram(
-        merged, instrument, d_min, grid, frames=frames, rotations=rotations
-    )
-    voxel = 1.0 / (2.0 * q_max)
-    density = bragg_excess(counts)
-    g = direct_space_map(density, voxel, to_host=False)
-    M, standout, _heights = rotation_from_map(g, voxel, basis)
-    if not standout >= min_standout:
-        raise ValueError(
-            f"The lattice does not stand out of this map (ratio {standout:.2f})."
-        )
-    q_pts, wts = heavy_voxels(density, q_max)
-    A, _before, _after = refine_basis(
-        M @ np.asarray(basis, dtype=float), q_pts, wts, extent=330.0
-    )
-    return A, standout
-
-
-_ROTATION_GRIDS = {}
 
 
 @dataclass
@@ -2351,18 +2129,7 @@ def align_runs(
         prefetch_events(merged)  # every run and then all of them: read once
 
     bases, cells = [], []
-    known = None  # the first lattice found: later runs are placed with it
     for r, frames in enumerate(runs):
-        if known is not None:
-            try:
-                A, _standout = place_lattice(
-                    merged, instrument, known, frames=frames, d_min=d_min, grid=grid
-                )
-                bases.append(A)
-                cells.append(tuple(cell_of(A)))
-                continue
-            except ValueError:
-                pass  # not where the goniometer says: search this run in full
         try:
             found = find_cell(
                 merged,
@@ -2380,8 +2147,6 @@ def align_runs(
                 raise ValueError("no lattice stands out in this run")
             bases.append(found.basis)
             cells.append(found.cell)
-            if wavelength is None and known is None:
-                known = found.basis
         except ValueError:
             bases.append(None)
             cells.append(None)
