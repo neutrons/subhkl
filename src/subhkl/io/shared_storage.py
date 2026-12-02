@@ -65,6 +65,7 @@ class MountEntry:
     mount_source: str
     server: str | None
     export_path: str | None
+    read_only: bool = False
 
 
 def _unescape_mountinfo_token(token: str) -> str:
@@ -117,6 +118,20 @@ def _relative_posix_tail(path: str, prefix: str) -> str:
     return norm_p[len(norm_pre) :].lstrip("/")
 
 
+def _join_export_and_root(raw_export: str, root: str) -> str:
+    """Combine a network ``mount_source`` export path with mountinfo ``root`` without doubling suffixes.
+
+    On Linux ``nfs``/``nfs4`` mounts (including NFSv4 shared-superblock pseudo-root mounts where
+    ``root='/scratch'`` alongside ``mount_source='neutrondata.ornl.gov:/scratch'``, and container
+    subdirectory bind mounts), ``nfs_show_devname`` already formats ``mount_source`` with ``mnt_root``.
+    """
+    norm_raw = posixpath.normpath(raw_export or "/")
+    norm_root = posixpath.normpath(root or "/")
+    if norm_root == "/" or norm_raw == norm_root or norm_raw.endswith(norm_root):
+        return norm_raw
+    return posixpath.normpath(posixpath.join(norm_raw, norm_root.lstrip("/")))
+
+
 def parse_mountinfo(mountinfo_text: str | None = None) -> list[MountEntry]:
     """Parse ``/proc/self/mountinfo`` (or synthetic text) into ``MountEntry`` records."""
     if mountinfo_text is None:
@@ -143,8 +158,19 @@ def parse_mountinfo(mountinfo_text: str | None = None) -> list[MountEntry]:
             continue
         root = _unescape_mountinfo_token(left_fields[3])
         mount_point = _unescape_mountinfo_token(left_fields[4])
+        vfs_opts = (
+            _unescape_mountinfo_token(left_fields[5]).split(",")
+            if len(left_fields) >= 6
+            else []
+        )
         fstype = _unescape_mountinfo_token(right_fields[0]).lower()
         mount_source = _unescape_mountinfo_token(right_fields[1])
+        sb_opts = (
+            _unescape_mountinfo_token(right_fields[2]).split(",")
+            if len(right_fields) >= 3
+            else []
+        )
+        read_only = "ro" in vfs_opts or "ro" in sb_opts
 
         server: str | None = None
         export_path: str | None = None
@@ -152,9 +178,7 @@ def parse_mountinfo(mountinfo_text: str | None = None) -> list[MountEntry]:
         if m_srv and not mount_source.startswith("/dev/"):
             server = m_srv.group(1)
             raw_export = m_srv.group(2)
-            joined_export = posixpath.normpath(
-                posixpath.join(raw_export, root.lstrip("/"))
-            )
+            joined_export = _join_export_and_root(raw_export, root)
             export_path = _normalize_ornl_export_path(server, joined_export)
         elif (
             fstype == "gpfs"
@@ -179,6 +203,7 @@ def parse_mountinfo(mountinfo_text: str | None = None) -> list[MountEntry]:
                 mount_source=mount_source,
                 server=server,
                 export_path=export_path,
+                read_only=read_only,
             )
         )
     return entries
@@ -254,12 +279,24 @@ def _servers_compatible(net_server: str | None, mount_server: str | None) -> boo
     return s1.split(".", 1)[0] == s2.split(".", 1)[0]
 
 
+def _is_dir_or_parent_writable(path: str) -> bool:
+    target = path if os.path.isdir(path) else os.path.dirname(path)
+    if not target or not os.path.isdir(target):
+        return False
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        with contextlib.suppress(OSError):
+            if not (os.stat(target).st_mode & 0o222):
+                return False
+    return os.access(target, os.W_OK | os.X_OK)
+
+
 def resolve_shared_local_path(
     path_or_netpath: str | os.PathLike[str],
     *,
     mountinfo_text: str | None = None,
     shared_dir_env: str | None = None,
     must_exist: bool = False,
+    prefer_writable: bool = False,
 ) -> str:
     """Resolve a full network path (or local path) to the local mount point on this host."""
     raw_str = os.fspath(path_or_netpath).strip()
@@ -276,10 +313,14 @@ def resolve_shared_local_path(
     use_real_fs = mountinfo_text is None
 
     # 1. Match against /proc/self/mountinfo network/GPFS export roots (longest export match wins).
-    scored_matches: list[tuple[int, int, str]] = []
+    scored_matches: list[tuple[int, int, int, int, str]] = []
     for entry in entries:
         if entry.export_path is None:
             continue
+        net_fs_score = (
+            1 if (entry.fstype in _NETWORK_FSTYPES or entry.server is not None) else 0
+        )
+        rw_score = 1 if (not prefer_writable or not entry.read_only) else 0
         entry_exports = _equivalent_export_paths(entry.export_path)
         for cand_exp in cand_exports:
             for m_exp in entry_exports:
@@ -299,18 +340,26 @@ def resolve_shared_local_path(
                         )
                         else (1 if _servers_compatible(net_server, entry.server) else 0)
                     )
-                    scored_matches.append((srv_score, len(m_exp), local_cand))
+                    scored_matches.append(
+                        (srv_score, net_fs_score, rw_score, len(m_exp), local_cand)
+                    )
 
     missing_mount_cand: str | None = None
     if scored_matches:
-        scored_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        best_local = scored_matches[0][2]
+        scored_matches.sort(
+            key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True
+        )
+        best_local = scored_matches[0][4]
         if not use_real_fs:
             return best_local
-        for _, _, cand_local in scored_matches:
+        if prefer_writable and not must_exist:
+            for *_, cand_local in scored_matches:
+                if _is_dir_or_parent_writable(cand_local):
+                    return cand_local
+        for *_, cand_local in scored_matches:
             if os.path.exists(cand_local):
                 return cand_local
-        for _, _, cand_local in scored_matches:
+        for *_, cand_local in scored_matches:
             _revalidate_nfs_parent_dir(os.path.dirname(cand_local))
             if os.path.exists(cand_local):
                 return cand_local
@@ -339,7 +388,12 @@ def resolve_shared_local_path(
 
     # 3. Direct local filesystem existence check (when running against real host FS).
     if use_real_fs:
-        for cand_exp in ([remote_path] if net_server is None else []) + cand_exports:
+        fs_cands = ([remote_path] if net_server is None else []) + cand_exports
+        if prefer_writable and not must_exist:
+            for cand_exp in fs_cands:
+                if _is_dir_or_parent_writable(cand_exp):
+                    return os.path.abspath(cand_exp)
+        for cand_exp in fs_cands:
             if os.path.exists(cand_exp) or os.path.isdir(os.path.dirname(cand_exp)):
                 if must_exist and not os.path.exists(cand_exp):
                     continue
@@ -421,6 +475,54 @@ def _revalidate_nfs_parent_dir(dir_path: str | None) -> None:
         os.close(dfd)
 
 
+def _describe_shared_dir_failure(
+    local_dir: str,
+    *,
+    mkdir_err: OSError | None = None,
+) -> str:
+    """Build diagnostic context distinguishing missing container mounts from permission/ro errors."""
+    entries = parse_mountinfo()
+    visible_mounts = [
+        f"{e.mount_point} ({e.fstype}{' ro' if e.read_only else ' rw'}: {e.mount_source})"
+        for e in entries
+        if e.mount_point != "/"
+        and (
+            e.fstype in _NETWORK_FSTYPES
+            or e.server is not None
+            or e.mount_point.startswith(("/gpfs", "/scratch", "/SNS", "/HFIR", "/mnt"))
+        )
+    ]
+    matched_mounts = [
+        e
+        for e in entries
+        if e.mount_point != "/" and _is_posix_prefix(local_dir, e.mount_point)
+    ]
+    matched_mounts.sort(key=lambda e: len(e.mount_point), reverse=True)
+    details: list[str] = []
+    if not os.path.exists(local_dir):
+        details.append("directory does not exist")
+        if mkdir_err is not None:
+            details.append(f"makedirs failed: {mkdir_err.strerror or mkdir_err}")
+        if not matched_mounts:
+            details.append(
+                "no matching shared volume mount found in /proc/self/mountinfo "
+                "(ensure the shared volume is bind-mounted into the container, e.g. -v /scratch:/scratch:rw)"
+            )
+    elif not os.path.isdir(local_dir):
+        details.append("path exists but is not a directory")
+    else:
+        with contextlib.suppress(OSError):
+            st = os.stat(local_dir)
+            euid_str = f", euid={os.geteuid()}" if hasattr(os, "geteuid") else ""
+            details.append(
+                f"mode=0o{st.st_mode & 0o7777:o}, uid={st.st_uid}, gid={st.st_gid}{euid_str}"
+            )
+        if matched_mounts and matched_mounts[0].read_only:
+            details.append(f"mount '{matched_mounts[0].mount_point}' is read-only (ro)")
+    details.append(f"visible shared mounts: {visible_mounts or ['none']}")
+    return f" ({'; '.join(details)})"
+
+
 def get_shared_dir_local(
     *,
     require: bool = False,
@@ -447,18 +549,22 @@ def get_shared_dir_local(
             )
         return None
 
+    need_write = bool(create) if writable is None else bool(writable)
     local_dir = resolve_shared_local_path(
         raw_val,
         mountinfo_text=mountinfo_text,
         shared_dir_env="",
         must_exist=False,
+        prefer_writable=need_write,
     )
-    need_write = bool(create) if writable is None else bool(writable)
     if mountinfo_text is None:
-        if not os.path.isdir(local_dir):
-            with contextlib.suppress(OSError):
+        mkdir_err: OSError | None = None
+        if create and not os.path.isdir(local_dir):
+            try:
                 os.makedirs(local_dir, mode=0o777, exist_ok=True)
                 _chmod_shared_rw(local_dir, is_dir=True)
+            except OSError as exc:
+                mkdir_err = exc
         if need_write:
             has_write_bits = True
             if (
@@ -473,14 +579,16 @@ def get_shared_dir_local(
                 or not has_write_bits
                 or not os.access(local_dir, os.W_OK | os.X_OK)
             ):
+                diag = _describe_shared_dir_failure(local_dir, mkdir_err=mkdir_err)
                 raise RuntimeError(
-                    f"SUBHKL_SHARED_DIR ('{raw_val}' -> '{local_dir}') is not a writable directory."
+                    f"SUBHKL_SHARED_DIR ('{raw_val}' -> '{local_dir}') is not a writable directory.{diag}"
                 )
         elif require and (
             not os.path.isdir(local_dir) or not os.access(local_dir, os.R_OK | os.X_OK)
         ):
+            diag = _describe_shared_dir_failure(local_dir, mkdir_err=mkdir_err)
             raise RuntimeError(
-                f"SUBHKL_SHARED_DIR ('{raw_val}' -> '{local_dir}') is not a readable directory."
+                f"SUBHKL_SHARED_DIR ('{raw_val}' -> '{local_dir}') is not a readable directory.{diag}"
             )
     return local_dir
 
