@@ -2739,8 +2739,22 @@ def write_aligned_images(merged, rotations, out):
                 if key != "goniometer":
                     dst[key] = h5py.ExternalLink(merged, "/" + key)
             g = dst.create_group("goniometer")
+            aligned_R = None
+            if "R" in src["goniometer"]:
+                from subhkl.instrument.goniometer import (
+                    calc_goniometer_rotation_matrix,
+                )
+
+                aligned_R = np.stack(
+                    [calc_goniometer_rotation_matrix(axes, a) for a in angles]
+                )
             for key in src["goniometer"]:
-                g[key] = angles if key == "angles" else src["goniometer"][key][()]
+                if key == "angles":
+                    g[key] = angles
+                elif key == "R" and aligned_R is not None:
+                    g[key] = aligned_R
+                else:
+                    g[key] = src["goniometer"][key][()]
             g["angles_nominal"] = nominal
             for k, v in src.attrs.items():
                 dst.attrs[k] = v

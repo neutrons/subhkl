@@ -3925,13 +3925,6 @@ class NovaGalaxyPipelineRunner:
         params: dict[str, Any],
     ) -> tuple[bool, str]:
         """Decide whether ``stage_id`` executes in local staging vs. remote NDIP Galaxy."""
-        from subhkl.viz.blind_workflow import parse_blind_flags
-
-        blind_flags = parse_blind_flags(params)
-        if stage_id == "solve" and (
-            blind_flags["blind_cell"] or blind_flags["blind_symmetry"]
-        ):
-            return True, "blind cell/symmetry discovery (local GPU staging)"
         if not self.is_connected:
             return True, "GALAXY_URL / GALAXY_API_KEY not set"
         if not self._is_local_staging_mode():
@@ -4001,7 +3994,11 @@ class NovaGalaxyPipelineRunner:
         images_h5: str | None = None,
     ) -> dict[str, Any]:
         """Run blind crystal point-group & space-group candidate detection for the active workspace."""
-        from subhkl.viz.blind_workflow import detect_symmetry_report, parse_blind_flags
+        from subhkl.viz.blind_workflow import (
+            detect_symmetry_report,
+            parse_blind_flags,
+            read_blind_metadata,
+        )
 
         p = dict(params or {})
         blind_flags = parse_blind_flags(p)
@@ -4039,7 +4036,21 @@ class NovaGalaxyPipelineRunner:
                 else None
             )
         )
-        d_min_val = float(p.get("symmetry_d_min") or p.get("d_min") or 2.0)
+        if p.get("symmetry_d_min") not in (None, ""):
+            d_min_val = float(p["symmetry_d_min"])
+        else:
+            cached_d_min: float | None = None
+            if int_cand and os.path.isfile(int_cand):
+                bmeta_int = read_blind_metadata(int_cand) or {}
+                rep_int = bmeta_int.get("symmetry_report")
+                if isinstance(rep_int, dict) and rep_int.get("d_min") is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        cached_d_min = float(rep_int["d_min"])
+            d_min_val = (
+                cached_d_min
+                if cached_d_min is not None
+                else max(1.5, float(p.get("d_min") or 2.0))
+            )
         return detect_symmetry_report(
             work_dir=work_dir,
             images_h5=imgs_cand,
@@ -4048,6 +4059,7 @@ class NovaGalaxyPipelineRunner:
             instrument=str(p.get("instrument") or "CG4D"),
             d_min=d_min_val,
             sohncke=bool(blind_flags["sohncke"]),
+            force_recompute=bool(p.get("force_recompute", False)),
         )
 
     def apply_space_group(
@@ -4095,12 +4107,29 @@ class NovaGalaxyPipelineRunner:
                 else None
             )
         )
-        return apply_detected_space_group(
+        res_sg = apply_detected_space_group(
             sg_target,
             work_dir=work_dir,
             solve_h5=solve_cand,
             integrated_h5=int_cand,
         )
+        stale_paths: list[str] = list(res_sg.get("updated_files") or [])
+        if res_sg.get("mtz_path"):
+            stale_paths.append(str(res_sg["mtz_path"]))
+        if work_dir:
+            stale_paths.append(os.path.join(work_dir, "reflections.mtz"))
+        if stale_paths:
+            known_map: dict[str, str] = getattr(self, "_dataset_id_by_path", {})
+            sig_map: dict[str, Any] = getattr(self, "_dataset_sig_by_path", {})
+            for sp in stale_paths:
+                if not sp:
+                    continue
+                for k_path in (os.path.abspath(sp), os.path.realpath(sp)):
+                    known_map.pop(k_path, None)
+                    sig_map.pop(k_path, None)
+            self._dataset_id_by_path = known_map
+            self._dataset_sig_by_path = sig_map
+        return res_sg
 
     def submit_galaxy_stage(
         self,
@@ -6059,6 +6088,7 @@ class NovaGalaxyPipelineRunner:
             from subhkl.viz.blind_workflow import (
                 PLACEHOLDER_BLIND_CELL,
                 parse_blind_flags,
+                read_blind_metadata,
                 resolve_integration_space_group,
             )
 
@@ -6215,14 +6245,26 @@ class NovaGalaxyPipelineRunner:
                     else None
                 )
                 refinement_mode = str(params.get("objective", "band"))
+                is_blind_cell_gx = bool(blind_flags["blind_cell"])
+                is_blind_sym_gx = bool(blind_flags["blind_symmetry"])
+                if is_blind_cell_gx or is_blind_sym_gx:
+                    refinement_mode = "band"
+                _solve_ver = self._get_tool_version("imaginex_subhkl_solve") or ""
+                _solve_has_blind_params = not _solve_ver.startswith(
+                    ("0.1", "0.2", "0.3")
+                )
                 job_record["images_h5_path"] = merged_path
                 job_record["solve_params"] = {
                     "instrument": str(inst),
-                    "space_group": str(sg),
-                    "cell": [float(x) for x in raw_cell[:6]],
+                    "space_group": "" if is_blind_sym_gx else str(sg),
+                    "cell": (
+                        None if is_blind_cell_gx else [float(x) for x in raw_cell[:6]]
+                    ),
                     "wavelength_range": (float(wl[0]), float(wl[1])),
                     "d_min": d_min_solve,
                     "binning": solve_binning,
+                    "blind_cell": is_blind_cell_gx,
+                    "blind_symmetry": is_blind_sym_gx,
                 }
                 primary_tool = "imaginex_subhkl_solve"
                 scan_id = self._ensure_galaxy_shared_scan_pointer(
@@ -6232,21 +6274,63 @@ class NovaGalaxyPipelineRunner:
                     work_dir=work_dir,
                     instrument=inst,
                 )
+                solve_sg_gx = (
+                    ("" if _solve_has_blind_params else "auto")
+                    if is_blind_sym_gx
+                    else str(sg or "").strip()
+                )
                 tool_inputs = {
                     "scan": {"src": "hda", "id": scan_id},
                     "instrument": inst,
-                    "spaceGroup": sg,
-                    "a": float(raw_cell[0]),
-                    "b": float(raw_cell[1]),
-                    "c": float(raw_cell[2]),
-                    "alpha": float(raw_cell[3]),
-                    "beta": float(raw_cell[4]),
-                    "gamma": float(raw_cell[5]),
+                    "spaceGroup": solve_sg_gx,
                     "wavelengthMin": float(wl[0]),
                     "wavelengthMax": float(wl[1]),
                     "refinement": refinement_mode,
                     "dMin": d_min_solve,
                 }
+                if not is_blind_cell_gx:
+                    tool_inputs.update(
+                        {
+                            "a": float(raw_cell[0]),
+                            "b": float(raw_cell[1]),
+                            "c": float(raw_cell[2]),
+                            "alpha": float(raw_cell[3]),
+                            "beta": float(raw_cell[4]),
+                            "gamma": float(raw_cell[5]),
+                        }
+                    )
+                raw_modes_gx = params.get("refine_modes") or params.get("modes")
+                if refinement_mode == "band" and raw_modes_gx:
+                    modes_s = (
+                        ",".join(str(x).strip() for x in raw_modes_gx if str(x).strip())
+                        if isinstance(raw_modes_gx, (list, tuple))
+                        else str(raw_modes_gx).strip()
+                    )
+                    if modes_s:
+                        tool_inputs["modes"] = modes_s
+                if _solve_has_blind_params:
+                    tool_inputs["blindCell"] = is_blind_cell_gx
+                    tool_inputs["blindSymmetry"] = is_blind_sym_gx
+                    if blind_flags.get("cell_volume") is not None:
+                        tool_inputs["cellVolume"] = float(blind_flags["cell_volume"])
+                    if blind_flags.get("cell_length") is not None:
+                        tool_inputs["cellLength"] = float(blind_flags["cell_length"])
+                    if params.get("border_width") not in (None, ""):
+                        tool_inputs["borderWidth"] = int(params["border_width"])
+                    geom_from_p = str(
+                        params.get("geometry_from_h5")
+                        or params.get("geometry_from")
+                        or ""
+                    ).strip()
+                    if geom_from_p and os.path.isfile(geom_from_p):
+                        geom_id = self._ensure_galaxy_h5_dataset(
+                            store, geom_from_p, job_record
+                        )
+                        if geom_id:
+                            tool_inputs["geometryFromFile"] = {
+                                "src": "hda",
+                                "id": geom_id,
+                            }
                 if solve_binning is not None:
                     if refinement_mode == "band":
                         tool_inputs["bandBinning"] = solve_binning
@@ -6262,7 +6346,31 @@ class NovaGalaxyPipelineRunner:
                     instrument=inst,
                 )
                 idx_id = self._ensure_galaxy_h5_dataset(store, solve_path, job_record)
-                d_min_req = float(params.get("d_min") or round(0.5 * float(wl[0]), 2))
+                pred_wl_lo, pred_wl_hi = float(wl[0]), float(wl[1])
+                if os.path.isfile(solve_path):
+                    solve_bmeta_gx = read_blind_metadata(solve_path) or {}
+                    if bool(solve_bmeta_gx.get("blind_cell")) or (
+                        "wavelength_min" not in params
+                        and "wavelength_max" not in params
+                        and "wavelength_range" not in params
+                    ):
+                        with contextlib.suppress(*_NOVA_RECOVERABLE_ERRORS):
+                            import h5py
+
+                            with h5py.File(solve_path, "r") as hf_swl:
+                                if "instrument/wavelength" in hf_swl:
+                                    swl = list(hf_swl["instrument/wavelength"][()][:2])
+                                    if (
+                                        len(swl) == 2
+                                        and float(swl[1]) > float(swl[0]) > 0
+                                    ):
+                                        pred_wl_lo, pred_wl_hi = (
+                                            float(swl[0]),
+                                            float(swl[1]),
+                                        )
+                d_min_req = float(
+                    params.get("d_min") or round(0.5 * float(pred_wl_lo), 2)
+                )
                 int_sg_gx = resolve_integration_space_group(
                     solve_path,
                     sg,
@@ -6273,10 +6381,15 @@ class NovaGalaxyPipelineRunner:
                     "indexer": {"src": "hda", "id": idx_id},
                     "instrument": inst,
                     "dMin": round(d_min_req, 3),
-                    "wavelengthMin": float(wl[0]),
-                    "wavelengthMax": float(wl[1]),
+                    "wavelengthMin": pred_wl_lo,
+                    "wavelengthMax": pred_wl_hi,
                     "space": int_sg_gx,
                 }
+                _pred_ver = self._get_tool_version("imaginex_subhkl_predict") or ""
+                if not _pred_ver.startswith(("0.1", "0.2", "0.3")) and params.get(
+                    "rel_border_width"
+                ) not in (None, ""):
+                    tool_inputs["relBorder"] = float(params["rel_border_width"])
             elif stage_id == "reduce":
                 raw_nxs = self._resolve_raw_nexus_inputs(params, work_dir)
                 if not raw_nxs:
@@ -6436,23 +6549,52 @@ class NovaGalaxyPipelineRunner:
                         f"Galaxy Pulsar queue on {self.galaxy_url} is stalled in state=new"
                     )
                 primary_tool = "imaginex_subhkl_prepare_peaks"
-                prep_sg_gx = (
-                    "P 1"
-                    if blind_flags["blind_symmetry"] or not str(sg or "").strip()
-                    else str(sg)
+                _prep_ver = (
+                    self._get_tool_version("imaginex_subhkl_prepare_peaks") or ""
                 )
-                tool_inputs = {
-                    "instrument": inst,
-                    "a": float(raw_cell[0]),
-                    "b": float(raw_cell[1]),
-                    "c": float(raw_cell[2]),
-                    "alpha": float(raw_cell[3]),
-                    "beta": float(raw_cell[4]),
-                    "gamma": float(raw_cell[5]),
-                    "spaceGroup": prep_sg_gx,
-                    "wavelengthMin": float(wl[0]),
-                    "wavelengthMax": float(wl[1]),
-                }
+                _prep_has_blind_params = not _prep_ver.startswith(("0.1", "0.2", "0.3"))
+                is_blind_cell_prep = bool(blind_flags["blind_cell"])
+                is_blind_sym_prep = bool(blind_flags["blind_symmetry"])
+                if _prep_has_blind_params:
+                    tool_inputs = {
+                        "instrument": inst,
+                        "blindCell": is_blind_cell_prep,
+                        "blindSymmetry": is_blind_sym_prep,
+                        "spaceGroup": (
+                            "" if is_blind_sym_prep else str(sg or "").strip()
+                        ),
+                        "wavelengthMin": float(wl[0]),
+                        "wavelengthMax": float(wl[1]),
+                    }
+                    if not is_blind_cell_prep:
+                        tool_inputs.update(
+                            {
+                                "a": float(raw_cell[0]),
+                                "b": float(raw_cell[1]),
+                                "c": float(raw_cell[2]),
+                                "alpha": float(raw_cell[3]),
+                                "beta": float(raw_cell[4]),
+                                "gamma": float(raw_cell[5]),
+                            }
+                        )
+                else:
+                    prep_sg_gx = (
+                        "P 1"
+                        if is_blind_sym_prep or not str(sg or "").strip()
+                        else str(sg)
+                    )
+                    tool_inputs = {
+                        "instrument": inst,
+                        "a": float(raw_cell[0]),
+                        "b": float(raw_cell[1]),
+                        "c": float(raw_cell[2]),
+                        "alpha": float(raw_cell[3]),
+                        "beta": float(raw_cell[4]),
+                        "gamma": float(raw_cell[5]),
+                        "spaceGroup": prep_sg_gx,
+                        "wavelengthMin": float(wl[0]),
+                        "wavelengthMax": float(wl[1]),
+                    }
                 for i_nxs, nxs_p in enumerate(raw_nxs):
                     tool_inputs[f"inputs_{i_nxs}|input"] = nxs_p
             elif stage_id == "merge":
@@ -6771,13 +6913,15 @@ class NovaGalaxyPipelineRunner:
                 run_merge_images(
                     " ".join(part_paths),
                     merged_dest,
-                    float(raw_cell[0]),
-                    float(raw_cell[1]),
-                    float(raw_cell[2]),
-                    float(raw_cell[3]),
-                    float(raw_cell[4]),
-                    float(raw_cell[5]),
-                    sg,
+                    None if blind_flags["blind_cell"] else float(raw_cell[0]),
+                    None if blind_flags["blind_cell"] else float(raw_cell[1]),
+                    None if blind_flags["blind_cell"] else float(raw_cell[2]),
+                    None if blind_flags["blind_cell"] else float(raw_cell[3]),
+                    None if blind_flags["blind_cell"] else float(raw_cell[4]),
+                    None if blind_flags["blind_cell"] else float(raw_cell[5]),
+                    None if blind_flags["blind_symmetry"] else sg,
+                    blind_cell=bool(blind_flags["blind_cell"]),
+                    blind_symmetry=bool(blind_flags["blind_symmetry"]),
                 )
                 with (
                     contextlib.suppress(*_NOVA_RECOVERABLE_ERRORS),
@@ -6914,6 +7058,18 @@ class NovaGalaxyPipelineRunner:
                         final_step=True,
                         work_dir=work_dir,
                     )
+                    out_int_p = str(job_record.get("output_h5_path") or "")
+                    if out_int_p and os.path.isfile(out_int_p):
+                        int_bmeta_gx = read_blind_metadata(out_int_p) or {}
+                        sym_rep_gx = int_bmeta_gx.get("symmetry_report")
+                        if isinstance(sym_rep_gx, dict) and sym_rep_gx.get(
+                            "recommended_space_group"
+                        ):
+                            job_record["stdout"] += (
+                                f"[symmetry] TOF point group {sym_rep_gx.get('point_group')} "
+                                f"(Laue {sym_rep_gx.get('laue_class')}), recommended space group: "
+                                f"{sym_rep_gx.get('recommended_space_group')}\n"
+                            )
                 finally:
                     self.cleanup_ephemeral_predictor_intermediate(
                         pred_ds_id,

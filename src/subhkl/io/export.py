@@ -247,7 +247,8 @@ class MTZExporter:
 
             self.extra = {}  # column name -> (mtz type, per-row values)
             has_shape = all(k in f["peaks"] for k in ("var_u", "var_v", "cov_uv"))
-            if (predictions_file or corrections_file) and has_shape:
+            has_inline_corr = "goniometer/per_run" in f
+            if (predictions_file or corrections_file or has_inline_corr) and has_shape:
                 var_u = np.array(f["peaks/var_u"], dtype=float)
                 var_v = np.array(f["peaks/var_v"], dtype=float)
                 cov_uv = np.array(f["peaks/cov_uv"], dtype=float)
@@ -275,8 +276,9 @@ class MTZExporter:
                     # mismatch, not a measured displacement.
                     snapd[i] = min(float(np.sqrt(d2.min())), 5.0)
                 self.extra["SNAPD"] = ("R", snapd)
-            if corrections_file is not None:
-                with h5py.File(corrections_file) as fc:
+            corr_source = corrections_file or (peaks_file if has_inline_corr else None)
+            if corr_source is not None:
+                with h5py.File(corr_source) as fc:
                     g = fc.get("goniometer/per_run")
                     # Either correction can be present alone (an angle-only
                     # or a translation-only refinement), so size the run
