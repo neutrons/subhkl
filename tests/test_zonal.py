@@ -306,3 +306,144 @@ def test_symmetry_dialog_reads_the_fields_the_candidates_carry():
     assert "Forbidden / Tested" in html
     # detection no longer makes the page wait for a payload it does not use
     assert "doc.payload" in html  # apply uses the payload it is given
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None, reason="needs node to run the viewer's script"
+)
+def test_symmetry_dialog_shows_that_it_is_working():
+    """Detecting and applying take seconds: while either runs the dialog
+    says so, dims its results, and its buttons do not start a second
+    request; afterwards everything is restored."""
+    from subhkl.viz.rainbow_zones import render_rainbow_html
+
+    js = re.findall(r"<script>([\s\S]*?)</script>", render_rainbow_html({}))[-1]
+    fns = []
+    for fn in (
+        "setSymmetryBusy",
+        "runSymmetryDetection",
+        "applyDetectedSpaceGroup",
+        "openSymmetryModal",
+    ):
+        m = re.search(rf"function {fn}\b[\s\S]*?\n  \}}(?=\n)", js)
+        assert m is not None, f"missing viewer function {fn}"
+        fns.append(("async " if f"async function {fn}" in js else "") + m.group(0))
+    script = r"""
+const els = {};
+function el(id) {
+  if (!els[id]) {
+    const kids = [];
+    els[id] = { id, style: {}, textContent: "", innerHTML: "", disabled: false, _kids: kids,
+      querySelectorAll: () => kids,
+      parentNode: { insertBefore: (n) => { els[n.id] = n; } } };
+  }
+  return els[id];
+}
+globalThis.document = { getElementById: (id) => els[id] || (id === "sym-busy-line" ? null : el(id)),
+                        createElement: () => ({ style: {}, textContent: "" }) };
+const applyBtn = { textContent: "Apply I a -3 d", disabled: false, style: {} };
+el("sym-cands-tbody")._kids.push(applyBtn);
+el("sym-ops-tbody");
+el("sym-warnings-box");
+const btnSymRun = { textContent: "Run Symmetry Test", disabled: false, style: {} };
+const btnDetectSymmetry = { disabled: false, style: {} };
+const chkSymSohncke = { checked: false, disabled: false };
+const inpSymDmin = { value: "1.5" };
+const modalSymmetry = { style: { display: "none" } };
+const state = { dMin: 1.5, selectedFrameIndex: 0 };
+const DATA = {};
+const log = [];
+let symBusyTimer = null;
+function renderSymmetryReportModal(r) { log.push("render:" + (r ? r.point_group : "empty")); }
+function syncBlindModeUI() {}
+function applyUnitCellSymmetryConstraints() {}
+function recomputeBoundsAndReload() { log.push("reload"); }
+function getRenderBinningQuery() { return ""; }
+function escTxt(t) { return String(t); }
+function setStatusLine(tag) { log.push(tag); }
+let pending = [];
+globalThis.fetch = (url) => new Promise(resolve => pending.push({ url, resolve }));
+const answer = (doc) => pending.shift().resolve({ ok: true, json: async () => doc });
+const tick = () => new Promise(r => setImmediate(r));
+const snap = () => ({
+  busy: Boolean(state.symmetryBusy),
+  line: els["sym-busy-line"] ? els["sym-busy-line"].style.display + "|" + els["sym-busy-line"].textContent : null,
+  run: btnSymRun.disabled, runText: btnSymRun.textContent,
+  toolbarDisabled: btnDetectSymmetry.disabled, toolbarOpacity: btnDetectSymmetry.style.opacity || "",
+  apply: applyBtn.disabled, applyText: applyBtn.textContent,
+  dim: els["sym-cands-tbody"].style.opacity || "", modal: modalSymmetry.style.display, requests: pending.length,
+});
+FUNCTIONS
+(async () => {
+  const out = {};
+  openSymmetryModal();                       // first opening: the test starts
+  await tick();
+  out.detecting = snap();
+  openSymmetryModal(); runSymmetryDetection(); // pressed again while it runs
+  await tick();
+  out.pressedAgain = snap();
+  answer({ status: "ok", point_group: "432" });
+  await tick(); await tick();
+  out.detected = snap();
+  openSymmetryModal();                       // a report is at hand: nothing runs
+  await tick();
+  out.reopened = snap();
+  applyDetectedSpaceGroup("I a -3 d", applyBtn);
+  await tick();
+  out.applying = snap();
+  applyDetectedSpaceGroup("I 4 3 2", applyBtn); // a second press does nothing
+  await tick();
+  out.applyingAgain = snap();
+  answer({ status: "ok", space_group: "I a -3 d", payload: { a: 1 } });
+  await tick(); await tick();
+  out.applied = snap();
+  out.log = log;
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+""".replace("FUNCTIONS", "\n".join(fns))
+    res = json.loads(
+        subprocess.run(
+            ["node", "-e", script], check=True, capture_output=True, text=True
+        ).stdout
+    )
+    d = res["detecting"]
+    assert d["busy"] and d["modal"] == "flex" and d["requests"] == 1
+    assert (
+        d["line"].startswith("block|")
+        and "first run can take up to a minute" in d["line"]
+    )
+    assert d["run"] and d["runText"] == "Testing…" and d["apply"] and d["dim"] == "0.45"
+    # the toolbar button is dimmed but still opens the dialog
+    assert d["toolbarOpacity"] == "0.55" and not d["toolbarDisabled"]
+    assert res["pressedAgain"]["requests"] == 1  # no second request behind the first
+    done = res["detected"]
+    assert not done["busy"] and done["line"].startswith("none|") and not done["run"]
+    assert (
+        done["runText"] == "Run Symmetry Test"
+        and done["dim"] == ""
+        and done["toolbarOpacity"] == ""
+    )
+    assert res["reopened"]["requests"] == 0  # the report at hand is shown
+    a = res["applying"]
+    assert (
+        a["busy"]
+        and a["applyText"] == "Applying I a -3 d…"
+        and a["apply"]
+        and a["requests"] == 1
+    )
+    assert "Applying I a -3 d" in a["line"] and a["modal"] == "flex"
+    assert (
+        res["applyingAgain"]["requests"] == 1
+        and res["applyingAgain"]["applyText"] == "Applying I a -3 d…"
+    )
+    end = res["applied"]
+    assert not end["busy"] and end["applyText"] == "Apply I a -3 d" and not end["apply"]
+    assert end["modal"] == "none"  # closed only once the view was rebuilt
+    log = res["log"]
+    assert (
+        log.index("[APPLYING SPACE GROUP]")
+        < log.index("reload")
+        < log.index("[SPACE GROUP APPLIED]")
+    )
+    assert log.count("render:432") == 2 and log.count("reload") == 1

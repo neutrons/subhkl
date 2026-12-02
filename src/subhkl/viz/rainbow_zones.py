@@ -36342,7 +36342,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
             b.style.cssText = `padding:2px 8px;font-size:0.62rem;font-family:var(--font-display);border-radius:4px;cursor:pointer;border:1px solid ${{isBest ? "#34d399" : (ok ? "var(--accent-cyan)" : "var(--border-color)")}};color:${{isBest ? "#34d399" : (ok ? "var(--accent-cyan)" : "var(--text-dim)")}};background:rgba(7,9,19,0.75);`;
             b.textContent = `Apply ${{sgSym}}`;
             b.title = `Set active space group to ${{sgSym}} and re-export reflections.mtz`;
-            b.addEventListener("click", () => applyDetectedSpaceGroup(sgSym));
+            b.addEventListener("click", () => applyDetectedSpaceGroup(sgSym, b));
             tdBtns.appendChild(b);
           }});
           tr.appendChild(tdVerdict);
@@ -36355,9 +36355,64 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
+  // Busy state of the symmetry dialog.  Both the test and applying a space
+  // group take seconds to tens of seconds (the first test reads the raw
+  // events; applying rebuilds the whole view): the dialog says what is
+  // running and for how long, dims its results, and its buttons do not
+  // react until it is done.
+  let symBusyTimer = null;
+  function setSymmetryBusy(message) {{
+    const busy = Boolean(message);
+    state.symmetryBusy = busy;
+    const warnBox = document.getElementById("sym-warnings-box");
+    let line = document.getElementById("sym-busy-line");
+    if (!line && warnBox && warnBox.parentNode) {{
+      line = document.createElement("div");
+      line.id = "sym-busy-line";
+      line.style.cssText = "display:none;margin:6px 0;padding:6px 10px;border-radius:6px;font-size:0.7rem;" +
+        "border:1px solid rgba(148,163,184,0.48);background:rgba(51,65,85,0.42);color:#cbd5e1;";
+      warnBox.parentNode.insertBefore(line, warnBox);
+    }}
+    if (symBusyTimer) {{
+      clearInterval(symBusyTimer);
+      symBusyTimer = null;
+    }}
+    if (line) {{
+      line.style.display = busy ? "block" : "none";
+      if (busy) {{
+        const t0 = Date.now();
+        const show = () => {{
+          line.textContent = `⏳ ${{message}} (${{Math.round((Date.now() - t0) / 1000)}} s)`;
+        }};
+        show();
+        symBusyTimer = setInterval(show, 1000);
+      }}
+    }}
+    ["sym-ops-tbody", "sym-cands-tbody"].forEach(id => {{
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.style.opacity = busy ? "0.45" : "";
+      el.style.pointerEvents = busy ? "none" : "";
+      el.querySelectorAll("button").forEach(b => {{ b.disabled = busy; }});
+    }});
+    if (btnSymRun) btnSymRun.disabled = busy;
+    // The toolbar button stays clickable (it reopens the dialog, which then
+    // shows the progress) but is dimmed like the footer's MTZ badge.
+    [btnSymRun, btnDetectSymmetry].forEach(b => {{
+      if (!b) return;
+      b.style.opacity = busy ? "0.55" : "";
+      b.style.cursor = busy ? "progress" : "";
+    }});
+    if (chkSymSohncke) chkSymSohncke.disabled = busy;
+  }}
+
   async function runSymmetryDetection() {{
+    if (state.symmetryBusy) return;  // one at a time: a second request would only queue behind the first
+    const firstRun = !state.symmetryReport;
+    setSymmetryBusy(firstRun
+      ? "Running the symmetry test: reading the raw events and testing every lattice rotation; the first run can take up to a minute"
+      : "Running the symmetry test");
     if (btnSymRun) {{
-      btnSymRun.disabled = true;
       btnSymRun.textContent = "Testing…";
     }}
     try {{
@@ -36389,15 +36444,22 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         warnBox.innerHTML = `<span style="color:#f87171;">Symmetry detection error: ${{escTxt(err.message || String(err))}}</span>`;
       }}
     }} finally {{
+      setSymmetryBusy(null);
       if (btnSymRun) {{
-        btnSymRun.disabled = false;
         btnSymRun.textContent = "Run Symmetry Test";
       }}
     }}
   }}
 
-  async function applyDetectedSpaceGroup(sgName) {{
-    if (!sgName) return;
+  async function applyDetectedSpaceGroup(sgName, pressedBtn) {{
+    if (!sgName || state.symmetryBusy) return;
+    const pressedLabel = pressedBtn ? pressedBtn.textContent : null;
+    if (pressedBtn) pressedBtn.textContent = `Applying ${{sgName}}…`;
+    setSymmetryBusy(`Applying ${{sgName}}: stamping the files, re-exporting reflections.mtz and rebuilding the view`);
+    setStatusLine(
+      "[APPLYING SPACE GROUP]",
+      `Applying <strong>${{escTxt(sgName)}}</strong> — re-exporting reflections and rebuilding the view…`
+    );
     try {{
       const resp = await fetch("api/pipeline/apply_space_group", {{
         method: "POST",
@@ -36420,7 +36482,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       if (sgEl) sgEl.value = appliedSg;
       applyUnitCellSymmetryConstraints("inp", {{ preserveExplicitValues: true }});
       syncBlindModeUI();
-      if (modalSymmetry) modalSymmetry.style.display = "none";
       if (state.symmetryReport && typeof state.symmetryReport === "object") {{
         state.symmetryReport.current_space_group = appliedSg;
       }}
@@ -36435,6 +36496,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           }}
         }}
       }} catch (_re) {{}}
+      // the dialog stays, showing progress, until the view has been rebuilt
+      if (modalSymmetry) modalSymmetry.style.display = "none";
       setStatusLine(
         "[SPACE GROUP APPLIED]",
         `Selected space group <strong style="color:#34d399;">${{escTxt(appliedSg)}}</strong> — stamped HDF5 metadata${{doc.mtz_path ? " &amp; updated reflections.mtz" : ""}}. Ready for Careless Merge!`
@@ -36444,6 +36507,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         "[SPACE GROUP ERROR]",
         `<span style="color:#f87171;">${{escTxt(err.message || String(err))}}</span>`
       );
+    }} finally {{
+      if (pressedBtn && pressedLabel !== null) pressedBtn.textContent = pressedLabel;
+      setSymmetryBusy(null);
     }}
   }}
 
@@ -36453,6 +36519,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       inpSymDmin.value = Number(state.dMin).toFixed(2);
     }}
     modalSymmetry.style.display = "flex";
+    if (state.symmetryBusy) return;  // still running: the dialog shows its progress
     if (state.symmetryReport) {{
       renderSymmetryReportModal(state.symmetryReport);
       return;
