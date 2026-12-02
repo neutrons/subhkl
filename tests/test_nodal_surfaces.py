@@ -1,0 +1,4371 @@
+"""Tests for discrete Bragg spin-flip antinodes, 3D reciprocal lattice LOD, and Detector/3D peak sync."""
+
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import gemmi
+import numpy as np
+import pytest
+
+from subhkl.viz.nodal_surfaces import (
+    _compute_discrete_bragg_antinodes,
+    compute_nodal_surfaces_payload,
+    detect_mtz_f_and_phase_columns,
+    get_nodal_surfaces_js,
+    load_phased_structure_factor_field,
+    process_nodal_surfaces_api_request,
+)
+from subhkl.viz.rainbow_zones import (
+    apply_mtz_to_payload,
+    build_frame_only_response,
+    build_rainbow_zone_payload,
+    merge_frame_only_payload,
+    render_rainbow_html,
+)
+
+
+def _write_synthetic_phased_mtz(
+    path: Path,
+    *,
+    spacegroup_name: str,
+    cell_params: tuple[float, float, float, float, float, float],
+    atoms_frac_and_b: list[tuple[tuple[float, float, float], float]],
+    d_min: float = 2.0,
+    include_phases: bool = True,
+) -> tuple[np.ndarray, dict[tuple[int, int, int], complex]]:
+    """Write a crystallographic MTZ from exact atomic structure factors across the ASU."""
+    sg = gemmi.SpaceGroup(spacegroup_name)
+    uc = gemmi.UnitCell(*cell_params)
+    ops = list(sg.operations())
+
+    # Expand asymmetric-unit atoms by space-group operations into full unit cell
+    unit_cell_atoms: list[tuple[np.ndarray, float]] = []
+    for xyz, b_val in atoms_frac_and_b:
+        pos = np.asarray(xyz, dtype=np.float64)
+        for op in ops:
+            rot = np.asarray(op.rot, dtype=np.float64) / float(op.DEN)
+            tran = np.asarray(op.tran, dtype=np.float64) / float(op.DEN)
+            sym_pos = np.mod(rot @ pos + tran, 1.0)
+            unit_cell_atoms.append((sym_pos, float(b_val)))
+
+    # Enumerate reflections inside d >= d_min and reduce to reciprocal ASU
+    h_lim = int(np.floor(cell_params[0] / d_min)) + 1
+    k_lim = int(np.floor(cell_params[1] / d_min)) + 1
+    l_lim = int(np.floor(cell_params[2] / d_min)) + 1
+
+    asu = gemmi.ReciprocalAsu(sg)
+    full_f_calc: dict[tuple[int, int, int], complex] = {}
+    asu_rows: dict[tuple[int, int, int], tuple[float, float]] = {}
+
+    for h in range(-h_lim, h_lim + 1):
+        for k in range(-k_lim, k_lim + 1):
+            for l_idx in range(-l_lim, l_lim + 1):
+                if h == 0 and k == 0 and l_idx == 0:
+                    continue
+                d_val = uc.calculate_d([h, k, l_idx])
+                if d_val < d_min:
+                    continue
+                hvec = np.array([h, k, l_idx], dtype=np.float64)
+                f_val = 0.0j
+                for sym_pos, b_val in unit_cell_atoms:
+                    f_val += b_val * np.exp(2j * np.pi * float(np.dot(hvec, sym_pos)))
+                if sg.operations().is_systematically_absent([h, k, l_idx]):
+                    assert abs(f_val) < 1e-9
+                    continue
+                full_f_calc[(h, k, l_idx)] = f_val
+                if asu.is_in([h, k, l_idx]):
+                    amp = float(abs(f_val))
+                    phi_deg = float(np.rad2deg(np.angle(f_val)) % 360.0)
+                    asu_rows[(h, k, l_idx)] = (amp, phi_deg)
+
+    mtz = gemmi.Mtz(with_base=True)
+    mtz.spacegroup = sg
+    mtz.set_cell_for_all(uc)
+    mtz.add_column("F_calc", "F")
+    if include_phases:
+        mtz.add_column("PHIF_calc", "P")
+
+    rows = []
+    for (h, k, l_idx), (amp, phi_deg) in sorted(asu_rows.items()):
+        if include_phases:
+            rows.append([h, k, l_idx, amp, phi_deg])
+        else:
+            rows.append([h, k, l_idx, amp])
+    mtz.set_data(np.asarray(rows, dtype=np.float32))
+    mtz.write_to_file(str(path))
+
+    ub = np.diag([1.0 / cell_params[0], 1.0 / cell_params[1], 1.0 / cell_params[2]])
+    return ub, full_f_calc
+
+
+def test_screw_axis_phase_expansion_and_friedel_hermiticity(tmp_path: Path):
+    """4_1 screw-axis ASU phase expansion must match exact structure factors and satisfy F(-h) = conj(F(h))."""
+    mtz_path = tmp_path / "chiral_p41.mtz"
+    _, full_f = _write_synthetic_phased_mtz(
+        mtz_path,
+        spacegroup_name="P 41",
+        cell_params=(10.0, 10.0, 12.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[
+            ((0.17, 0.31, 0.09), 6.6),
+            ((0.41, 0.12, 0.28), -3.74),
+        ],
+        d_min=2.4,
+    )
+
+    f_col, phi_col = detect_mtz_f_and_phase_columns(gemmi.read_mtz_file(str(mtz_path)))
+    assert f_col is not None and f_col.label == "F_calc"
+    assert phi_col is not None and phi_col.label == "PHIF_calc"
+
+    field = load_phased_structure_factor_field(str(mtz_path))
+    assert field["has_phases"] is True
+    q75 = float(field["q75_f"])
+    assert q75 > 0.0
+
+    # Check non-ASU screw-related reflections at discrete integer lattice nodes
+    f_int = field["F_int"]
+    occ_int = field["occ_int"]
+    hm, km, lm = field["hmax"]
+    checked = 0
+    for h in range(-2, 3):
+        for k in range(-2, 3):
+            for l_idx in range(-2, 3):
+                if (h, k, l_idx) in full_f:
+                    assert occ_int[h + hm, k + km, l_idx + lm]
+                    got = f_int[h + hm, k + km, l_idx + lm]
+                    expected = full_f[(h, k, l_idx)] / q75
+                    assert np.isclose(got, expected, atol=2e-3, rtol=2e-4)
+                    # Discrete Friedel Hermiticity: F(-h, -k, -l) == conj(F(h, k, l))
+                    got_friedel = f_int[-h + hm, -k + km, -l_idx + lm]
+                    assert np.isclose(got_friedel, np.conj(got), atol=1e-6, rtol=1e-6)
+                    checked += 1
+    assert checked >= 20
+
+
+def test_discrete_peak_only_payload_omits_surfaces_vortices_and_roi(tmp_path: Path):
+    """Payload evaluates spin-flip antinodes strictly at discrete Bragg peaks with no Re=0/Im=0 meshes, vortices, or ROI."""
+    acentric_mtz = tmp_path / "acentric_p212121.mtz"
+    ub, _ = _write_synthetic_phased_mtz(
+        acentric_mtz,
+        spacegroup_name="P 21 21 21",
+        cell_params=(9.0, 10.5, 11.5, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[
+            ((0.13, 0.27, 0.19), 5.8),
+            ((0.36, 0.09, 0.43), -3.74),
+        ],
+        d_min=2.3,
+    )
+
+    nodal = compute_nodal_surfaces_payload(
+        mtz_path=str(acentric_mtz),
+        ub_matrix=ub,
+        d_min=2.3,
+    )
+    assert nodal["has_phases"] is True
+    assert nodal["is_real_only"] is False
+    assert nodal["bragg_antinodes_count"] > 20
+    assert nodal["bragg_antinodes_metric_label"] == "Re(F)"
+    for removed_key in (
+        "re_surface",
+        "im_surface",
+        "re_brick",
+        "vortices",
+        "roi_vortices",
+        "roi",
+        "brick",
+    ):
+        assert removed_key not in nodal
+
+    # Centric P -1 crystal has phases strictly in {0, 180} deg -> is_real_only == True
+    centric_mtz = tmp_path / "centric_pbar1.mtz"
+    ub_c, _ = _write_synthetic_phased_mtz(
+        centric_mtz,
+        spacegroup_name="P -1",
+        cell_params=(9.0, 10.0, 11.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[
+            ((0.21, 0.34, 0.15), 6.0),
+            ((0.42, 0.11, 0.37), -3.74),
+        ],
+        d_min=2.4,
+    )
+    nodal_c = compute_nodal_surfaces_payload(
+        mtz_path=str(centric_mtz),
+        ub_matrix=ub_c,
+        d_min=2.4,
+    )
+    assert nodal_c["has_phases"] is True
+    assert nodal_c["is_real_only"] is True
+    assert nodal_c["bragg_antinodes_count"] > 10
+
+    pl = build_rainbow_zone_payload()
+    pl["nodal_data"] = nodal
+    html = render_rainbow_html(pl)
+    assert 'id="btn-nodal-re"' not in html
+    assert 'id="btn-nodal-im"' not in html
+    assert 'id="btn-nodal-vortices"' not in html
+    assert "nodal-re-pill" not in html
+    assert "nodal-im-pill" not in html
+    assert "nodal-vortex-pill" not in html
+    assert 'id="btn-nodal-peaks"' in html
+    assert 'id="btn-nodal-antinodes"' in html
+    assert 'id="btn-nodal-reset"' in html
+
+
+def test_heterodyne_reference_mtz_protonation_interference(tmp_path: Path):
+    """Heterodyne F0* * (s*F - F0) isolates single-site protonation shift and switches cleanly via API helper."""
+    f0_mtz = tmp_path / "host_f0.mtz"
+    f_dnp_mtz = tmp_path / "protonated_f.mtz"
+
+    # Reference host F0 at origin -> F0(h) is positive real everywhere!
+    # Adding a proton site at r_H = (0.25, 0.0, 0.0) gives Delta F(h) = b_H * exp(2pi i * 0.25 * h),
+    # so Re(F0* * Delta F) = 0 occurs on planes cos(0.5 * pi * h) = 0 -> h = +/-1, +/-3!
+    host_atoms = [((0.0, 0.0, 0.0), 10.0), ((0.12, 0.31, 0.19), 2.5)]
+    prot_atoms = [*host_atoms, ((0.25, 0.0, 0.0), 3.5)]
+
+    ub, _ = _write_synthetic_phased_mtz(
+        f0_mtz,
+        spacegroup_name="P 1",
+        cell_params=(10.0, 10.0, 10.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=host_atoms,
+        d_min=2.5,
+    )
+    _write_synthetic_phased_mtz(
+        f_dnp_mtz,
+        spacegroup_name="P 1",
+        cell_params=(10.0, 10.0, 10.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=prot_atoms,
+        d_min=2.5,
+    )
+
+    payload = {"ub_matrix": ub.tolist(), "d_min": 2.5}
+    res_doc, status, next_ref, next_het = process_nodal_surfaces_api_request(
+        {
+            "ref_mtz_path": str(f0_mtz),
+            "heterodyne_mode": "delta",
+            "roi_radius_mult": 2.4,
+        },
+        mtz_path=str(f_dnp_mtz),
+        ref_mtz_path=None,
+        heterodyne_mode="delta",
+        payload=payload,
+    )
+    assert status == 200
+    assert res_doc["ok"] is True
+    assert next_ref == str(f0_mtz)
+    assert next_het == "delta"
+    nd = res_doc["nodal_data"]
+    assert nd["heterodyne_active"] is True
+    assert nd["formula_label"] == "F₀*·(F − F₀)"
+    assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
+    assert nd["bragg_antinodes_count"] > 10
+
+    # Switch to F0* * F product mode
+    res_prod, status_p, _, next_het_p = process_nodal_surfaces_api_request(
+        {"heterodyne_mode": "product"},
+        mtz_path=str(f_dnp_mtz),
+        ref_mtz_path=next_ref,
+        heterodyne_mode=next_het,
+        payload=payload,
+    )
+    assert status_p == 200
+    assert next_het_p == "product"
+    assert res_prod["nodal_data"]["formula_label"] == "F₀*·F"
+    assert res_prod["nodal_data"]["bragg_antinodes_metric_label"] == "Re(F₀*·F)"
+
+    # Clear reference F0 back to single-field F(G)
+    res_clr, status_c, cleared_ref, _ = process_nodal_surfaces_api_request(
+        {"clear_ref_mtz": True, "heterodyne_mode": "single"},
+        mtz_path=str(f_dnp_mtz),
+        ref_mtz_path=next_ref,
+        heterodyne_mode=next_het_p,
+        payload=payload,
+    )
+    assert status_c == 200
+    assert cleared_ref is None
+    assert res_clr["nodal_data"]["heterodyne_active"] is False
+    assert res_clr["nodal_data"]["formula_label"] == "F(G)"
+    assert res_clr["nodal_data"]["bragg_antinodes_metric_label"] == "Re(F)"
+
+
+def test_apply_mtz_frame_preservation_and_js_controller_projections(tmp_path: Path):
+    """apply_mtz_to_payload attaches nodal_data, preserves it across frame switches, and renders in JS."""
+    mtz_path = tmp_path / "sim_phased.mtz"
+    ub, _ = _write_synthetic_phased_mtz(
+        mtz_path,
+        spacegroup_name="P 21 21 21",
+        cell_params=(10.0, 12.0, 15.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[
+            ((0.15, 0.25, 0.11), 6.2),
+            ((0.38, 0.14, 0.33), -3.74),
+        ],
+        d_min=2.6,
+    )
+
+    base_payload = build_rainbow_zone_payload()
+    base_payload["ub_matrix"] = ub.tolist()
+    base_payload["u_matrix"] = np.eye(3).tolist()
+    base_payload["b_matrix"] = ub.tolist()
+    base_payload["cell"] = [10.0, 12.0, 15.0, 90.0, 90.0, 90.0]
+    base_payload["space_group"] = "P 21 21 21"
+    base_payload["d_min"] = 2.6
+    enriched = apply_mtz_to_payload(
+        base_payload, str(mtz_path), {"name": "sim_phased.mtz"}
+    )
+    assert enriched["mtz_has_phases"] is True
+    assert enriched["mtz_phi_column"] == "PHIF_calc"
+    assert isinstance(enriched.get("nodal_data"), dict)
+    assert enriched["nodal_data"]["has_phases"] is True
+
+    # Frame-only response omits heavy nodal_data on wire while merge_frame_only_payload preserves it
+    slim = build_frame_only_response(enriched)
+    assert "nodal_data" not in slim
+    merged = merge_frame_only_payload(enriched, slim)
+    assert merged.get("nodal_data") is enriched["nodal_data"]
+    assert merged.get("mtz_has_phases") is True
+
+    html = render_rainbow_html(enriched)
+    assert 'id="btn-view-recip3d"' in html
+    assert 'id="stereo-nodal-bar"' in html
+    assert 'id="mtz-status-badge"' in html
+    assert "Unit Cell..." in html
+    assert 'id="sel-nodal-roi"' not in html
+    assert 'id="slider-nodal-roi"' not in html
+    assert 'id="btn-nodal-peaks"' in html
+    assert 'id="btn-nodal-reset"' in html
+    assert 'class="nodal-reset-icon-btn"' in html
+    assert ">Reset 3D<" not in html
+    assert "createNodalSurfacesController" in html
+
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+
+    from subhkl.viz.nodal_surfaces import get_nodal_surfaces_js
+
+    nd_json = json.dumps(enriched["nodal_data"])
+    ub_json = json.dumps(enriched["ub_matrix"])
+    js_driver = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    let fetchCount = 0;
+    global.fetch = async () => {{
+      fetchCount++;
+      return {{
+        ok: true,
+        json: async () => ({{ ok: true, nodal_data: {nd_json} }}),
+      }};
+    }};
+    let strokeCalls = 0;
+    let fillCalls = 0;
+    const mockCtx = {{
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
+      fillRect() {{}}, strokeRect() {{}}, roundRect() {{}}, clip() {{}}, setLineDash() {{}},
+      fillText() {{}}, drawImage() {{}},
+      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
+      stroke() {{ strokeCalls++; }},
+      fill() {{ fillCalls++; }},
+      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+    }};
+    const mockCanvas = {{
+      width: 400, height: 400,
+      getBoundingClientRect: () => ({{ width: 400, height: 400 }}),
+      getContext: () => mockCtx,
+    }};
+    const state = {{
+      showStereo: true,
+      stereoViewMode: "recip3d",
+      wulffYawDeg: 20, wulffPitchDeg: -15, wulffZoom: 1.0, wulffExpanded: true,
+      wulffScope: "1_frame", wulffColorMode: "mtz_fcalc",
+      showWulffFriedel: true, showNodalPoints: true, showZoneArcs: true,
+      showAntinodes: true, antinodePercentile: 0.50,
+      selectedPeakObj: {{ id: 1, hkl: [1, 0, 0] }},
+      selectedZoneId: 0,
+      dMin: 1.5, lamMin: 0.8, lamMax: 8.0, activeZones: new Set([0]),
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: {nd_json},
+      state,
+      mat3Mul: (A, B) => A.map((r, i) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[10,0,0],[0,12,0],[0,0,15]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => {ub_json},
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [{{ bank: 1 }}],
+      projectRayToDetectorWithGap: (kf) => ({{ onPanel: true, det_x: Math.atan2(kf[0], kf[2]) * 57.2958, det_y: kf[1], det_el: Math.asin(kf[1]) * 57.2958, bank: 1 }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: (az, y) => [200 + az, 200 - y * 100],
+      projectToWulff: (g, cx, cy, R) => {{
+        const n = Math.hypot(g[0], g[1], g[2]) || 1;
+        return [cx + R * (g[0]/n), cy - R * (g[1]/n), g[2] >= 0 ? 1 : -1, g[2]/n, 1.0];
+      }},
+      getColorCrossover: () => 0.5,
+      getActiveZoneObjects: () => [{{ zone_id: 0, uvw: [1, 0, 0], label: "[100]", rainbow_color: "#38bdf8" }}],
+      getWulffVisiblePool: () => ({{ visiblePeaks: [{{ id: 1, hkl: [1, 1, 1], d_spacing: 5.0 }}] }}),
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+    (async () => {{
+      ctrl.render3DReciprocalView(mockCanvas, true);
+      const strokesAfter3D = strokeCalls;
+      const fillsAfter3D = fillCalls;
+
+      // Peak focus & 3D panning must NEVER hit fetch()!
+      ctrl.focusOnPeak({{ id: 1, hkl: [1, 0, 0] }});
+      const focusedCenter = ctrl.getCameraCenterG();
+      ctrl.panByScreenDelta(18, -12);
+      const panCenter2Arg = ctrl.getCameraCenterG();
+      ctrl.panByScreenDelta(24, 15, 400, 400);
+      const panCenter4Arg = ctrl.getCameraCenterG();
+      const panFinite = focusedCenter.every(Number.isFinite) && panCenter2Arg.every(Number.isFinite) && panCenter4Arg.every(Number.isFinite);
+      state.recip3dZoom = 3.4;
+      ctrl.resetPanToOrigin();
+      const zoomAfterOriginReset = state.recip3dZoom;
+      const centerAfterOriginReset = ctrl.getCameraCenterG();
+      ctrl.resetView3D();
+      const zoomAfterFullReset = state.recip3dZoom;
+      const fetchesDuringFocusAndPan = fetchCount;
+
+      // Simulate heterodyne active state and instant clearRefMtz() restoration
+      const hetClone = JSON.parse(JSON.stringify({nd_json}));
+      hetClone.heterodyne_active = true;
+      hetClone.heterodyne_mode = "delta";
+      hetClone.ref_name = "heavy_ref.mtz";
+      hetClone.ref_has_phases = true;
+      hetClone.formula_label = "F₀*·(F − F₀)";
+      ctrl.setNodalData(hetClone);
+      const cleared = await ctrl.clearRefMtz();
+      console.log(JSON.stringify({{
+        strokesAfter3D,
+        fillsAfter3D,
+        fetchesDuringFocusAndPan,
+        panFinite,
+        focusedCenter,
+        centerAfterOriginReset,
+        zoomAfterOriginReset,
+        zoomAfterFullReset,
+        clearedActive: Boolean(cleared && cleared.heterodyne_active),
+        clearedFormula: cleared ? cleared.formula_label : "",
+      }}));
+    }})();
+    """
+    js_file = tmp_path / "run_ctrl.js"
+    js_file.write_text(js_driver, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_file)], capture_output=True, text=True, check=True
+    )
+    counts = json.loads(proc.stdout.strip())
+    assert counts["fillsAfter3D"] >= 4
+    assert counts["strokesAfter3D"] > 5
+    assert counts["fetchesDuringFocusAndPan"] == 0
+    assert counts["panFinite"] is True
+    assert np.allclose(counts["focusedCenter"], [0.1, 0.0, 0.0], atol=1e-6)
+    assert np.allclose(counts["centerAfterOriginReset"], [0.0, 0.0, 0.0], atol=1e-6)
+    assert counts["zoomAfterOriginReset"] == 3.4
+    assert counts["zoomAfterFullReset"] == 1.0
+    assert counts["clearedActive"] is False
+    assert counts["clearedFormula"] == "F(G)"
+
+
+def test_heterodyne_physical_scale_cancellation_and_onlyh_auto_mode(tmp_path: Path):
+    """Physical scale preservation cancels F_heavy exactly when q75_all != q75_heavy, and *onlyH* defaults to product."""
+    from subhkl.viz.nodal_surfaces import infer_default_heterodyne_mode
+
+    assert infer_default_heterodyne_mode("5VNQ_onlyH_2.18.mtz") == "product"
+    assert infer_default_heterodyne_mode("polarized_substructure.mtz") == "product"
+    assert (
+        infer_default_heterodyne_mode(
+            "polarized_substructure.mtz",
+            primary_field={"q75_f": 6.0},
+            ref_field={"q75_f": 95.0},
+        )
+        == "product"
+    )
+    assert (
+        infer_default_heterodyne_mode(
+            "5vnq_all.mtz",
+            primary_field={"q75_f": 100.0},
+            ref_field={"q75_f": 92.0},
+        )
+        == "delta"
+    )
+
+    heavy_mtz = tmp_path / "5vnq_heavy.mtz"
+    all_mtz = tmp_path / "5vnq_all.mtz"
+    onlyh_mtz = tmp_path / "5VNQ_onlyH_2.18.mtz"
+
+    # Multi-atom heavy substructure + large protonation perturbation so q75(F_all) != q75(F_heavy)
+    heavy_atoms = [
+        ((0.0, 0.0, 0.0), 14.0),
+        ((0.19, 0.37, 0.11), 9.0),
+        ((0.41, 0.13, 0.29), 8.5),
+    ]
+    h_site = [((0.25, 0.0, 0.0), -18.0)]
+    ub, _ = _write_synthetic_phased_mtz(
+        heavy_mtz,
+        spacegroup_name="P 1",
+        cell_params=(10.0, 10.0, 10.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=heavy_atoms,
+        d_min=2.5,
+    )
+    _write_synthetic_phased_mtz(
+        all_mtz,
+        spacegroup_name="P 1",
+        cell_params=(10.0, 10.0, 10.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[*heavy_atoms, *h_site],
+        d_min=2.5,
+    )
+    _write_synthetic_phased_mtz(
+        onlyh_mtz,
+        spacegroup_name="P 1",
+        cell_params=(10.0, 10.0, 10.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[((0.25, 0.0, 0.0), 3.8)],
+        d_min=2.5,
+    )
+
+    f_heavy = load_phased_structure_factor_field(str(heavy_mtz))
+    f_all = load_phased_structure_factor_field(str(all_mtz))
+    assert not np.isclose(f_heavy["q75_f"], f_all["q75_f"], rtol=0.05)
+
+    # F_heavy* * (F_all - F_heavy) has exact opposite sign to F_heavy* * F_onlyH (with b_H = -18 vs +3.8),
+    # so discrete Bragg antinode reflection ranking order is identical while signs flip!
+    nd_delta = compute_nodal_surfaces_payload(
+        mtz_path=str(all_mtz),
+        ub_matrix=ub,
+        d_min=2.5,
+        ref_mtz_path=str(heavy_mtz),
+        heterodyne_mode="auto",
+    )
+    nd_prod = compute_nodal_surfaces_payload(
+        mtz_path=str(onlyh_mtz),
+        ub_matrix=ub,
+        d_min=2.5,
+        ref_mtz_path=str(heavy_mtz),
+        heterodyne_mode="auto",
+    )
+    assert nd_delta["heterodyne_mode"] == "delta"
+    assert nd_prod["heterodyne_mode"] == "product"
+    assert nd_delta["bragg_antinodes_count"] == nd_prod["bragg_antinodes_count"]
+    rows_d = np.frombuffer(
+        base64.b64decode(nd_delta["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    rows_p = np.frombuffer(
+        base64.b64decode(nd_prod["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    # Every ranked reflection has opposite sign between b_H = -18.0 (delta) and b_H = +3.8 (product)
+    map_d = {(int(r[0]), int(r[1]), int(r[2])): float(r[3]) for r in rows_d}
+    map_p = {(int(r[0]), int(r[1]), int(r[2])): float(r[3]) for r in rows_p}
+    assert set(map_d.keys()) == set(map_p.keys())
+    for hk, vd in list(map_d.items())[:25]:
+        if abs(vd) > 1e-2:
+            assert vd * map_p[hk] < 0.0
+
+    # Same-file guard falls back cleanly instead of producing a degenerate 0 field
+    nd_same = compute_nodal_surfaces_payload(
+        mtz_path=str(heavy_mtz),
+        ub_matrix=ub,
+        d_min=2.5,
+        ref_mtz_path=str(heavy_mtz),
+        heterodyne_mode="delta",
+    )
+    assert nd_same["heterodyne_active"] is False
+    assert nd_same["bragg_antinodes_count"] > 10
+
+
+def test_single_proton_his31_delta_auto_mode_and_pure_diff_mode(tmp_path: Path):
+    """'HIS31_delta' residue filenames must default to 'delta' (not 'product'), and 'diff' isolates pure F - F0."""
+    from subhkl.viz.nodal_surfaces import infer_default_heterodyne_mode
+
+    assert (
+        infer_default_heterodyne_mode(
+            "5vnq_no_HIS31_delta.mtz",
+            primary_field={"q75_f": 98.5},
+            ref_field={"q75_f": 100.0},
+        )
+        == "delta"
+    )
+    assert infer_default_heterodyne_mode("unmatched_scale_map.mtz") == "product"
+
+    full_mtz = tmp_path / "5vnq.mtz"
+    no_his_delta_mtz = tmp_path / "5vnq_no_HIS31_delta.mtz"
+
+    # Large multi-atom macromolecular host + tiny single-proton perturbation (~1.2% of |F0|)
+    host_atoms = [
+        ((0.11, 0.23, 0.07), 95.0),
+        ((0.42, 0.17, 0.31), 88.0),
+        ((0.29, 0.61, 0.44), 76.0),
+        ((0.67, 0.38, 0.19), 82.0),
+    ]
+    his_proton = [((0.25, 0.0, 0.0), -3.74)]
+    ub, _ = _write_synthetic_phased_mtz(
+        full_mtz,
+        spacegroup_name="P 1",
+        cell_params=(12.0, 12.0, 12.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[*host_atoms, *his_proton],
+        d_min=2.5,
+    )
+    _write_synthetic_phased_mtz(
+        no_his_delta_mtz,
+        spacegroup_name="P 1",
+        cell_params=(12.0, 12.0, 12.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=host_atoms,
+        d_min=2.5,
+    )
+
+    payload = {"ub_matrix": ub.tolist(), "d_min": 2.5}
+    res_auto, code_a, next_ref, next_het = process_nodal_surfaces_api_request(
+        {"ref_mtz_path": str(full_mtz), "heterodyne_mode": "auto"},
+        mtz_path=str(no_his_delta_mtz),
+        ref_mtz_path=None,
+        heterodyne_mode="delta",
+        payload=payload,
+    )
+    assert code_a == 200
+    assert next_het == "delta"
+    nd_auto = res_auto["nodal_data"]
+    assert nd_auto["heterodyne_mode"] == "delta"
+    assert nd_auto["formula_label"] == "F₀*·(F − F₀)"
+    assert nd_auto["bragg_antinodes_count"] > 20
+
+    # Switch to pure complex difference mode ΔF = F - F0 (strips out F0* phase winding)
+    res_diff, code_d, _, next_het_d = process_nodal_surfaces_api_request(
+        {"heterodyne_mode": "diff"},
+        mtz_path=str(no_his_delta_mtz),
+        ref_mtz_path=next_ref,
+        heterodyne_mode=next_het,
+        payload=payload,
+    )
+    assert code_d == 200
+    assert next_het_d == "diff"
+    nd_diff = res_diff["nodal_data"]
+    assert nd_diff["heterodyne_mode"] == "diff"
+    assert nd_diff["formula_label"] == "ΔF = F − F₀"
+    assert nd_diff["bragg_antinodes_metric_label"] == "Re(ΔF)"
+    assert nd_diff["bragg_antinodes_count"] > 10
+
+    # Verify rendered UI includes ΔF = F−F₀ option and syncNodalUI does not clobber state.heterodyneMode
+    base_payload = build_rainbow_zone_payload()
+    base_payload["nodal_data"] = nd_auto
+    html = render_rainbow_html(base_payload)
+    assert '<option value="diff">ΔF = F−F₀</option>' in html
+    assert "const chosenMode = selHetMode.value ||" in html
+    assert "nodalCtrl.applyCachedHeterodyneMode(chosenMode)" in html
+
+
+def test_multirun_sample_peaks_preserved_across_frame_switches(
+    tmp_path: Path,
+):
+    """Frame-only switches must keep all runs in sample_peaks when updating MTZ overlays."""
+    f_a = tmp_path / "no_delta.mtz"
+    base_atoms = [((0.10, 0.20, 0.30), 25.0)]
+    ub, _ = _write_synthetic_phased_mtz(
+        f_a,
+        spacegroup_name="P 1",
+        cell_params=(14.0, 14.0, 18.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[
+            *base_atoms,
+            ((0.21, 0.14, 0.08), -3.74),
+            ((0.44, 0.33, 0.19), 2.1),
+        ],
+        d_min=2.0,
+    )
+
+    # Verify merge_frame_only_payload -> apply_mtz_to_payload(..., update_sample_peaks=False) preserves multi-run sample_peaks
+    pk_r0 = {
+        "id": 1,
+        "hkl": [2, 0, 2],
+        "run_index": 0,
+        "bank": 94,
+        "wavelength": 3.5,
+        "d_spacing": 3.1,
+    }
+    pk_r3 = {
+        "id": 2,
+        "hkl": [2, 0, -2],
+        "run_index": 3,
+        "bank": 87,
+        "wavelength": 3.6,
+        "d_spacing": 3.1,
+    }
+    prev_pl = build_rainbow_zone_payload()
+    prev_pl.update(
+        {
+            "ub_matrix": ub.tolist(),
+            "u_matrix": np.eye(3).tolist(),
+            "b_matrix": ub.tolist(),
+            "cell": [14.0, 14.0, 18.0, 90.0, 90.0, 90.0],
+            "space_group": "P 1",
+            "d_min": 2.0,
+            "predicted_peaks": [pk_r0],
+            "predicted_sample_peaks": [pk_r0, pk_r3],
+            "sample_peaks": [pk_r0, pk_r3],
+        }
+    )
+    prev_pl = apply_mtz_to_payload(prev_pl, str(f_a), compute_nodal=False)
+    frame3_pl = build_rainbow_zone_payload()
+    frame3_pl.update(
+        {
+            "ub_matrix": ub.tolist(),
+            "u_matrix": np.eye(3).tolist(),
+            "b_matrix": ub.tolist(),
+            "cell": [14.0, 14.0, 18.0, 90.0, 90.0, 90.0],
+            "space_group": "P 1",
+            "d_min": 2.0,
+            "frame_index": 3,
+            "predicted_peaks": [pk_r3],
+            "predicted_sample_peaks": [],
+            "sample_peaks": [],
+        }
+    )
+    merged_pl = merge_frame_only_payload(prev_pl, frame3_pl)
+    updated_pl = apply_mtz_to_payload(
+        merged_pl,
+        str(f_a),
+        select_mtz_color=False,
+        compute_nodal=False,
+        update_sample_peaks=False,
+    )
+    runs_present = {int(p["run_index"]) for p in updated_pl["sample_peaks"]}
+    assert runs_present == {0, 3}
+
+
+def test_signed_dnp_intensity_ref_contrast_and_fullrange_3d_refresh(tmp_path: Path):
+    """Signed DNP intensity .mtz files support Ref F0 ΔI(F−F0) contrast, decouple from Careless |F_obs|^2, and trigger 3D redraws."""
+    import gemmi
+
+    dnp_a = tmp_path / "dnp_delta.mtz"
+    dnp_b = tmp_path / "dnp_epsilon.mtz"
+
+    hkls = np.array(
+        [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]],
+        dtype=np.int32,
+    )
+    # Signed spin-contrast intensities: huge shared background + localized difference on (1, 1, 0)
+    i_a = np.array([450.0, -520.0, 180.0, 960.0, -880.0, 60.0], dtype=np.float32)
+    i_b = np.array([450.0, -520.0, 180.0, 810.0, -880.0, 60.0], dtype=np.float32)
+    sig_i = np.full_like(i_a, 10.0)
+
+    for path, ivals in ((dnp_a, i_a), (dnp_b, i_b)):
+        mtz = gemmi.Mtz(with_base=True)
+        mtz.spacegroup = gemmi.find_spacegroup_by_name("P 1")
+        mtz.set_cell_for_all(gemmi.UnitCell(10.0, 10.0, 10.0, 90.0, 90.0, 90.0))
+        mtz.add_column("I", "J")
+        mtz.add_column("SIGI", "Q")
+        data = np.column_stack([hkls.astype(np.float32), ivals, sig_i])
+        mtz.set_data(data)
+        mtz.write_to_file(str(path))
+
+    ub = np.diag([0.1, 0.1, 0.1])
+    base_payload = build_rainbow_zone_payload()
+    base_payload["ub_matrix"] = ub.tolist()
+    base_payload["u_matrix"] = np.eye(3).tolist()
+    base_payload["b_matrix"] = ub.tolist()
+    base_payload["cell"] = [10.0, 10.0, 10.0, 90.0, 90.0, 90.0]
+    base_payload["space_group"] = "P 1"
+    base_payload["d_min"] = 2.0
+    # Inject positive Careless merged_i to ensure signed DNP .mtz does NOT lock to positive |F_obs|^2
+    for pk in base_payload.get("predicted_peaks", [])[:6]:
+        pk["merged_i"] = 12.5
+
+    enriched = apply_mtz_to_payload(base_payload, str(dnp_a), {"name": "dnp_delta.mtz"})
+    assert enriched["mtz_has_phases"] is False
+    assert enriched["mtz_is_signed_i"] is True
+    assert enriched["mtz_scale_basis"] == "unit_wilson_rms"
+
+    # Load dnp_epsilon.mtz as Ref F0 on intensity-only primary MTZ via API
+    res_doc, status, next_ref, next_het = process_nodal_surfaces_api_request(
+        {"ref_mtz_path": str(dnp_b)},
+        mtz_path=str(dnp_a),
+        ref_mtz_path=None,
+        heterodyne_mode="delta",
+        payload=enriched,
+    )
+    assert status == 200 and res_doc["ok"] is True
+    assert res_doc["nodal_data"] is None or res_doc["nodal_data"]["has_phases"] is False
+    assert res_doc["ref_mtz_overlay_name"] == "dnp_epsilon.mtz"
+    ref_lu = res_doc["ref_mtz_i_asu_lookup"]
+    f_lu = enriched["mtz_f_asu_lookup"]
+    s_i = float(enriched["mtz_global_i_scale"])
+    # Unchanged background reflection (1,0,0) cancels identically; responsive (1,1,0) preserves exact ΔI/S
+    assert abs(f_lu["1,0,0"][3] - ref_lu["1,0,0"][1]) == 0.0
+    assert np.isclose(
+        f_lu["1,1,0"][3] - ref_lu["1,1,0"][1], (960.0 - 810.0) / s_i, atol=2e-4
+    )
+
+    # Frame-only roundtrip preserves signed flag & Ref F0 lookup
+    slim = build_frame_only_response(enriched)
+    assert "ref_mtz_i_asu_lookup" not in slim
+    merged = merge_frame_only_payload(enriched, slim)
+    assert merged["mtz_is_signed_i"] is True
+    assert merged["ref_mtz_i_asu_lookup"] == ref_lu
+
+    # Clear Ref F0 cleanly on intensity-only MTZ
+    res_clr, status_clr, clr_ref, _ = process_nodal_surfaces_api_request(
+        {"clear_ref_mtz": True},
+        mtz_path=str(dnp_a),
+        ref_mtz_path=next_ref,
+        heterodyne_mode=next_het,
+        payload=enriched,
+    )
+    assert status_clr == 200 and res_clr["ok"] is True and clr_ref is None
+    assert enriched["ref_mtz_i_asu_lookup"] is None
+
+    html = render_rainbow_html(enriched)
+    assert '<option value="mtz_delta_i">Color: ΔI (F−F₀)</option>' in html
+    assert 'id="btn-colorscale-fullrange"' not in html
+    assert "has-out-wings" not in html
+    assert "badge-colorscale-oor" not in html
+    assert "repeating-linear-gradient(-45deg" not in html
+    assert (
+        'id="slider-color-emphasis" min="0.00" max="1.00" step="0.01" value="0.50"'
+        in html
+    )
+
+    if shutil.which("node") is None:
+        return
+
+    import re
+
+    from subhkl.viz.nodal_surfaces import get_nodal_surfaces_js
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html)[-1]
+    fn_names = [
+        "getColorCrossover",
+        "applyCrossoverCurve",
+        "isQuantileSnrColorMode",
+        "computeQuantileScaleBounds",
+        "isigiToColor",
+        "buildColorscaleGradientSpec",
+    ]
+    extracted_fns = []
+    for fn_name in fn_names:
+        m = re.search(rf"\bfunction\s+{fn_name}\s*\(", inline_js)
+        assert m is not None, f"Missing JS function {fn_name}"
+        start = m.start()
+        depth = 0
+        in_str = None
+        esc = False
+        idx = m.end() - 1
+        while idx < len(inline_js):
+            ch = inline_js[idx]
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif in_str:
+                if ch == in_str:
+                    in_str = None
+            elif ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    extracted_fns.append(inline_js[start : idx + 1])
+                    break
+            idx += 1
+
+    js_driver = f"""
+    const DEFAULT_COLOR_CROSSOVER = 0.38;
+    const DEFAULT_COLOR_PERCENTILE = 0.50;
+    const ORBIT_PALETTE = ["#ff38b4", "#00e5ff"];
+    {get_nodal_surfaces_js()}
+    let fillCalls = 0;
+    const mockCtx = {{
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
+      fillRect() {{}}, strokeRect() {{}}, roundRect() {{}}, clip() {{}}, setLineDash() {{}},
+      fillText() {{}}, drawImage() {{}},
+      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
+      stroke() {{}},
+      fill() {{ fillCalls++; }},
+      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+    }};
+    const mockCanvas = {{
+      width: 320, height: 320,
+      getBoundingClientRect: () => ({{ width: 320, height: 320 }}),
+      getContext: () => mockCtx,
+    }};
+    let overlaySig = "dnp_delta.mtz||6|1";
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      wulffYawDeg: 0, wulffPitchDeg: 0, wulffZoom: 1.0, wulffExpanded: false,
+      wulffScope: "all_runs", wulffColorMode: "mtz_delta_i",
+      colorPercentile: 0.50, colorCrossover: 0.38,
+      showWulffFriedel: true, showNodalPoints: false, showZoneArcs: false,
+      showNodalSurfacesRe: false, showNodalSurfacesIm: false, showPhaseVortices: false,
+      dMin: 2.0, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
+    }};
+    // Synthetic signed DNP distribution: 201 distinct bulk reflections in [-0.24, +0.24],
+    // high-percentile responsive peaks +0.85, +1.18, extreme +746000.0, and negative -0.92, -1.45
+    const dist = [];
+    for (let k = 0; k <= 200; k++) dist.push((k - 100) * 0.0024);
+    dist.push(0.85, 1.18, 746000.0, -0.92, -1.45);
+    let b = null;
+    function getPeakDataAvailability() {{
+      return {{ isSignedMtz: true, mtzDeltaIBounds: b }};
+    }}
+    function residualToColor() {{ return "rgba(0,0,0,1)"; }}
+    function scaleToColor() {{ return "rgba(0,0,0,1)"; }}
+    function hexToRgba() {{ return "rgba(0,0,0,1)"; }}
+    function wavelengthToColor() {{ return "rgba(0,0,0,1)"; }}
+    {"\n".join(extracted_fns)}
+    b = computeQuantileScaleBounds(dist, -1, 0, 1);
+
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: null,
+      state,
+      mat3Mul: (A, B) => A,
+      mat3Inv: () => [[10,0,0],[0,10,0],[0,0,10]],
+      mat3Vec: (M, v) => [M[0][0]*v[0], M[1][1]*v[1], M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => [[0.1,0,0],[0,0.1,0],[0,0,0.1]],
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [],
+      projectRayToDetectorWithGap: () => ({{ onPanel: false }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: () => [0, 0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover,
+      getMtzOverlaySig: () => overlaySig,
+      getActiveZoneObjects: () => [],
+      getWulffVisiblePool: () => ({{ visiblePeaks: [{{ id: 1, hkl: [1, 1, 0], d_spacing: 7.0 }}] }}),
+      getWulffPeakColor: () => "#ff5500",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+    ctrl.render3DReciprocalView(mockCanvas, false);
+    const f1 = fillCalls;
+    ctrl.render3DReciprocalView(mockCanvas, false);
+    const fCached = fillCalls;
+    overlaySig = "dnp_epsilon.mtz||6|1";
+    ctrl.render3DReciprocalView(mockCanvas, false);
+    const fAfterMtzSwap = fillCalls;
+
+    // At 50th percentile (0.50), median maps to Champagne-Gold and +746000 outlier does not crush bulk
+    state.colorPercentile = 0.50;
+    const spec50 = buildColorscaleGradientSpec("mtz_delta_i", 0.50);
+    const colBulkPos50 = isigiToColor(0.18, 1.0, b);
+    const colMed50 = isigiToColor(b.median, 1.0, b);
+
+    // Drag slider to 99th percentile (0.99): bulk cools down while top 1% (+0.85, +1.18, +746000) separate cleanly
+    state.colorPercentile = 0.99;
+    ctrl.render3DReciprocalView(mockCanvas, false);
+    const fAfterPct99 = fillCalls;
+    const spec99 = buildColorscaleGradientSpec("mtz_delta_i", 0.99);
+    const colBulkPos99 = isigiToColor(0.18, 1.0, b);
+    const colPosA99 = isigiToColor(0.85, 1.0, b);
+    const colPosB99 = isigiToColor(1.18, 1.0, b);
+    const colPosMax99 = isigiToColor(746000.0, 1.0, b);
+
+    // Drag slider to 1st percentile (0.01): negative tail (-0.92, -1.45) separates cleanly
+    state.colorPercentile = 0.01;
+    ctrl.render3DReciprocalView(mockCanvas, false);
+    const fAfterPct01 = fillCalls;
+    const spec01 = buildColorscaleGradientSpec("mtz_delta_i", 0.01);
+    const colNegA01 = isigiToColor(-0.92, 1.0, b);
+    const colNegB01 = isigiToColor(-1.45, 1.0, b);
+
+    console.log(JSON.stringify({{
+      f1, fCached, fAfterMtzSwap, fAfterPct99, fAfterPct01,
+      min: b.min, max: b.max,
+      spec50Label: spec50.label, spec99Label: spec99.label, spec01Label: spec01.label,
+      colBulkPos50, colBulkPos99, colMed50,
+      colPosA99, colPosB99, colPosMax99,
+      colNegA01, colNegB01,
+    }}));
+    """
+    js_file = tmp_path / "run_dnp_refresh.js"
+    js_file.write_text(js_driver, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_file)], capture_output=True, text=True, check=True
+    )
+    res = json.loads(proc.stdout.strip())
+    assert res["f1"] > 0
+    assert res["fCached"] == res["f1"]
+    assert res["fAfterMtzSwap"] > res["fCached"]
+    assert res["fAfterPct99"] > res["fAfterMtzSwap"]
+    assert res["fAfterPct01"] > res["fAfterPct99"]
+    assert np.isclose(res["min"], -1.45, atol=1e-6)
+    assert np.isclose(res["max"], 746000.0, atol=1e-6)
+    assert "(P50%)" in res["spec50Label"]
+    assert "(P99%)" in res["spec99Label"]
+    assert "(P1%)" in res["spec01Label"]
+    assert res["colMed50"] == "rgba(254, 232, 170, 1.000)"
+    assert res["colBulkPos50"] != res["colBulkPos99"]
+    assert len({res["colPosA99"], res["colPosB99"], res["colPosMax99"]}) == 3
+    assert res["colNegA01"] != res["colNegB01"]
+
+
+def test_antinodal_im0_manifold_and_discrete_bragg_snr(tmp_path: Path):
+    """Antinodal regions carry Re(W) scalars, discrete Bragg antinodes rank by spin-flip |Re(F₀*·ΔF)| (or |Re(F)|), and slider filters live."""
+    # 1. Exact synthetic discrete Bragg spin-flip interference test:
+    #      - Reflection A at (1, 0, 0): F₀ = 2.0, ΔF = +10.0   -> Re(F₀* ΔF) = +20.0
+    #      - Reflection B at (0, 2, 0): F₀ = 200.0, ΔF = +0.25 -> Re(F₀* ΔF) = +50.0
+    #      - Reflection C at (0, 0, 1): F₀ = 5.0, ΔF = -8.0    -> Re(F₀* ΔF) = -40.0
+    f0_int = np.zeros((5, 5, 5), dtype=np.complex128)
+    occ0 = np.zeros((5, 5, 5), dtype=bool)
+    f1_int = np.zeros((5, 5, 5), dtype=np.complex128)
+    occ1 = np.zeros((5, 5, 5), dtype=bool)
+
+    # Index offset is h_lim = 2 -> (h+2, k+2, l+2)
+    f0_int[3, 2, 2] = 2.0 + 0.0j
+    f1_int[3, 2, 2] = 12.0 + 0.0j  # ΔF = +10.0 -> Re(F₀* ΔF) = +20.0
+    occ0[3, 2, 2] = occ1[3, 2, 2] = True
+
+    f0_int[2, 4, 2] = 200.0 + 0.0j
+    f1_int[2, 4, 2] = 200.25 + 0.0j  # ΔF = +0.25 -> Re(F₀* ΔF) = +50.0
+    occ0[2, 4, 2] = occ1[2, 4, 2] = True
+
+    f0_int[2, 2, 3] = 5.0 + 0.0j
+    f1_int[2, 2, 3] = -3.0 + 0.0j  # ΔF = -8.0 -> Re(F₀* ΔF) = -40.0
+    occ0[2, 2, 3] = occ1[2, 2, 3] = True
+
+    prim_syn = {
+        "F_int": f1_int,
+        "occ_int": occ1,
+        "hmax": [2, 2, 2],
+        "has_phases": True,
+    }
+    ref_syn = {
+        "F_int": f0_int,
+        "occ_int": occ0,
+        "hmax": [2, 2, 2],
+        "has_phases": True,
+    }
+    ub_syn = np.diag([0.1, 0.1, 0.1])
+
+    bragg_het = _compute_discrete_bragg_antinodes(
+        prim_syn,
+        ref_field=ref_syn,
+        heterodyne_mode="delta",
+        f_to_f0_scale=1.0,
+        ub_matrix=ub_syn,
+        g_max=0.5,
+    )
+    assert bragg_het["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
+    assert bragg_het["bragg_antinodes_count"] == 3
+    rows_het = np.frombuffer(
+        base64.b64decode(bragg_het["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    # Sorted descending by |Re(F₀*·ΔF)|: (0,2,0) [+50.0], (0,0,1) [-40.0], (1,0,0) [+20.0]
+    assert [int(x) for x in rows_het[0, :3]] == [0, 2, 0]
+    assert np.isclose(rows_het[0, 3], 50.0, atol=1e-4)
+    assert [int(x) for x in rows_het[1, :3]] == [0, 0, 1]
+    assert np.isclose(rows_het[1, 3], -40.0, atol=1e-4)
+    assert [int(x) for x in rows_het[2, :3]] == [1, 0, 0]
+    assert np.isclose(rows_het[2, 3], 20.0, atol=1e-4)
+
+    # Without Ref F₀ ("single" mode), ranking falls back cleanly to signed Re(F(h))
+    bragg_single = _compute_discrete_bragg_antinodes(
+        prim_syn,
+        ref_field=None,
+        heterodyne_mode="single",
+        f_to_f0_scale=1.0,
+        ub_matrix=ub_syn,
+        g_max=0.5,
+    )
+    assert bragg_single["bragg_antinodes_metric_label"] == "Re(F)"
+    rows_single = np.frombuffer(
+        base64.b64decode(bragg_single["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    assert [int(x) for x in rows_single[0, :3]] == [0, 2, 0]
+    assert np.isclose(rows_single[0, 3], 200.25, atol=1e-4)
+
+    # 2. End-to-end heterodyne tautomer payload + UI + NodeJS live percentile slider
+    f_delta = tmp_path / "his_delta.mtz"
+    f_ref = tmp_path / "his_deprot.mtz"
+    heavy = [((0.12, 0.24, 0.31), 22.0), ((0.43, 0.11, 0.62), 16.0)]
+    ub, _ = _write_synthetic_phased_mtz(
+        f_delta,
+        spacegroup_name="P 1",
+        cell_params=(12.0, 12.0, 15.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[*heavy, ((0.28, 0.51, 0.19), -3.74)],
+        d_min=2.0,
+    )
+    _write_synthetic_phased_mtz(
+        f_ref,
+        spacegroup_name="P 1",
+        cell_params=(12.0, 12.0, 15.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=heavy,
+        d_min=2.0,
+    )
+    nd = compute_nodal_surfaces_payload(
+        mtz_path=str(f_delta),
+        ub_matrix=ub,
+        d_min=2.0,
+        ref_mtz_path=str(f_ref),
+        heterodyne_mode="delta",
+    )
+    assert nd["bragg_antinodes_count"] > 20
+    assert len(nd["bragg_antinodes_b64"]) > 0
+    assert nd["bragg_antinodes_metric_label"] == "Re(F₀*·ΔF)"
+    assert len(nd["bragg_antinode_quantiles"]) == 101
+    assert len(nd["bragg_antinode_tail_quantiles"]) == 101
+    assert len(nd["bragg_antinode_apex_quantiles"]) == 101
+    assert len(nd["bragg_antinode_log_tail_quantiles"]) == 251
+    assert "morse_maxima" not in nd
+    assert "detector_morse_b64" not in nd
+    assert "re_surface" not in nd
+    assert "im_surface" not in nd
+    assert "re_brick" not in nd
+
+    pl = build_rainbow_zone_payload()
+    pl["nodal_data"] = nd
+    html = render_rainbow_html(pl)
+    assert 'id="btn-nodal-antinodes"' in html
+    assert 'id="btn-nodal-morse"' not in html
+    assert 'id="antinode-slider-shell"' in html
+    assert 'id="slider-antinode-pct" min="0" max="1000"' in html
+    assert (
+        '<input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.95%"'
+        in html
+    )
+    assert ".antinode-slider-shell.out-of-range::before" in html
+
+    if shutil.which("node") is None:
+        return
+
+    js_driver = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    let strokeCalls = 0;
+    let fillCalls = 0;
+    const textsDrawn = [];
+    const mockCtx = {{
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
+      fillRect() {{}}, strokeRect() {{}}, roundRect() {{}}, clip() {{}}, setLineDash() {{}},
+      fillText(txt) {{ textsDrawn.push(String(txt)); }},
+      drawImage() {{}},
+      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
+      stroke() {{ strokeCalls++; }},
+      fill() {{ fillCalls++; }},
+      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+    }};
+    const mockCanvas = {{
+      width: 420, height: 420,
+      getBoundingClientRect: () => ({{ width: 420, height: 420 }}),
+      getContext: () => mockCtx,
+    }};
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      wulffYawDeg: 15, wulffPitchDeg: -18, wulffZoom: 1.0, recip3dZoom: 0.45, wulffExpanded: true,
+      wulffScope: "all_runs", wulffColorMode: "mtz_fcalc",
+      colorPercentile: 0.50, colorCrossover: 0.38,
+      showWulffFriedel: false, showNodalPoints: false, showZoneArcs: false,
+      showBraggPeaks: false,
+      showAntinodes: true, antinodePercentile: 0.0,
+      dMin: 2.0, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: {json.dumps(nd)},
+      state,
+      mat3Mul: (A, B) => A.map((r) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[12,0,0],[0,12,0],[0,0,15]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => {json.dumps(ub.tolist())},
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [],
+      projectRayToDetectorWithGap: () => ({{ onPanel: false }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: () => [0, 0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover: () => 0.38,
+      getActiveZoneObjects: () => [],
+      getWulffVisiblePool: () => ({{ visiblePeaks: [] }}),
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+    state.antinodePercentile = 0.0;
+    const braggTh0 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg0 = ctrl.getActiveBraggAntinodeMap(braggTh0).size;
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    const fills0 = fillCalls;
+
+    fillCalls = 0; strokeCalls = 0; textsDrawn.length = 0;
+    state.antinodePercentile = 0.80;
+    const braggTh80 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg80 = ctrl.getActiveBraggAntinodeMap(braggTh80).size;
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    const fills80 = fillCalls;
+    const texts80 = textsDrawn.slice();
+
+    state.antinodePercentile = 0.9625;
+    const braggTh9625 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg9625 = ctrl.getActiveBraggAntinodeMap(braggTh9625).size;
+
+    state.antinodePercentile = 0.9995;
+    const braggTh9995 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg9995 = ctrl.getActiveBraggAntinodeMap(braggTh9995).size;
+
+    fillCalls = 0;
+    state.antinodePercentile = 1.00;
+    const braggTh100 = ctrl.resolveBraggAntinodeThreshold();
+    const activeBragg100 = ctrl.getActiveBraggAntinodeMap(braggTh100).size;
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    const fills100 = fillCalls;
+
+    console.log(JSON.stringify({{
+      braggTh0, activeBragg0,
+      braggTh80, activeBragg80,
+      braggTh9625, activeBragg9625,
+      braggTh9995, activeBragg9995,
+      braggTh100, activeBragg100,
+      fills0, fills80, fills100,
+      texts80,
+      strokesAt80: strokeCalls,
+    }}));
+    """
+    js_file = tmp_path / "run_antinode_bragg.js"
+    js_file.write_text(js_driver, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_file)], capture_output=True, text=True, check=True
+    )
+    out = json.loads(proc.stdout.strip())
+    assert out["braggTh0"]["tau"] == 0.0
+    assert (
+        0.0
+        < out["braggTh80"]["tau"]
+        < out["braggTh9625"]["tau"]
+        < out["braggTh9995"]["tau"]
+        <= out["braggTh100"]["tau"]
+    )
+    assert (
+        out["activeBragg0"]
+        >= out["activeBragg80"]
+        >= out["activeBragg9625"]
+        >= out["activeBragg9995"]
+        >= out["activeBragg100"]
+        >= 1
+    )
+    assert out["activeBragg0"] > out["activeBragg9995"]
+    assert out["activeBragg100"] <= 2
+    assert out["fills0"] > out["fills80"] > out["fills100"] > 0
+    assert any("Antinodes |" in t and "≥P80" in t for t in out["texts80"])
+    assert not any("Im[" in t for t in out["texts80"])
+    assert out["strokesAt80"] > 0
+
+
+def test_focused_antinode_slider_overdrag_and_manual_entry(tmp_path: Path):
+    """Verify non-linear log-tail [1e-3 -> 1e-5 -> 100%] (0.999–1.0) slider, default 99.95% (5e-4), hatched overdrag to 0%, and percentile/q manual entry."""
+    if shutil.which("node") is None:
+        return
+
+    html = render_rainbow_html(build_rainbow_zone_payload())
+    helpers_start = html.index("const ANTI_DEFAULT_PCT01 = 0.9995;")
+    helpers_end = html.index("function syncNodalUI()", helpers_start)
+    helpers_js = html[helpers_start:helpers_end]
+
+    sync_start = html.index(
+        "const pct01Cur = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile"
+    )
+    sync_end = html.index("const refName =", sync_start)
+    sync_js_block = html[sync_start:sync_end]
+
+    start_idx = html.index("function applyAntinodePercentile(pct01, announce)")
+    end_idx = html.index("const btnLoadRefMtz =", start_idx)
+    slider_js_block = html[start_idx:end_idx]
+
+    js_test = f"""
+    function makeEl(initVal = "") {{
+      const listeners = {{}};
+      const classes = new Set();
+      const styles = {{}};
+      return {{
+        value: initVal,
+        disabled: false,
+        title: "",
+        listeners,
+        classList: {{
+          toggle(c, on) {{ if (on) classes.add(c); else classes.delete(c); }},
+          contains(c) {{ return classes.has(c); }},
+        }},
+        style: {{
+          setProperty(k, v) {{ styles[k] = v; }},
+          getProperty(k) {{ return styles[k]; }},
+        }},
+        addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+        dispatch(ev, payload = {{}}) {{
+          const evObj = Object.assign({{ preventDefault() {{}} }}, payload);
+          (listeners[ev] || []).forEach(fn => fn(evObj));
+        }},
+        focus() {{ document.activeElement = this; this.dispatch("focus"); }},
+        blur() {{ if (document.activeElement === this) document.activeElement = null; this.dispatch("blur"); }},
+        select() {{}},
+        setPointerCapture() {{}},
+        releasePointerCapture() {{}},
+        getBoundingClientRect: () => ({{ left: 200, width: 68 }}),
+      }};
+    }}
+
+    const shAntiPct = makeEl();
+    const slAntiPct = makeEl("138");
+    const lblAntiPct = makeEl("99.95%");
+    const dom = {{
+      "antinode-slider-shell": shAntiPct,
+      "slider-antinode-pct": slAntiPct,
+      "lbl-antinode-pct": lblAntiPct,
+    }};
+    const document = {{
+      activeElement: null,
+      getElementById: (id) => dom[id] || null,
+    }};
+    const window = makeEl();
+    const hasPhasedMtz = true;
+    const metricLbl = "Re(F₀*·ΔF)";
+    const state = {{
+      showAntinodes: true,
+      stereoViewMode: "recip3d",
+      antinodePercentile: 0.9995,
+    }};
+    let _lastDetRenderSig = "x";
+    let _lastWulffRenderSig = "x";
+    function renderStereoInset() {{}}
+    function renderDetector() {{}}
+    function announceDetectorAntinodeSummary() {{}}
+    {helpers_js}
+    function syncNodalUI() {{
+      {sync_js_block}
+    }}
+    {slider_js_block}
+
+    syncNodalUI();
+    const initSnap = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 1. Log-tail landmarks along usableW=58 (trackLeft = 205), default [0.999, 1.0] range:
+    // u=0 (x=205) -> 99.9% (q=1e-3); u=0.46 -> 99.99% (q=1e-4); u=0.92 -> 99.999% (q=1e-5); u=1.0 (x=263) -> 100%
+    slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 1, clientX: 205 }});
+    const leftStopSnap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 205 + 0.46 * 58 }});
+    const q1e4Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 205 + 0.92 * 58 }});
+    const q1e5Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 263 }});
+    const top100Snap = {{ pct: state.antinodePercentile, knob: slAntiPct.value, lbl: lblAntiPct.value, hatched: shAntiPct.classList.contains("out-of-range") }};
+
+    // 2. Overdrag 70px past left stop (x = 205 - 70 = 135 => 90%): knob stays pinned at 0, bar hatched!
+    slAntiPct.dispatch("pointermove", {{ pointerId: 1, clientX: 135 }});
+    slAntiPct.dispatch("pointerup", {{ pointerId: 1 }});
+    const overSnap1 = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 3. Grab pinned left knob again (clientX = 205) -> NO jump, then drag another 100px left -> clamps to 0%!
+    slAntiPct.dispatch("pointerdown", {{ button: 0, pointerId: 2, clientX: 205 }});
+    const regrabNoJump = state.antinodePercentile;
+    slAntiPct.dispatch("pointermove", {{ pointerId: 2, clientX: 105 }});
+    slAntiPct.dispatch("pointerup", {{ pointerId: 2 }});
+    const zeroSnap = {{
+      pct: state.antinodePercentile,
+      knob: slAntiPct.value,
+      lbl: lblAntiPct.value,
+      hatched: shAntiPct.classList.contains("out-of-range"),
+    }};
+
+    // 4. Manual entry: percentile ("82.5%"), log-tail ("2e-4" => 99.98%, "10^-3" => 99.9%, "q=0.01" => 99% hatched)
+    const enterText = (txt) => {{
+      lblAntiPct.focus();
+      lblAntiPct.value = txt;
+      lblAntiPct.dispatch("keydown", {{ key: "Enter" }});
+      return {{
+        pct: state.antinodePercentile,
+        knob: slAntiPct.value,
+        lbl: lblAntiPct.value,
+        hatched: shAntiPct.classList.contains("out-of-range"),
+      }};
+    }};
+    const manualLow = enterText("82.5%");
+    const manual2e4 = enterText("2e-4");
+    const manualPow = enterText("10^-3");
+    const manualQ = enterText("q=0.01");
+
+    // 5. Unpressed mouse cursor movement (buttons: 0) NEVER mutates tau percentile even if pointerup was missed!
+    slAntiPct.dispatch("pointerdown", {{ button: 0, buttons: 1, pointerId: 9, clientX: 205 }});
+    const pctBeforeUnpressedHover = state.antinodePercentile;
+    slAntiPct.dispatch("pointermove", {{ pointerId: 9, buttons: 0, clientX: 263 }});
+    const pctAfterUnpressedHover = state.antinodePercentile;
+    slAntiPct.dispatch("pointermove", {{ pointerId: 9, buttons: 1, clientX: 263 }});
+    const pctAfterCancelledMove = state.antinodePercentile;
+
+    console.log(JSON.stringify({{
+      initSnap, leftStopSnap, q1e4Snap, q1e5Snap, top100Snap,
+      overSnap1, regrabNoJump, zeroSnap,
+      manualLow, manual2e4, manualPow, manualQ,
+      pctBeforeUnpressedHover, pctAfterUnpressedHover, pctAfterCancelledMove,
+    }}));
+    """
+    f_js = tmp_path / "slider_overdrag_test.js"
+    f_js.write_text(js_test, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(f_js)], capture_output=True, text=True, check=True
+    )
+    res = json.loads(proc.stdout.strip())
+    # Default is 99.95% (q = 5e-4), inside [0.999, 1.0] track (knob = 138), un-hatched
+    assert abs(res["initSnap"]["pct"] - 0.9995) < 1e-7
+    assert res["initSnap"]["knob"] == "138"
+    assert res["initSnap"]["lbl"] == "99.95%"
+    assert res["initSnap"]["hatched"] is False
+
+    # Log-tail track landmarks: 99.9% (u=0) -> 99.99% (u=0.46) -> 99.999% (u=0.92) -> 100% (u=1.0)
+    assert abs(res["leftStopSnap"]["pct"] - 0.999) < 1e-7
+    assert res["leftStopSnap"]["knob"] == "0"
+    assert res["leftStopSnap"]["lbl"] == "99.9%"
+    assert res["leftStopSnap"]["hatched"] is False
+    assert abs(res["q1e4Snap"]["pct"] - 0.9999) < 1e-7
+    assert res["q1e4Snap"]["knob"] == "460"
+    assert res["q1e4Snap"]["lbl"] == "99.99%"
+    assert abs(res["q1e5Snap"]["pct"] - 0.99999) < 1e-8
+    assert res["q1e5Snap"]["knob"] == "920"
+    assert res["q1e5Snap"]["lbl"] == "99.999%"
+    assert res["top100Snap"]["pct"] == 1.0
+    assert res["top100Snap"]["knob"] == "1000"
+    assert res["top100Snap"]["lbl"] == "100%"
+
+    # Left overdrag keeps knob pinned at 0 while updating percentile & hatching the slider bar
+    assert abs(res["overSnap1"]["pct"] - 0.90) < 1e-6
+    assert res["overSnap1"]["knob"] == "0"
+    assert res["overSnap1"]["lbl"] == "90%"
+    assert res["overSnap1"]["hatched"] is True
+
+    # Re-grabbing the pinned left knob preserves current <99.9% value without jumping, and reaches 0%
+    assert abs(res["regrabNoJump"] - 0.90) < 1e-6
+    assert res["zeroSnap"]["pct"] == 0.0
+    assert res["zeroSnap"]["knob"] == "0"
+    assert res["zeroSnap"]["lbl"] == "0%"
+    assert res["zeroSnap"]["hatched"] is True
+
+    # Manual entry accepts both percentiles and log-tail q notation
+    assert abs(res["manualLow"]["pct"] - 0.825) < 1e-6
+    assert res["manualLow"]["knob"] == "0"
+    assert res["manualLow"]["hatched"] is True
+    assert abs(res["manual2e4"]["pct"] - 0.9998) < 1e-7
+    assert res["manual2e4"]["lbl"] == "99.98%"
+    assert res["manual2e4"]["hatched"] is False
+    assert abs(res["manualPow"]["pct"] - 0.999) < 1e-7
+    assert res["manualPow"]["lbl"] == "99.9%"
+    assert res["manualPow"]["hatched"] is False
+    assert abs(res["manualQ"]["pct"] - 0.99) < 1e-7
+    assert res["manualQ"]["lbl"] == "99%"
+    assert res["manualQ"]["hatched"] is True
+
+    # Unpressed cursor movement (buttons: 0) cancels dangling drag without changing tau (anti-jump re-grab keeps 0.99)!
+    assert abs(res["pctBeforeUnpressedHover"] - 0.99) < 1e-7
+    assert abs(res["pctAfterUnpressedHover"] - 0.99) < 1e-7
+    assert abs(res["pctAfterCancelledMove"] - 0.99) < 1e-7
+
+
+def test_detector_bragg_antinodes_full_sphere_mapping(tmp_path):
+    """Verify full-sphere high-hkl Bragg antinode packing, signed +Re yellow / -Re purple detector peak rings, and raycast synthesis."""
+    # 1. Full-sphere heterodyne Bragg antinode extraction reaches high-index reflections outside Origin 2.0×a* ROI
+    f_delta = tmp_path / "full_sphere_delta.mtz"
+    f_ref = tmp_path / "full_sphere_ref.mtz"
+    heavy = [((0.14, 0.27, 0.33), 24.0), ((0.46, 0.13, 0.61), 18.0)]
+    ub, _ = _write_synthetic_phased_mtz(
+        f_delta,
+        spacegroup_name="P 1",
+        cell_params=(16.0, 16.0, 20.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=[*heavy, ((0.31, 0.52, 0.21), -3.74)],
+        d_min=1.8,
+    )
+    _write_synthetic_phased_mtz(
+        f_ref,
+        spacegroup_name="P 1",
+        cell_params=(16.0, 16.0, 20.0, 90.0, 90.0, 90.0),
+        atoms_frac_and_b=heavy,
+        d_min=1.8,
+    )
+    nd = compute_nodal_surfaces_payload(
+        mtz_path=str(f_delta),
+        ub_matrix=ub,
+        d_min=1.8,
+        ref_mtz_path=str(f_ref),
+        heterodyne_mode="delta",
+        roi_radius_mult=2.0,
+        roi_grid_size=34,
+        vortex_grid_size=28,
+    )
+    assert nd["bragg_antinodes_count"] > 100
+    assert len(nd["bragg_antinodes_b64"]) > 0
+    assert len(nd["bragg_antinode_quantiles"]) == 101
+
+    raw_f32 = np.frombuffer(
+        base64.b64decode(nd["bragg_antinodes_b64"]), dtype="<f4"
+    ).reshape(-1, 4)
+    assert raw_f32.shape == (nd["bragg_antinodes_count"], 4)
+    inner_r = 2.0 * float(nd["mean_g_star"])
+    g_ext = raw_f32[:, 0:3] @ ub.T
+    outside_roi_idx = np.nonzero(np.linalg.norm(g_ext, axis=1) > inner_r * 1.4)[0]
+    assert len(outside_roi_idx) >= 3
+
+    # Build candidate Bragg peak list spanning high-index reflections outside the Origin 3D ROI
+    # across the full score range (from #1 down to lower percentiles) so percentile filtering is exercised.
+    hi_peaks = []
+    seen_hkl: set[tuple[int, int, int]] = set()
+    sample_positions = np.linspace(
+        0, len(outside_roi_idx) - 1, min(40, len(outside_roi_idx)), dtype=int
+    )
+    for row_i in outside_roi_idx[sample_positions]:
+        hc = raw_f32[row_i, 0:3]
+        hk = (round(float(hc[0])), round(float(hc[1])), round(float(hc[2])))
+        if hk == (0, 0, 0) or hk in seen_hkl:
+            continue
+        seen_hkl.add(hk)
+        hi_peaks.append(
+            {
+                "id": len(hi_peaks) + 1,
+                "hkl": [hk[0], hk[1], hk[2]],
+                "det_x": -120.0 + 11.0 * len(hi_peaks),
+                "det_y": -0.15 + 0.02 * (len(hi_peaks) % 9),
+                "det_el": 8.0,
+                "wavelength": 2.4,
+                "d_spacing": 2.1,
+            }
+        )
+    assert len(hi_peaks) >= 3
+
+    pl = build_rainbow_zone_payload()
+    pl["nodal_data"] = nd
+    html = render_rainbow_html(pl)
+    assert 'id="btn-nodal-morse"' not in html
+    assert 'id="slider-morse-mahal"' not in html
+    assert 'id="lbl-morse-mahal"' not in html
+
+    if shutil.which("node") is None:
+        return
+
+    js_driver = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    let strokeCalls = 0;
+    let ellipseCalls = 0;
+    const strokeColors = [];
+    const mockCtx = {{
+      strokeStyle: "",
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
+      ellipse() {{ ellipseCalls++; }},
+      translate() {{}}, rotate() {{}}, setLineDash() {{}},
+      fillRect() {{}}, strokeRect() {{}}, roundRect() {{}}, clip() {{}},
+      fillText() {{}}, drawImage() {{}},
+      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
+      stroke() {{ strokeCalls++; strokeColors.push(String(this.strokeStyle)); }},
+      fill() {{}},
+      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+    }};
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      showAntinodes: true,
+      antinodePercentile: 0.0,
+      nodalRoiMode: "origin", nodalRoiRadiusMult: 2.0,
+      dMin: 1.8, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: {json.dumps(nd)},
+      state,
+      mat3Mul: (A, B) => A.map((r) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[16,0,0],[0,16,0],[0,0,20]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => {json.dumps(ub.tolist())},
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [],
+      projectRayToDetectorWithGap: () => ({{ onPanel: false }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: (az, y) => [400 + az * 2.0, 250 - y * 300.0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover: () => 0.38,
+      getActiveZoneObjects: () => [],
+      getWulffVisiblePool: () => ({{ visiblePeaks: [] }}),
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+
+    const peaks = {json.dumps(hi_peaks)};
+    const detOpts = {{
+      peaks,
+      affScaleX: 2.0,
+      affOffsetX: 400.0,
+      affScaleY: -300.0,
+      affOffsetY: 250.0,
+      baseR: 4.0,
+      getPeakVert: (p) => p.det_y,
+      isPeakHighlighted: () => false,
+    }};
+
+    state.antinodePercentile = 0.0;
+    const nPct0 = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, detOpts);
+
+    // Verify screen hit-testing resolves one of the matched high-index peaks outside the Origin 3D ROI
+    let matchedPeak = null;
+    for (const p of peaks) {{
+      const m = ctrl.getPeakBraggAntinode(p.hkl);
+      if (m) {{ matchedPeak = p; break; }}
+    }}
+    const hitX = matchedPeak ? (2.0 * matchedPeak.det_x + 400.0) : -999;
+    const hitY = matchedPeak ? (-300.0 * matchedPeak.det_y + 250.0) : -999;
+    const hitPeak = ctrl.findNearestDetectorAntinodePeak(hitX, hitY);
+    const missPeak = ctrl.findNearestDetectorAntinodePeak(5.0, 5.0);
+
+    state.antinodePercentile = 0.80;
+    const nPct80 = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, detOpts);
+
+    state.antinodePercentile = 0.98;
+    const nPct98 = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, detOpts);
+
+    // Verify getAllBraggAntinodeHkls() / getTopBraggAntinodeHkls() and off-screen bank summary (totalMatched vs onScreenMatched)
+    const allHkls = ctrl.getAllBraggAntinodeHkls();
+    const topHkls = ctrl.getTopBraggAntinodeHkls();
+    state.antinodePercentile = 0.0;
+    const zoomedOffscreenOpts = Object.assign({{}}, detOpts, {{ affOffsetX: 50000.0 }});
+    const nOffscreen = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, zoomedOffscreenOpts);
+    const sumOffscreen = ctrl.getLastDetectorAntinodeSummary();
+
+    console.log(JSON.stringify({{
+      nPct0, nPct80, nPct98, nOffscreen,
+      ellipseCalls,
+      hasSignedRingStroke: strokeColors.includes("#fde047") || strokeColors.includes("#e879f9"),
+      hasCyanTether: strokeColors.includes("#00e5ff"),
+      totalMatchedOffscreen: sumOffscreen ? sumOffscreen.totalMatched : -1,
+      onScreenMatchedOffscreen: sumOffscreen ? sumOffscreen.onScreenMatched : -1,
+      metricLabel: sumOffscreen ? sumOffscreen.metricLabel : "",
+      hasBestPeak: Boolean(sumOffscreen && sumOffscreen.bestPeak),
+      allHklsCount: Array.isArray(allHkls) ? allHkls.length : 0,
+      topHklsCount: Array.isArray(topHkls) ? topHkls.length : 0,
+      strokeCalls,
+      hitMatches: Boolean(matchedPeak && hitPeak && hitPeak.id === matchedPeak.id),
+      missIsNull: missPeak === null,
+    }}));
+    """
+    js_file = tmp_path / "run_det_bragg_antinodes.js"
+    js_file.write_text(js_driver, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_file)], capture_output=True, text=True, check=True
+    )
+    out = json.loads(proc.stdout.strip())
+    assert out["nPct0"] == len(hi_peaks)
+    assert out["nPct0"] >= out["nPct80"] >= out["nPct98"]
+    assert out["nPct0"] > out["nPct98"]
+    assert out["ellipseCalls"] == 0
+    assert out["hasSignedRingStroke"] is True
+    assert out["hasCyanTether"] is False
+    assert out["nOffscreen"] == 0
+    assert out["totalMatchedOffscreen"] == out["nPct0"]
+    assert out["onScreenMatchedOffscreen"] == 0
+    assert out["metricLabel"] == "Re(F₀*·ΔF)"
+    assert out["hasBestPeak"] is True
+    assert out["allHklsCount"] == nd["bragg_antinodes_count"]
+    assert 512 <= out["topHklsCount"] <= 2048
+    assert out["strokeCalls"] > 0
+    assert out["hitMatches"] is True
+    assert out["missIsNull"] is True
+
+    # 2. Verify signed +Re yellow (#fde047) and -Re purple (#e879f9) rings render cleanly at exact peak positions
+    #    and hit-test accurately without any off-peak tether or covariance ellipse.
+    js_signed = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    const strokes = [];
+    const mockCtx = {{
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}}, arc() {{}},
+      setLineDash() {{}},
+      stroke() {{ strokes.push(String(this.strokeStyle)); }},
+      fill() {{}},
+    }};
+    const ubMat = [[0.08, 0.0, 0.0], [0.0, 0.08, 0.0], [0.0, 0.0, 0.06]];
+    const rows = new Float32Array([
+      4, 2, -5, +42.0,
+      -4, 2, -5, -39.0,
+    ]);
+    const b64 = Buffer.from(rows.buffer).toString("base64");
+    const synNd = {{
+      has_phases: true,
+      d_min: 1.6,
+      bragg_antinodes_metric_label: "Re(F₀*·ΔF)",
+      bragg_antinode_quantiles: Array.from({{ length: 101 }}, (_, i) => i * 0.42),
+      bragg_antinodes_count: 2,
+      bragg_antinodes_b64: b64,
+    }};
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      showAntinodes: true,
+      antinodePercentile: 0.50,
+      dMin: 1.6, lamMin: 0.5, lamMax: 10.0, activeZones: new Set(),
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: synNd,
+      state,
+      mat3Mul: (A, B) => A.map((r) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[12.5,0,0],[0,12.5,0],[0,0,16.6667]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => ubMat,
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [{{ bank: 0 }}],
+      projectRayToDetectorWithGap: () => ({{ onPanel: true, visible: true, bank: 0 }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: (az, y) => [400 + az * 4.0, 250 - y * 300.0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover: () => 0.38,
+      getActiveZoneObjects: () => [],
+      getWulffVisiblePool: () => ({{ visiblePeaks: [] }}),
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+
+    const pPos = {{ id: 77, hkl: [4, 2, -5], det_x: -30.0, det_y: 0.10, det_el: 5.0 }};
+    const pNeg = {{ id: 78, hkl: [-4, 2, -5], det_x: +30.0, det_y: -0.10, det_el: -5.0 }};
+    const nDrawn = ctrl.renderDetectorAntinodePeaks(mockCtx, 800, 500, {{
+      peaks: [pPos, pNeg],
+      affScaleX: 4.0,
+      affOffsetX: 400.0,
+      affScaleY: -300.0,
+      affOffsetY: 250.0,
+      baseR: 3.5,
+      getPeakVert: (p) => p.det_y,
+      isPeakHighlighted: () => false,
+    }});
+    const hitPos = ctrl.findNearestDetectorAntinodePeak(4.0 * (-30.0) + 400.0, -300.0 * 0.10 + 250.0);
+    const hitNeg = ctrl.findNearestDetectorAntinodePeak(4.0 * (30.0) + 400.0, -300.0 * (-0.10) + 250.0);
+    console.log(JSON.stringify({{
+      nDrawn,
+      hasYellow: strokes.includes("#fde047"),
+      hasPurple: strokes.includes("#e879f9"),
+      hitPosId: hitPos ? hitPos.id : null,
+      hitNegId: hitNeg ? hitNeg.id : null,
+    }}));
+    """
+    js_signed_file = tmp_path / "run_det_signed_antinodes.js"
+    js_signed_file.write_text(js_signed, encoding="utf-8")
+    proc_r = subprocess.run(
+        ["node", str(js_signed_file)], capture_output=True, text=True, check=True
+    )
+    r_out = json.loads(proc_r.stdout.strip())
+    assert r_out["nDrawn"] == 2
+    assert r_out["hasYellow"] is True
+    assert r_out["hasPurple"] is True
+    assert r_out["hitPosId"] == 77
+    assert r_out["hitNegId"] == 78
+
+
+def test_recip3d_full_depth_spots_unclipped_with_phased_roi(tmp_path: Path):
+    """With phased MTZ loaded (ROI-anchored view scale), all valid d>=d_min peaks in the window render unclipped across full depth."""
+    if shutil.which("node") is None:
+        return
+
+    js_driver = f"""
+    {get_nodal_surfaces_js()}
+    global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    const arcsDrawn = [];
+    const mockCtx = {{
+      setTransform() {{}}, clearRect() {{}}, save() {{}}, restore() {{}},
+      beginPath() {{}}, closePath() {{}}, moveTo() {{}}, lineTo() {{}},
+      arc(x, y, r) {{ arcsDrawn.push({{ x, y, r }}); }},
+      ellipse() {{}}, fillRect() {{}}, strokeRect() {{}}, roundRect() {{}},
+      clip() {{}}, setLineDash() {{}}, fillText() {{}}, drawImage() {{}},
+      measureText: (txt) => ({{ width: String(txt).length * 6 }}),
+      stroke() {{}}, fill() {{}},
+      createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+    }};
+    const mockCanvas = {{
+      width: 500, height: 500,
+      getBoundingClientRect: () => ({{ width: 500, height: 500 }}),
+      getContext: () => mockCtx,
+    }};
+    // Large unit cell (a* = 0.025 Å^-1) with d_min = 1.6 Å (invDmin = 0.625 Å^-1 = 25 * a*!)
+    // Local ROI radius is only 2.5 * a* = 0.0625 Å^-1 (sceneR = 3.5 * a* = 0.0875 Å^-1).
+    // Peaks at (0, 0, +20) [front of sphere, pz = +5.7 * sceneR!], (0, 0, -20) [back of sphere, pz = -5.7 * sceneR!],
+    // and co-directional Laue harmonics (1, 1, 5) & (2, 2, 10) must ALL render inside the 500x500 window without clipping!
+    const ub = [[0.025, 0, 0], [0, 0.025, 0], [0, 0, 0.025]];
+    const peaks = [
+      {{ id: 101, hkl: [1, 0, 0] }},      // inside ROI
+      {{ id: 102, hkl: [1, 0, 20] }},     // far in FRONT of ROI (previously clipped by D=2.8 AND distC > maxClipR!)
+      {{ id: 103, hkl: [-1, 0, -20] }},   // far BEHIND ROI (previously clipped by distC > maxClipR!)
+      {{ id: 104, hkl: [1, 1, 6] }},      // harmonic 1 outside ROI
+      {{ id: 105, hkl: [2, 2, 12] }},     // harmonic 2 co-directional with 104 (previously thinned by 2D Wulff LOD!)
+    ];
+    const state = {{
+      showStereo: true, stereoViewMode: "recip3d",
+      wulffYawDeg: 0.0, wulffPitchDeg: 0.0, recip3dZoom: 1.0, wulffExpanded: true,
+      showWulffFriedel: false, showZoneArcs: false,
+      showNodalSurfacesRe: false, showNodalSurfacesIm: false,
+      showPhaseVortices: false, showAntinodes: false,
+      nodalRoiMode: "origin", nodalRoiRadiusMult: 2.5,
+      dMin: 1.6, lamMin: 0.8, lamMax: 8.0, activeZones: new Set(),
+    }};
+    const phasedNd = {{
+      has_phases: true,
+      d_min: 1.6,
+      mean_g_star: 0.025,
+    }};
+    const ctrl = createNodalSurfacesController({{
+      initialNodalData: phasedNd,
+      state,
+      mat3Mul: (A, B) => A.map((r) => [0,1,2].map(j => r[0]*B[0][j] + r[1]*B[1][j] + r[2]*B[2][j])),
+      mat3Inv: () => [[40,0,0],[0,40,0],[0,0,40]],
+      mat3Vec: (M, v) => [M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2], M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2], M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]],
+      getActiveGoniometerR: () => [[1,0,0],[0,1,0],[0,0,1]],
+      getActiveUbMatrix: () => ub,
+      getActiveIncidentBeam: () => [0, 0, 1],
+      getActiveSampleOffsetLab: () => [0, 0, 0],
+      buildFullFaceDetectorRaycastPanels: () => [],
+      projectRayToDetectorWithGap: () => ({{ onPanel: false }}),
+      isSphericalDetectorView: () => false,
+      detToScreen: () => [0, 0],
+      projectToWulff: () => [0, 0, 1, 1, 1],
+      getColorCrossover: () => 0.38,
+      getActiveZoneObjects: () => [],
+      getRecip3DPeakPool: () => peaks,
+      getWulffVisiblePool: () => ({{ visiblePeaks: [peaks[0]] }}), // deliberately thinned to prove getRecip3DPeakPool is used!
+      getWulffPeakColor: () => "#22d3ee",
+      isSameReflection: (a, b) => a === b,
+      setStatusLine: () => {{}},
+      onUpdated: () => {{}},
+    }});
+
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    // Hit-test every single reflection on the 500x500 canvas!
+    const foundIds = new Set();
+    for (const a of arcsDrawn) {{
+      const pHit = ctrl.findNearestPeak3D(a.x, a.y);
+      if (pHit) foundIds.add(pHit.id);
+    }}
+    const bounds = ctrl.get3DSceneBounds();
+    // Zooming all the way out to 0.08 fits the full 1/d_min sphere comfortably inside the 500x500 window
+    state.recip3dZoom = 0.08;
+    arcsDrawn.length = 0;
+    ctrl.invalidate3D();
+    ctrl.render3DReciprocalView(mockCanvas, true);
+    const zoomedOutArcCount = arcsDrawn.length;
+    console.log(JSON.stringify({{
+      foundIds: Array.from(foundIds).sort((a, b) => a - b),
+      sceneRadius: bounds.radius,
+      invDmin: bounds.invDmin,
+      zoomedOutArcCount,
+    }}));
+    """
+    js_file = tmp_path / "run_recip3d_unclipped.js"
+    js_file.write_text(js_driver, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_file)], capture_output=True, text=True, check=True
+    )
+    out = json.loads(proc.stdout.strip())
+    # Scene scale remains anchored to ROI (~0.0875 Å^-1 << invDmin = 0.625 Å^-1),
+    # yet ALL 5 reflections across the full [-20, +20] depth range and Laue harmonics render unclipped!
+    assert np.isclose(out["sceneRadius"], 0.0875, rtol=1e-4)
+    assert out["sceneRadius"] < out["invDmin"] * 0.20
+    assert out["foundIds"] == [101, 102, 103, 104, 105]
+    assert out["zoomedOutArcCount"] >= 5
+
+
+def test_detector_peak_click_focuses_3d_view_and_unifies_peak_pan(tmp_path: Path):
+    """Clicking any peak on the detector panel focuses the 3D view on that peak and unifies Peak/Pan 3D ROI."""
+    import re
+
+    if shutil.which("node") is None:
+        return
+
+    payload = {
+        "instrument": "CG4D",
+        "space_group": "P 21 21 21",
+        "unit_cell": [50.0, 50.0, 50.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 0.02]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [2.0, 4.5],
+        "d_min": 1.6,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 11,
+                "hkl": [3, -2, 4],
+                "asu_hkl": [2, 3, 4],
+                "det_x": -80.0,
+                "det_y": 0.05,
+                "det_el": 4.0,
+                "d_spacing": 2.3,
+                "wavelength": 3.1,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.557086, -0.371391, 0.742781],
+                "q_hat_lab": [0.557086, -0.371391, 0.742781],
+            },
+            {
+                "id": 22,
+                "hkl": [-4, 1, 2],
+                "asu_hkl": [1, 2, 4],
+                "det_x": 95.0,
+                "det_y": -0.10,
+                "det_el": -8.0,
+                "d_spacing": 2.4,
+                "wavelength": 3.3,
+                "intensity": 210.0,
+                "sigma": 6.0,
+                "q_hat": [-0.872872, 0.218218, 0.436436],
+                "q_hat_lab": [-0.872872, 0.218218, 0.436436],
+            },
+        ],
+        "sample_peaks": [
+            {
+                "id": 11,
+                "run_index": 0,
+                "hkl": [3, -2, 4],
+                "asu_hkl": [2, 3, 4],
+                "d_spacing": 2.3,
+                "wavelength": 3.1,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.557086, -0.371391, 0.742781],
+            },
+            {
+                "id": 22,
+                "run_index": 0,
+                "hkl": [-4, 1, 2],
+                "asu_hkl": [1, 2, 4],
+                "d_spacing": 2.4,
+                "wavelength": 3.3,
+                "intensity": 210.0,
+                "sigma": 6.0,
+                "q_hat": [-0.872872, 0.218218, 0.436436],
+            },
+            {
+                "id": 33,
+                "run_index": 2,
+                "hkl": [0, 5, 0],
+                "asu_hkl": [0, 5, 0],
+                "d_spacing": 2.2,
+                "wavelength": 2.9,
+                "intensity": 260.0,
+                "sigma": 5.0,
+                "q_hat": [0.0, 1.0, 0.0],
+            },
+        ],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    assert 'id="sel-nodal-roi"' not in html_doc
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzFocus = { state, nodalCtrl, detToScreen, getDetectorPlotBox, getCenteredDetectorAzimuthDeg, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const stereoArcs = [];
+function makeCtx(isStereo) {
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {},
+    arc(x, y, r) { if (isStereo) stereoArcs.push({ x, y, r }); },
+    ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {}, stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+    setLineDash() {}, fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0.05", max: "0.95", step: "0.01",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() { if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo"); return el._ctx; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let rafQueue = [];
+let nextRafId = 1;
+globalThis.requestAnimationFrame = (fn) => { const id = nextRafId++; rafQueue.push({ id, fn }); return id; };
+globalThis.cancelAnimationFrame = (id) => { rafQueue = rafQueue.filter(it => it.id !== id); };
+function drainRaf(maxFrames = 60) {
+  let frames = 0;
+  while (rafQueue.length > 0 && frames < maxFrames) {
+    const batch = rafQueue.slice();
+    rafQueue = [];
+    for (const item of batch) item.fn();
+    frames++;
+  }
+  return frames;
+}
+globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const { state, nodalCtrl, detToScreen, getDetectorPlotBox, getCenteredDetectorAzimuthDeg, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector } = globalThis.__rzFocus;
+// Open 3D Reciprocal Space in Split View (WITHOUT any phased MTZ loaded!)
+state.showStereo = true;
+state.wulffExpanded = true;
+state.stereoViewMode = "recip3d";
+syncWulffUI();
+syncNodalUI();
+renderDetector();
+renderStereoInset(true);
+drainRaf();
+
+// 1. Click peak #11 (-80.0, 0.05) on detector canvas -> must focus 3D view on G(3, -2, 4) = [0.06, -0.04, 0.08]
+const pk1 = PEAKS.find(p => p.id === 11);
+const [sx1, sy1] = detToScreen(pk1.det_x, getPeakVert(pk1), 600, 600, 0.45);
+const detCanvas = getEl("canvas-detector");
+rafQueue = [];
+detCanvas.dispatchEvent({ type: "click", clientX: sx1, clientY: sy1, preventDefault() {}, stopPropagation() {} });
+const glideFramesPeak1 = drainRaf();
+const boundsPeak1 = nodalCtrl.get3DSceneBounds();
+// Peak #11 must now sit right at the 3D canvas center (300, 300)!
+const hitAtCenter1 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
+
+// 2. Pan 3D away from peak #11 -> translates center smoothly
+nodalCtrl.panByScreenDelta(30.0, -20.0, 600.0, 600.0);
+renderStereoInset(true);
+const boundsAfterPan = nodalCtrl.get3DSceneBounds();
+
+// 3. Click peak #22 (+95.0, -0.10) on detector canvas -> clears pan offset and glides 3D view to G(-4, 1, 2) = [-0.08, 0.02, 0.04]
+const pk2 = PEAKS.find(p => p.id === 22);
+const [sx2, sy2] = detToScreen(pk2.det_x, getPeakVert(pk2), 600, 600, 0.45);
+rafQueue = [];
+detCanvas.dispatchEvent({ type: "click", clientX: sx2, clientY: sy2, preventDefault() {}, stopPropagation() {} });
+const glideFramesPeak2 = drainRaf();
+const boundsPeak2 = nodalCtrl.get3DSceneBounds();
+const hitAtCenter2 = nodalCtrl.findNearestPeak3D(300.0, 300.0);
+
+// 4. Reset 3D crosshairs button restores origin focus [0, 0, 0] WITHOUT resetting zoom level!
+state.recip3dZoom = 0.85;
+getEl("btn-nodal-reset").click();
+const boundsReset = nodalCtrl.get3DSceneBounds();
+const zoomAfterCrosshairsReset = state.recip3dZoom;
+
+// 5. Reverse direction: clicking peak #11 in 3D Reciprocal Space (visible on detector!) focuses zoomed-in detector view!
+state.detZoom = 2.4;
+state.detPanX = 40.0;
+state.detPanY = -35.0;
+state.wulffScope = "all_runs";
+stereoArcs.length = 0;
+renderStereoInset(true);
+let p1Spot3D = null;
+let p33Spot3D = null;
+for (const a of stereoArcs) {
+  const h = nodalCtrl.findNearestPeak3D(a.x, a.y);
+  if (h && h.id === 11 && !p1Spot3D) p1Spot3D = a;
+  if (h && h.id === 33 && !p33Spot3D) p33Spot3D = a;
+}
+const stereoEl = getEl("canvas-stereo");
+const stRect = stereoEl.getBoundingClientRect();
+rafQueue = [];
+stereoEl.dispatchEvent({
+  type: "click",
+  clientX: stRect.left + p1Spot3D.x,
+  clientY: stRect.top + p1Spot3D.y,
+  preventDefault() {},
+  stopPropagation() {},
+});
+drainRaf();
+const detChiAfter3DClick = getCenteredDetectorAzimuthDeg();
+const box = getDetectorPlotBox(600, 600);
+const [pk1FocusedScreenX, pk1FocusedScreenY] = detToScreen(pk1.det_x, getPeakVert(pk1), 600, 600, 0.0);
+const detBoxCenter = [box.originX + 0.5 * box.plotW, box.originY + 0.5 * box.plotH];
+const panSnapBeforeOffDet = [state.detPanX, state.detPanY];
+
+// 6. Clicking peak #33 in 3D (run_index=2, NOT visible on active detector frame) focuses 3D on G(0,5,0)=[0, 0.10, 0]
+//    while leaving detector pan completely untouched!
+stereoArcs.length = 0;
+renderStereoInset(true);
+p33Spot3D = null;
+for (const a of stereoArcs) {
+  const h = nodalCtrl.findNearestPeak3D(a.x, a.y);
+  if (h && h.id === 33) { p33Spot3D = a; break; }
+}
+rafQueue = [];
+stereoEl.dispatchEvent({
+  type: "click",
+  clientX: stRect.left + p33Spot3D.x,
+  clientY: stRect.top + p33Spot3D.y,
+  preventDefault() {},
+  stopPropagation() {},
+});
+drainRaf();
+const boundsPeak33 = nodalCtrl.get3DSceneBounds();
+const panSnapAfterOffDet = [state.detPanX, state.detPanY];
+
+console.log(JSON.stringify({
+  selectedId1: state.selectedPeakId,
+  glideFramesPeak1,
+  boundsPeak1: boundsPeak1.center,
+  hitAtCenter1Id: hitAtCenter1 ? hitAtCenter1.id : null,
+  boundsAfterPan: boundsAfterPan.center,
+  glideFramesPeak2,
+  boundsPeak2: boundsPeak2.center,
+  hitAtCenter2Id: hitAtCenter2 ? hitAtCenter2.id : null,
+  boundsReset: boundsReset.center,
+  zoomAfterCrosshairsReset,
+  detChiAfter3DClick,
+  pk1FocusedScreen: [pk1FocusedScreenX, pk1FocusedScreenY],
+  detBoxCenter,
+  boundsPeak33: boundsPeak33.center,
+  panSnapBeforeOffDet,
+  panSnapAfterOffDet,
+}));
+"""
+    )
+    js_path = tmp_path / "focus_3d_on_det_click.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["glideFramesPeak1"] >= 2
+    assert np.allclose(out["boundsPeak1"], [0.06, -0.04, 0.08], atol=1e-4)
+    assert out["hitAtCenter1Id"] == 11
+    assert (
+        np.linalg.norm(np.array(out["boundsAfterPan"]) - np.array([0.06, -0.04, 0.08]))
+        > 0.01
+    )
+    # Clicking second detector peak re-focuses 3D view onto G(-4, 1, 2) = [-0.08, 0.02, 0.04]
+    assert out["glideFramesPeak2"] >= 2
+    assert np.allclose(out["boundsPeak2"], [-0.08, 0.02, 0.04], atol=1e-4)
+    assert out["hitAtCenter2Id"] == 22
+    # Reset 3D crosshairs restores origin without resetting zoom level
+    assert np.allclose(out["boundsReset"], [0.0, 0.0, 0.0], atol=1e-6)
+    assert np.isclose(out["zoomAfterCrosshairsReset"], 0.85, atol=1e-6)
+    # Reverse direction: clicking peak #11 in 3D centers zoomed detector both horizontally and vertically!
+    assert np.isclose(out["detChiAfter3DClick"], -80.0, atol=1e-4)
+    assert np.allclose(out["pk1FocusedScreen"], out["detBoxCenter"], atol=1e-3)
+    # Clicking off-detector peak #33 in 3D focuses 3D on [0, 0.10, 0] without moving detector pan!
+    assert np.allclose(out["boundsPeak33"], [0.0, 0.10, 0.0], atol=1e-4)
+    assert np.allclose(out["panSnapAfterOffDet"], out["panSnapBeforeOffDet"], atol=1e-6)
+
+
+def test_virtual_goniometer_planning_gimbal_lock_horns_and_image_warp(tmp_path: Path):
+    """Verify lock button (locked by default), direct DOF angle controls, continuous Euler & Kappa gimbal-lock breaking, stationary 3D & Wulff Ewald horns, virtual peak reprediction, and detector image warping."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    from subhkl.config import beamlines
+    from subhkl.instrument.detector import Detector
+    from subhkl.viz.rainbow_zones import _encode_panel_textures
+
+    # Build a synthetic MANDI payload with 2 banks (bank 19 and bank 32), crystal UB, and recorded panel geometry
+    det_cfgs = {}
+    detectors = {}
+    for bid in (19, 32):
+        raw = dict(beamlines["MANDI"][str(bid)])
+        det = Detector(raw)
+        detectors[bid] = det
+        det_cfgs[str(bid)] = {
+            "panel_type": raw.get("panel", "flat"),
+            "m": int(det.m),
+            "n": int(det.n),
+            "width": float(det.width),
+            "height": float(det.height),
+            "center": [float(x) for x in det.center],
+            "uhat": [float(x) for x in det.uhat],
+            "vhat": [float(x) for x in det.vhat],
+        }
+    panels, _ = _encode_panel_textures(
+        detectors, None, None, None, None, None, encode_images=False
+    )
+
+    payload = build_rainbow_zone_payload()
+    ub = np.diag([0.08, 0.08, 0.08]).tolist()
+    payload.update(
+        {
+            "artifact_kind": "solve",
+            "instrument": "MANDI",
+            "ki": [0.0, 0.0, 1.0],
+            "wavelength_range": [1.8, 4.5],
+            "d_min": 2.2,
+            "frame_index": 0,
+            "frames": [
+                {
+                    "index": 0,
+                    "label": "Run 0",
+                    "motor_summary": "ω=15.0° χ=25.0° φ=-10.0°",
+                }
+            ],
+            "ub_matrix": ub,
+            "u_matrix": np.eye(3).tolist(),
+            "b_matrix": ub,
+            "detector_configs": det_cfgs,
+            "panels": panels,
+            "zones": [
+                {
+                    "zone_id": 0,
+                    "uvw": [0, 1, 0],
+                    "label": "[0 1 0]",
+                    "color": "#ff477e",
+                    "order": 1,
+                    "n_peaks": 4,
+                    "angular_rms_deg": 0.0,
+                    "detector_segments": [],
+                }
+            ],
+            "goniometer_kinematics": {
+                "instrument": "MANDI",
+                "axes": [
+                    {
+                        "name": "omega",
+                        "axis": [0.0, 1.0, 0.0],
+                        "sense": 1.0,
+                        "editable": True,
+                        "fixed_angle_deg": None,
+                    },
+                    {
+                        "name": "chi",
+                        "axis": [0.0, 0.0, 1.0],
+                        "sense": 1.0,
+                        "editable": True,
+                        "fixed_angle_deg": None,
+                    },
+                    {
+                        "name": "phi",
+                        "axis": [0.0, 1.0, 0.0],
+                        "sense": 1.0,
+                        "editable": True,
+                        "fixed_angle_deg": None,
+                    },
+                ],
+                "angles_deg": [15.0, 25.0, -10.0],
+                "angles_per_run": {"0": [15.0, 25.0, -10.0]},
+                "residual_R": np.eye(3).tolist(),
+                "residual_R_per_run": {"0": np.eye(3).tolist()},
+            },
+        }
+    )
+    html = render_rainbow_html(payload)
+    assert 'id="btn-gonio-lock"' not in html
+    assert 'id="btn-gonio-reset"' in html
+    assert "🔒" not in html and "🔓" not in html
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html)[-1]
+    idx_close = inline_js.rfind("})();")
+    assert idx_close > 0
+    instrumented_js = (
+        inline_js[:idx_close]
+        + """
+globalThis.__rzGonio = {
+  DATA, PANELS, PEAKS, bankCanvases, state, nodalCtrl,
+  getActiveGoniometerR, getFrameTrueGoniometerR, evalVirtualGoniometerR,
+  getGonioAxisLocks, setGonioAxisLocked, toggleGonioAxisLock,
+  applyGoniometerAngleChange, stepVirtualGoniometerByLabRotVec,
+  resetVirtualGoniometerToFrame, syncVirtualGonioFromFrame,
+  getLabEwaldHorns, buildWarpedPanelScreenGrid, detToScreen,
+  projectLabUnitToWulff, renderDetectorCanvas, renderStereoInset,
+  syncWulffUI, syncNodalUI, updateHUD, mat3Mul, mat3T, mat3Vec,
+  rodriguesMat3, so3LogVec,
+};
+"""
+        + inline_js[idx_close:]
+    )
+
+    vm_js = (
+        r"""
+const elems = new Map();
+let activeElement = null;
+const detDrawCalls = [];
+const stereoStrokePolys = [];
+let curPath = [];
+
+function makeCtx(kind) {
+  return {
+    save() {}, restore() {},
+    beginPath() { curPath = []; },
+    closePath() {},
+    moveTo(x, y) { curPath.push([x, y]); },
+    lineTo(x, y) { curPath.push([x, y]); },
+    arc(x, y, r) {},
+    ellipse() {},
+    quadraticCurveTo(cx, cy, x, y) { curPath.push([x, y]); },
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y) { curPath.push([x, y]); },
+    rect() {}, roundRect() {},
+    stroke() {
+      if (kind === "stereo" && curPath.length >= 2) {
+        stereoStrokePolys.push({ strokeStyle: String(this.strokeStyle || ""), pts: curPath.map(p => [p[0], p[1]]) });
+      }
+    },
+    fill() {}, clip() { if (kind !== "stereo") detDrawCalls.push({ op: "clip" }); },
+    fillRect() {}, strokeRect() {}, clearRect() {},
+    fillText() {}, strokeText() {}, setLineDash() {},
+    setTransform(a, b, c, d, e, f) {
+      if (kind !== "stereo") this._xf = [a, b, c, d, e, f];
+    },
+    transform(a, b, c, d, e, f) {
+      if (kind !== "stereo") this._xf = [a, b, c, d, e, f];
+    },
+    scale() {}, translate() {}, rotate() {},
+    drawImage(...args) {
+      if (kind !== "stereo") detDrawCalls.push({ op: "drawImage", argc: args.length });
+    },
+    measureText(s) { return { width: String(s || "").length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    createPattern() { return {}; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(w * h * 4) }; },
+    putImageData() {},
+  };
+}
+
+function makeEl(idOrTag) {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id: idOrTag,
+    tagName: String(idOrTag || "DIV").toUpperCase(),
+    type: "text",
+    value: "", min: "0.05", max: "0.95", step: "0.01",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(idOrTag === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() { activeElement = el; },
+    blur() { if (activeElement === el) activeElement = null; el.dispatchEvent({ type: "blur", target: el }); },
+    select() {}, remove() {},
+    replaceWith(newEl) {
+      const p = el.parentElement;
+      if (p && Array.isArray(p.children)) {
+        const idx = p.children.indexOf(el);
+        if (idx >= 0) {
+          p.children[idx] = newEl;
+          newEl.parentElement = p;
+        }
+      }
+    },
+    appendChild(ch) { this.children.push(ch); ch.parentElement = el; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    getBoundingClientRect() {
+      if (idOrTag === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(idOrTag === "canvas-stereo" ? "stereo" : (idOrTag === "canvas-detector" ? "det" : "other"));
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  let _txt = "";
+  let _html = "";
+  Object.defineProperty(el, "textContent", {
+    get() { return _txt; },
+    set(v) {
+      _txt = String(v ?? "");
+      if (_txt === "") {
+        for (const c of el.children) c.parentElement = null;
+        el.children = [];
+      }
+    }
+  });
+  Object.defineProperty(el, "innerHTML", {
+    get() { return _html; },
+    set(v) {
+      _html = String(v ?? "");
+      if (_html === "") {
+        for (const c of el.children) c.parentElement = null;
+        el.children = [];
+      }
+    }
+  });
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let rafQueue = [];
+let nextRafId = 1;
+globalThis.requestAnimationFrame = (fn) => { const id = nextRafId++; rafQueue.push({ id, fn }); return id; };
+globalThis.cancelAnimationFrame = (id) => { rafQueue = rafQueue.filter(it => it.id !== id); };
+function drainRaf(maxFrames = 60) {
+  let frames = 0;
+  while (rafQueue.length > 0 && frames < maxFrames) {
+    const batch = rafQueue.slice();
+    rafQueue = [];
+    for (const item of batch) item.fn();
+    frames++;
+  }
+  return frames;
+}
+globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  get activeElement() { return activeElement; },
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + r"""
+const G = globalThis.__rzGonio;
+const {
+  DATA, PANELS, PEAKS, bankCanvases, state, nodalCtrl,
+  getActiveGoniometerR, getFrameTrueGoniometerR, evalVirtualGoniometerR,
+  getGonioAxisLocks, setGonioAxisLocked, toggleGonioAxisLock,
+  applyGoniometerAngleChange, stepVirtualGoniometerByLabRotVec,
+  resetVirtualGoniometerToFrame, syncVirtualGonioFromFrame,
+  getLabEwaldHorns, buildWarpedPanelScreenGrid, detToScreen,
+  projectLabUnitToWulff, renderDetectorCanvas, renderStereoInset,
+  syncWulffUI, syncNodalUI, updateHUD, mat3Mul, mat3T, mat3Vec,
+  rodriguesMat3, so3LogVec,
+} = G;
+
+// Attach mock loaded textures to panels so detector texture rendering & warping execute
+for (const pn of PANELS) {
+  const tc = makeEl("canvas");
+  tc.width = 32;
+  tc.height = 32;
+  bankCanvases.set(pn.bank, tc);
+}
+// Align R_frame with initial kinematics [15, 25, -10]
+syncVirtualGonioFromFrame(true);
+const R_init = evalVirtualGoniometerR([15.0, 25.0, -10.0]);
+DATA.goniometer_R = R_init;
+DATA.goniometer_R_per_run = { "0": R_init };
+resetVirtualGoniometerToFrame();
+drainRaf();
+
+function collectTextRecursive(node) {
+  let out = String(node?.textContent || "");
+  for (const ch of (node?.children || [])) out += collectTextRecursive(ch);
+  return out;
+}
+
+// 1. Default state: ALL per-axis locks active by default, stylized vector SVGs (zero emojis!), no steppers when locked
+const defaultLocked = state.goniometerLocked === true;
+const defaultAxisLocks = getGonioAxisLocks().slice();
+const gonioPill = getEl("hud-gonio-pill");
+const valGonio = getEl("val-gonio");
+const dofList0 = valGonio.children[0];
+const dofChipCount = dofList0 ? dofList0.children.length : 0;
+const defaultSvgStates = dofList0.children.map(ch => {
+  const lockBtn = ch.children[0];
+  const svg = lockBtn.children[0];
+  return {
+    tag: svg.tagName,
+    stateAttr: svg.getAttribute("data-lock-state"),
+    ariaPressed: lockBtn.getAttribute("aria-pressed"),
+    childCountWhenLocked: ch.children.length, // [lockBtn, nameEl, valSpan] (no stepCol while locked!)
+  };
+});
+const hasAnyLockEmoji = /[\u{1F512}\u{1F513}]/u.test(collectTextRecursive(gonioPill));
+
+// 1b. Unlock ONLY omega (axis 0) -> selective 1-axis sweep keeps chi & phi strictly locked!
+dofList0.children[0].children[0].click();
+drainRaf();
+const singleAxisUnlockedState = state.goniometerLocked === false;
+const singleAxisLocks = getGonioAxisLocks().slice(); // [false, true, true]
+const pillUnlockedClass = gonioPill.classList.contains("unlocked");
+const dofList1 = valGonio.children[0];
+const omegaSvgAfterUnlock = dofList1.children[0].children[0].children[0].getAttribute("data-lock-state");
+const chiSvgStillLocked = dofList1.children[1].children[0].children[0].getAttribute("data-lock-state");
+const omegaChildrenWhenUnlocked = dofList1.children[0].children.length; // [lockBtn, nameEl, valBtn, stepCol]
+const chiChildrenWhenLocked = dofList1.children[1].children.length;     // [lockBtn, nameEl, valSpan]
+
+// Sweep 3D rotation while ONLY omega is unlocked -> chi (25.0) and phi (-10.0) stay completely unchanged!
+stepVirtualGoniometerByLabRotVec([0.12, 0.20, -0.15]);
+const omegaSweptOnly = state.gonioAnglesDeg.slice();
+resetVirtualGoniometerToFrame();
+drainRaf();
+
+// Unlock chi & phi as well via their individual per-axis SVG lock buttons
+valGonio.children[0].children[1].children[0].click();
+valGonio.children[0].children[2].children[0].click();
+drainRaf();
+const allThreeAxisLocks = getGonioAxisLocks().slice(); // [false, false, false]
+
+// 2. Direct motor angle controls on unlocked chips: stylized SVG up/down stepper + click-to-type unrestricted >360 deg angle!
+const omegaChip = valGonio.children[0].children[0]; // [lockBtn, nameEl, valBtn, stepCol]
+const omegaStepUp = omegaChip.children[3].children[0];
+const stepUpUsesSvg = omegaStepUp.children[0]?.tagName === "SVG";
+omegaStepUp.click();
+drainRaf();
+const omegaAfterStepUp = state.gonioAnglesDeg[0]; // 15.0 + 1.0 = 16.0
+
+// Click-to-type exact unrestricted angle (e.g. 405.5 deg > 2*pi, no axis limits!)
+const chiChip = valGonio.children[0].children[1];
+const chiValSpan = chiChip.children[2];
+chiValSpan.click();
+const chiInput = chiChip.children.find(c => c.tagName === "INPUT");
+chiInput.value = "405.5";
+chiInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {}, stopPropagation() {} });
+drainRaf();
+const chiAfterDirectEntry = state.gonioAnglesDeg[1];
+
+// Reset button restores frame angles [15, 25, -10] while keeping current lock selections
+getEl("btn-gonio-reset").click();
+drainRaf();
+const anglesAfterReset = state.gonioAnglesDeg.slice();
+
+// 3. Stationary Ewald "horns" in BOTH 3D Reciprocal Space & 2D Wulff Sphere while crystal peaks rotate through
+state.showStereo = true;
+state.wulffExpanded = true;
+state.stereoViewMode = "recip3d";
+state.wulffYawDeg = 22.0;
+state.wulffPitchDeg = -16.0;
+syncWulffUI();
+syncNodalUI();
+
+// Also pan 3D view off-origin first to verify rebindLabFixedCenter keeps horns stationary even off-origin!
+renderStereoInset(true);
+nodalCtrl.panByScreenDelta(30.0, -20.0, 600.0, 600.0);
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+// Capture 3D Ewald horn amber polylines ("rgba(251, 191, 36, ...)") BEFORE virtual rotation
+const horn3DBefore = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+const yawBefore = state.wulffYawDeg;
+const pitchBefore = state.wulffPitchDeg;
+const predHklBefore = G.PEAKS.slice(0, 8).map(p => `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+
+// Rotate virtual goniometer via 3D canvas mouse drag while UNLOCKED!
+const stereoCanvas = getEl("canvas-stereo");
+const sRect = stereoCanvas.getBoundingClientRect();
+stereoCanvas.dispatchEvent({ type: "mousedown", button: 0, buttons: 1, clientX: sRect.left + 260, clientY: sRect.top + 300, preventDefault() {} });
+for (let step = 1; step <= 6; step++) {
+  stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 1, clientX: sRect.left + 260 + step * 14, clientY: sRect.top + 300 - step * 8, preventDefault() {} });
+}
+drainRaf();
+
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+const horn3DAfter = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+const yawAfter3DDrag = state.wulffYawDeg;
+const pitchAfter3DDrag = state.wulffPitchDeg;
+const predHklAfter = G.PEAKS.slice(0, 8).map(p => `${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+
+// Measure max screen-pixel drift of 3D Ewald horns before vs after rotating crystal!
+let maxHorn3DDriftPx = 0.0;
+for (let i = 0; i < horn3DBefore.length; i++) {
+  for (let j = 0; j < horn3DBefore[i].length; j++) {
+    const dx = horn3DBefore[i][j][0] - horn3DAfter[i][j][0];
+    const dy = horn3DBefore[i][j][1] - horn3DAfter[i][j][1];
+    maxHorn3DDriftPx = Math.max(maxHorn3DDriftPx, Math.hypot(dx, dy));
+  }
+}
+
+// Now switch to 2D Wulff view and verify Wulff Ewald horns stay stationary under unlocked Wulff mouse drag!
+state.stereoViewMode = "wulff2d";
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+const hornWulffBefore = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+stereoCanvas.dispatchEvent({ type: "mousedown", button: 0, buttons: 1, clientX: sRect.left + 300, clientY: sRect.top + 300, preventDefault() {} });
+for (let step = 1; step <= 5; step++) {
+  stereoCanvas.dispatchEvent({ type: "mousemove", buttons: 1, clientX: sRect.left + 300 - step * 12, clientY: sRect.top + 300 + step * 9, preventDefault() {} });
+}
+stereoStrokePolys.length = 0;
+renderStereoInset(true);
+const hornWulffAfter = stereoStrokePolys.filter(s => s.strokeStyle.startsWith("rgba(251, 191, 36,")).map(s => s.pts);
+let maxHornWulffDriftPx = 0.0;
+for (let i = 0; i < hornWulffBefore.length; i++) {
+  for (let j = 0; j < hornWulffBefore[i].length; j++) {
+    maxHornWulffDriftPx = Math.max(
+      maxHornWulffDriftPx,
+      Math.hypot(hornWulffBefore[i][j][0] - hornWulffAfter[i][j][0], hornWulffBefore[i][j][1] - hornWulffAfter[i][j][1])
+    );
+  }
+}
+
+// 4. Detector image warping: overlaps at R_virt === R_frame (DeltaR = I), rotates smoothly when R_virt != R_frame!
+state.detAlpha = 0.85;
+detDrawCalls.length = 0;
+resetVirtualGoniometerToFrame();
+drainRaf();
+const unwarpedClipCalls = detDrawCalls.filter(c => c.op === "clip").length;
+const unwarpedDrawCalls = detDrawCalls.filter(c => c.op === "drawImage").length;
+
+// Check exact pixel identity of buildWarpedPanelScreenGrid at DeltaR = I
+const kiVec = [0, 0, 1];
+const gridIdentity = buildWarpedPanelScreenGrid(PANELS[0], false, 0.0, [[1,0,0],[0,1,0],[0,0,1]], kiVec, 0.4, 600, 600);
+const [exactX0, exactY0] = detToScreen(PANELS[0].mesh[0][0][0], PANELS[0].mesh[0][0][1], 600, 600, 0.0);
+const identityOverlapErrPx = Math.hypot(gridIdentity[0][0][0] - exactX0, gridIdentity[0][0][1] - exactY0);
+
+// Now rotate omega by +12 deg -> DeltaR != I -> detector image content rotates via warped triangle mesh!
+const shiftedAngles = state.gonioAnglesDeg.slice();
+shiftedAngles[0] += 12.0;
+detDrawCalls.length = 0;
+applyGoniometerAngleChange(shiftedAngles, { dragging: false });
+drainRaf();
+const RvirtShift = getActiveGoniometerR();
+const RframeTrue = getFrameTrueGoniometerR();
+const DeltaR = mat3Mul(RvirtShift, mat3T(RframeTrue));
+const gridShifted = buildWarpedPanelScreenGrid(PANELS[0], false, 0.0, DeltaR, kiVec, 0.4, 600, 600);
+const warpedClipCalls = detDrawCalls.filter(c => c.op === "clip").length;
+const warpedDrawCalls = detDrawCalls.filter(c => c.op === "drawImage").length;
+detDrawCalls.length = 0;
+renderDetectorCanvas(true);
+const cachedWarpedBlitCalls = detDrawCalls.filter(c => c.op === "drawImage").length;
+
+// Verify warped image spot shifts in screen space relative to stationary panel outline!
+let xId = 0, yId = 0, xShifted = 0, yShifted = 0;
+for (let r = 0; r < gridIdentity.length; r++) {
+  let found = false;
+  for (let c = 0; c < gridIdentity[r].length; c++) {
+    if (gridIdentity[r][c] && gridShifted[r][c]) {
+      [xId, yId] = gridIdentity[r][c];
+      [xShifted, yShifted] = gridShifted[r][c];
+      found = true;
+      break;
+    }
+  }
+  if (found) break;
+}
+
+// 5. CONTINUOUS GIMBAL-LOCK BREAKING!
+// (A) Euler 3-circle (omega=Y, chi=Z, phi=Y) starting at EXACT gimbal lock [0, 0, 0] with all 3 axes unlocked:
+DATA.goniometer_R = [[1,0,0],[0,1,0],[0,0,1]];
+DATA.goniometer_R_per_run = { "0": [[1,0,0],[0,1,0],[0,0,1]] };
+DATA.goniometer_kinematics.angles_deg = [0.0, 0.0, 0.0];
+DATA.goniometer_kinematics.angles_per_run = { "0": [0.0, 0.0, 0.0] };
+DATA.goniometer_kinematics = Object.assign({}, DATA.goniometer_kinematics);
+syncVirtualGonioFromFrame(true);
+setGonioAxisLocked(0, false);
+setGonioAxisLocked(1, false);
+setGonioAxisLocked(2, false);
+let R_target_euler = evalVirtualGoniometerR([0.0, 0.0, 0.0]);
+const eulerMaxMotorJump = [0.0];
+for (let k = 0; k < 25; k++) {
+  const prevAng = state.gonioAnglesDeg.slice();
+  const dPsi = [0.02, 0.0, 0.0]; // Pure singular direction Lab +X (~1.15 deg per step, ~28.6 deg total)
+  R_target_euler = mat3Mul(rodriguesMat3([1, 0, 0], 0.02), R_target_euler);
+  stepVirtualGoniometerByLabRotVec(dPsi);
+  const stepJump = Math.max(
+    Math.abs(state.gonioAnglesDeg[0] - prevAng[0]),
+    Math.abs(state.gonioAnglesDeg[1] - prevAng[1]),
+    Math.abs(state.gonioAnglesDeg[2] - prevAng[2])
+  );
+  eulerMaxMotorJump[0] = Math.max(eulerMaxMotorJump[0], stepJump);
+}
+const R_achieved_euler = evalVirtualGoniometerR(state.gonioAnglesDeg);
+const eulerFinalChiDeg = state.gonioAnglesDeg[1];
+const eulerRotErrVec = so3LogVec(mat3Mul(R_target_euler, mat3T(R_achieved_euler)));
+const eulerTrackErrDeg = Math.hypot(eulerRotErrVec[0], eulerRotErrVec[1], eulerRotErrVec[2]) * 180.0 / Math.PI;
+
+// (B) CG4D Kappa 5-stage goniometer with solve.h5-style stripped names (no # flag on virtual stage alpha=45°!):
+//     User unlocks omega (DOF 0), kappa (DOF 2), phi (DOF 3) while keeping virtual stage alpha=45° (DOF 1) LOCKED!
+DATA.instrument = "CG4D";
+DATA.goniometer_R = [[1,0,0],[0,1,0],[0,0,1]];
+DATA.goniometer_R_per_run = { "0": [[1,0,0],[0,1,0],[0,0,1]] };
+DATA.goniometer_kinematics = {
+  instrument: "CG4D",
+  axes: [
+    { name: "CG4D:Mot:omega", axis: [0, 1, 0], sense: 1 },
+    { name: "CG4D:Mot:alpha", axis: [0, 0, 1], sense: 1 },
+    { name: "CG4D:Mot:kappa", axis: [0, 1, 0], sense: 1 },
+    { name: "CG4D:Mot:alpha", axis: [0, 0, 1], sense: -1 },
+    { name: "CG4D:Mot:phi", axis: [0, 1, 0], sense: 1 },
+  ],
+  angles_deg: [0.0, 45.0, 0.0, 45.0, 0.0],
+  angles_per_run: { "0": [0.0, 45.0, 0.0, 45.0, 0.0] },
+};
+syncVirtualGonioFromFrame(true);
+// Verify CG4D renders 4 per-axis lock chips: ω, α, κ, φ (all locked by default!)
+updateHUD();
+const cg4dChipLabels = valGonio.children[0].children.map(ch => ch.children[1].textContent);
+const cg4dDefaultLocks = getGonioAxisLocks().slice(); // [true, true, true, true]
+// Unlock ω (0), κ (2), φ (3), leaving rigid virtual stage α=45° (1) LOCKED!
+setGonioAxisLocked(0, false);
+setGonioAxisLocked(1, true);
+setGonioAxisLocked(2, false);
+setGonioAxisLocked(3, false);
+
+// At [0, 45, 0, 45, 0], j_omega=(0,1,0), j_kappa=(-sin45, cos45, 0), j_phi=(0,1,0) -> singular direction is j_omega x j_kappa = (0, 0, 1) (Lab +Z)!
+let R_target_kappa = evalVirtualGoniometerR(state.gonioAnglesDeg);
+let kappaMaxMotorJump = 0.0;
+for (let k = 0; k < 25; k++) {
+  const prevAng = state.gonioAnglesDeg.slice();
+  const dPsi = [0.0, 0.0, 0.02]; // Pure singular direction Lab +Z!
+  R_target_kappa = mat3Mul(rodriguesMat3([0, 0, 1], 0.02), R_target_kappa);
+  stepVirtualGoniometerByLabRotVec(dPsi);
+  for (const idx of [0, 2, 4]) {
+    kappaMaxMotorJump = Math.max(kappaMaxMotorJump, Math.abs(state.gonioAnglesDeg[idx] - prevAng[idx]));
+  }
+}
+const R_achieved_kappa = evalVirtualGoniometerR(state.gonioAnglesDeg);
+const kappaRotErrVec = so3LogVec(mat3Mul(R_target_kappa, mat3T(R_achieved_kappa)));
+const kappaTrackErrDeg = Math.hypot(kappaRotErrVec[0], kappaRotErrVec[1], kappaRotErrVec[2]) * 180.0 / Math.PI;
+const cg4dLockedAlphaPreserved = (
+  Math.abs(state.gonioAnglesDeg[1] - 45.0) < 1e-9 &&
+  Math.abs(state.gonioAnglesDeg[3] - 45.0) < 1e-9
+);
+const kappaOpenedDeg = state.gonioAnglesDeg[2];
+
+// (C) Selective single-axis sweep on CG4D: lock ω, α, κ and unlock ONLY φ (DOF 3) -> sweeps strictly φ!
+resetVirtualGoniometerToFrame();
+setGonioAxisLocked(0, true);
+setGonioAxisLocked(1, true);
+setGonioAxisLocked(2, true);
+setGonioAxisLocked(3, false);
+stepVirtualGoniometerByLabRotVec([0.15, 0.25, -0.18]);
+const cg4dPhiOnlyAngles = state.gonioAnglesDeg.slice();
+
+console.log(JSON.stringify({
+  defaultLocked,
+  defaultAxisLocks,
+  dofChipCount,
+  defaultSvgStates,
+  hasAnyLockEmoji,
+  singleAxisUnlockedState,
+  singleAxisLocks,
+  pillUnlockedClass,
+  omegaSvgAfterUnlock,
+  chiSvgStillLocked,
+  omegaChildrenWhenUnlocked,
+  chiChildrenWhenLocked,
+  omegaSweptOnly,
+  allThreeAxisLocks,
+  stepUpUsesSvg,
+  omegaAfterStepUp,
+  chiAfterDirectEntry,
+  anglesAfterReset,
+  horn3DCount: horn3DBefore.length,
+  maxHorn3DDriftPx,
+  yawUnchanged: Math.abs(yawAfter3DDrag - yawBefore) < 1e-9 && Math.abs(pitchAfter3DDrag - pitchBefore) < 1e-9,
+  peaksRotatedThroughHorns: JSON.stringify(predHklBefore) !== JSON.stringify(predHklAfter) && G.PEAKS.length > 0,
+  hornWulffCount: hornWulffBefore.length,
+  maxHornWulffDriftPx,
+  unwarpedClipCalls,
+  unwarpedDrawCalls,
+  warpedClipCalls,
+  warpedDrawCalls,
+  cachedWarpedBlitCalls,
+  identityOverlapErrPx,
+  imageShiftedPx: Math.hypot(xShifted - xId, yShifted - yId),
+  eulerFinalChiDeg,
+  eulerTrackErrDeg,
+  eulerMaxMotorJump: eulerMaxMotorJump[0],
+  cg4dChipLabels,
+  cg4dDefaultLocks,
+  cg4dLockedAlphaPreserved,
+  kappaOpenedDeg,
+  kappaTrackErrDeg,
+  kappaMaxMotorJump,
+  cg4dPhiOnlyAngles,
+}));
+"""
+    )
+    js_path = tmp_path / "virtual_goniometer_e2e.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1. Per-axis stylized SVG lock buttons (all locked by default, zero emojis, selective 1-axis unlocking)
+    assert out["defaultLocked"] is True
+    assert out["defaultAxisLocks"] == [True, True, True]
+    assert out["dofChipCount"] == 3
+    assert out["hasAnyLockEmoji"] is False
+    for svg_info in out["defaultSvgStates"]:
+        assert svg_info["tag"] == "SVG"
+        assert svg_info["stateAttr"] == "locked"
+        assert svg_info["ariaPressed"] == "true"
+        assert svg_info["childCountWhenLocked"] == 3
+    assert out["singleAxisUnlockedState"] is True
+    assert out["singleAxisLocks"] == [False, True, True]
+    assert out["pillUnlockedClass"] is True
+    assert out["omegaSvgAfterUnlock"] == "unlocked"
+    assert out["chiSvgStillLocked"] == "locked"
+    assert out["omegaChildrenWhenUnlocked"] == 4
+    assert out["chiChildrenWhenLocked"] == 3
+    # Only omega moved; locked chi (25.0) & phi (-10.0) remained invariant!
+    assert abs(out["omegaSweptOnly"][0] - 15.0) > 5.0
+    assert np.isclose(out["omegaSweptOnly"][1], 25.0, atol=1e-9)
+    assert np.isclose(out["omegaSweptOnly"][2], -10.0, atol=1e-9)
+    assert out["allThreeAxisLocks"] == [False, False, False]
+
+    # 2. Direct motor angle SVG up/down & unrestricted >2pi angle entry + reset
+    assert out["stepUpUsesSvg"] is True
+    assert np.isclose(out["omegaAfterStepUp"], 16.0, atol=1e-6)
+    assert np.isclose(out["chiAfterDirectEntry"], 405.5, atol=1e-6)
+    assert np.allclose(out["anglesAfterReset"], [15.0, 25.0, -10.0], atol=1e-6)
+
+    # 3. Stationary Ewald horns in 3D & Wulff while crystal peaks rotate through and repredict
+    assert out["horn3DCount"] >= 2
+    assert out["maxHorn3DDriftPx"] < 1e-9
+    assert out["yawUnchanged"] is True
+    assert out["peaksRotatedThroughHorns"] is True
+    assert out["hornWulffCount"] == 2
+    assert out["maxHornWulffDriftPx"] < 1e-9
+
+    # 4. Detector image content overlaps at frame R (DeltaR = I) and rotates smoothly under virtual R (with O(1) layer cache)
+    assert out["identityOverlapErrPx"] < 1e-4
+    assert out["warpedClipCalls"] > 10
+    assert out["warpedDrawCalls"] > 10
+    assert out["cachedWarpedBlitCalls"] == 1
+    assert out["imageShiftedPx"] > 8.0
+
+    # 5. Continuous Lie-bracket gimbal-lock breaking + CG4D locked virtual stage alpha=45° + selective single-axis sweep
+    assert abs(out["eulerFinalChiDeg"]) > 20.0
+    assert out["eulerTrackErrDeg"] < 2.2
+    assert out["eulerMaxMotorJump"] < 30.0  # smooth continuous path, no 180° flip!
+    assert out["cg4dChipLabels"] == ["ω", "α", "κ", "φ"]
+    assert out["cg4dDefaultLocks"] == [True, True, True, True]
+    assert out["cg4dLockedAlphaPreserved"] is True
+    assert abs(out["kappaOpenedDeg"]) > 25.0
+    assert out["kappaTrackErrDeg"] < 2.5
+    assert out["kappaMaxMotorJump"] < 30.0
+    # Selective φ-only sweep on CG4D leaves locked ω=0, α=45, κ=0 strictly untouched!
+    assert np.allclose(out["cg4dPhiOnlyAngles"][:4], [0.0, 45.0, 0.0, 45.0], atol=1e-9)
+    assert np.isclose(out["cg4dPhiOnlyAngles"][4], np.rad2deg(0.25), atol=0.15)
+
+
+def test_all_peaks_bragg_visibility_and_interactive_3d_roi_resize(tmp_path: Path):
+    """Verify All-Peaks scope, Peaks visibility switch preserving Antinode peaks, crosshairs Reset 3D, removed Wulff color selector, and interactive 3D spherical ROI resizing."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    # Cubic cell a = 10 Å (UB = diag(0.1, 0.1, 0.1)), d_min = 2.0 Å (|hkl| <= 5), lam_range = [1.0, 4.5] Å (2d > 1.0 Å always satisfied for d >= 2.0 Å).
+    # Reflection (2, 0, -2) satisfies Laue diffraction on the detector at R = I, while global Bragg antinode at (0, 0, +4) has G_z > 0 (blind zone at R = I!).
+    antinode_rows = np.array(
+        [
+            # Global Bragg antinode at blind-zone reflection (0, 0, 4) [d = 2.5 Å >= 2.0 Å, 2d = 5.0 Å > 1.0 Å, outside Ewald horn at R=I!]
+            [0.0, 0.0, 4.0, 85.0],
+            # Second Bragg antinode at detector-visible reflection (2, 0, -2)
+            [2.0, 0.0, -2.0, 62.0],
+        ],
+        dtype="<f4",
+    )
+    antinodes_b64 = base64.b64encode(antinode_rows.tobytes()).decode("ascii")
+    nodal_data = {
+        "has_phases": True,
+        "d_min": 2.0,
+        "roi": {
+            "mode": "origin",
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 0.25,
+            "mean_g_star": 0.10,
+        },
+        "brick": {
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 0.25,
+            "mean_g_star": 0.10,
+        },
+        "antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
+        "bragg_antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinodes_count": 2,
+        "bragg_antinodes_b64": antinodes_b64,
+    }
+    payload = {
+        "instrument": "MANDI",
+        "space_group": "P 1",
+        "unit_cell": [10.0, 10.0, 10.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [1.0, 4.5],
+        "d_min": 2.0,
+        "mtz_has_phases": True,
+        "nodal_data": nodal_data,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [2, 0, -2],
+                "asu_hkl": [2, 0, 2],
+                "det_x": 90.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 3.5355,
+                "wavelength": 3.5355,
+                "intensity": 240.0,
+                "sigma": 6.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+                "q_hat_lab": [0.707107, 0.0, -0.707107],
+            },
+            {
+                "id": 2,
+                "hkl": [1, 1, -2],
+                "asu_hkl": [1, 1, 2],
+                "det_x": 65.0,
+                "det_y": 0.12,
+                "det_el": 7.0,
+                "d_spacing": 4.0825,
+                "wavelength": 3.3333,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.408248, 0.408248, -0.816497],
+                "q_hat_lab": [0.408248, 0.408248, -0.816497],
+            },
+        ],
+        "sample_peaks": [
+            {
+                "id": 1,
+                "run_index": 0,
+                "hkl": [2, 0, -2],
+                "asu_hkl": [2, 0, 2],
+                "d_spacing": 3.5355,
+                "wavelength": 3.5355,
+                "intensity": 240.0,
+                "sigma": 6.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+            },
+            {
+                "id": 2,
+                "run_index": 0,
+                "hkl": [1, 1, -2],
+                "asu_hkl": [1, 1, 2],
+                "d_spacing": 4.0825,
+                "wavelength": 3.3333,
+                "intensity": 180.0,
+                "sigma": 5.0,
+                "q_hat": [0.408248, 0.408248, -0.816497],
+            },
+        ],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    # 1. Verify UI HTML invariants
+    assert "sel-wulff-color" not in html_doc
+    assert 'id="sel-spot-color"' in html_doc
+    assert 'id="slider-nodal-roi"' not in html_doc
+    assert 'id="btn-nodal-peaks"' in html_doc
+    assert (
+        re.search(
+            r'id="btn-nodal-reset"[^>]*class="nodal-reset-icon-btn"[^>]*>\s*<svg\b',
+            html_doc,
+        )
+        is not None
+    )
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzAllPeaks = { state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState, findNearestPeakDetector, findNearestPeakWulff, detToScreen, getPeakVert, PEAKS, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const winListeners = {};
+const detArcs = [];
+const stereoArcs = [];
+function makeCtx(kind) {
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {},
+    arc(x, y, r) {
+      if (kind === "det") detArcs.push({ x, y, r });
+      if (kind === "stereo") stereoArcs.push({ x, y, r });
+    },
+    ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {}, stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+    setLineDash() {}, fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0", max: "1000", step: "1",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    setPointerCapture() {}, releasePointerCapture() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      if (id === "slider-antinode-pct") return { left: 200, top: 0, right: 268, bottom: 18, width: 68, height: 18 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo" ? "stereo" : (id === "canvas-detector" ? "det" : "other"));
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchWindowEvent = (evObj) => { (winListeners[evObj.type] || []).forEach(fn => fn(evObj)); };
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  activeElement: null,
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const {
+  state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState,
+  findNearestPeakDetector, detToScreen, getPeakVert, PEAKS,
+  syncWulffUI, syncNodalUI, renderStereoInset, renderDetector,
+} = globalThis.__rzAllPeaks;
+
+state.showStereo = true;
+state.wulffExpanded = true;
+state.stereoViewMode = "recip3d";
+state.showAntinodes = true;
+state.antinodePercentile = 0.50;
+syncWulffUI();
+syncNodalUI();
+
+// A. Cycle #btn-wulff-scope: 1-Frame -> All-Runs -> All-Peaks -> 1-Frame
+const btnScope = getEl("btn-wulff-scope");
+const scope0 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
+btnScope.click();
+const scope1 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
+btnScope.click();
+const scope2 = { mode: state.wulffScope, lbl: btnScope.textContent, count: getWulffPoolCache().uniquePeaks.length };
+// Verify blind-zone reflection (0, 0, 4) [G_z > 0, outside Ewald horn at R=I!] is present in All-Peaks!
+const allPool = getAllReciprocalPeaksPool();
+const blindAntinodePeak = allPool.find(p => p.hkl[0] === 0 && p.hkl[1] === 0 && p.hkl[2] === 4);
+btnScope.click();
+const scope3 = { mode: state.wulffScope, lbl: btnScope.textContent };
+
+// Switch back to All-Peaks for global Bragg antinode inspection
+state.wulffScope = "all_peaks";
+syncWulffUI();
+
+// B. Peaks visibility switch (#btn-nodal-peaks): ON by default -> toggling OFF hides ordinary peaks while keeping Antinode-highlighted peaks!
+const defaultShowPeaks = state.showBraggPeaks === true && getEl("btn-nodal-peaks").classList.contains("active-btn");
+renderStereoInset(true);
+// Count clickable 3D Bragg peaks with Peaks ON vs Peaks OFF
+const count3DPeaks = () => {
+  let n = 0;
+  const seen = new Set();
+  for (const a of stereoArcs) {
+    const h = nodalCtrl.findNearestPeak3D(a.x, a.y);
+    if (h && !seen.has(h.id)) { seen.add(h.id); n++; }
+  }
+  return { count: n, hkls: Array.from(seen).map(id => { const p = allPool.find(x => x.id === id); return p ? p.hkl : null; }) };
+};
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const recipPeaksOn = count3DPeaks();
+
+// Detector hit-test for Antinode peak #1 (2,0,-2) vs ordinary non-Antinode peak #2 (1,1,-2)
+renderDetector();
+const [p1x, p1y] = detToScreen(PEAKS[0].det_x, getPeakVert(PEAKS[0]), 600, 600, 0.0);
+const [p2x, p2y] = detToScreen(PEAKS[1].det_x, getPeakVert(PEAKS[1]), 600, 600, 0.0);
+const detHitOn1 = findNearestPeakDetector(p1x, p1y);
+const detHitOn2 = findNearestPeakDetector(p2x, p2y);
+
+// Toggle Peaks OFF via #btn-nodal-peaks!
+getEl("btn-nodal-peaks").click();
+const toggledShowPeaks = state.showBraggPeaks;
+const btnPeaksActiveAfterToggle = getEl("btn-nodal-peaks").classList.contains("active-btn");
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const recipPeaksOff = count3DPeaks();
+
+// Also check 2D Wulff view when Peaks is OFF: only Antinode-matched reflections survive,
+// and clicking #btn-nodal-antinodes toggles highlights cleanly without forcing 3D mode!
+state.stereoViewMode = "wulff2d";
+const wulffVisOff = getWulffLodState().visiblePeaks.slice();
+renderStereoInset(true);
+const detHitOff1 = findNearestPeakDetector(p1x, p1y); // Antinode-matched peak (2,0,-2) MUST remain selectable!
+const detHitOff2 = findNearestPeakDetector(p2x, p2y); // Ordinary peak (1,1,-2) MUST be hidden!
+getEl("btn-nodal-antinodes").click();
+const modeStayedWulffAfterAntiClick = (state.stereoViewMode === "wulff2d" && state.showAntinodes === false);
+getEl("btn-nodal-antinodes").click();
+
+// Turn Peaks back ON and return to 3D Reciprocal Space
+getEl("btn-nodal-peaks").click();
+state.stereoViewMode = "recip3d";
+renderStereoInset(true);
+
+// C. Verify 3D ROI sphere / resize controls are completely removed while wheel zoom adjusts 3D camera zoom directly!
+const hasRoiHitTester = typeof nodalCtrl.hitTestRoiSphere3D === "function";
+const stereoCanvas = getEl("canvas-stereo");
+const sRect = stereoCanvas.getBoundingClientRect();
+const zoomBeforeWheel = state.recip3dZoom;
+stereoCanvas.dispatchEvent({
+  type: "wheel",
+  deltaY: -100,
+  clientX: sRect.left + 300,
+  clientY: sRect.top + 300,
+  preventDefault() {},
+});
+const zoomAfterWheel = state.recip3dZoom;
+
+// D. Full-DOM check that #slider-antinode-pct ignores unpressed mouse movements (buttons: 0)
+const slAnti = getEl("slider-antinode-pct");
+slAnti.dispatchEvent({ type: "pointerdown", button: 0, buttons: 1, pointerId: 3, clientX: 205, preventDefault() {} });
+const tauPctOnDown = state.antinodePercentile;
+slAnti.dispatchEvent({ type: "pointermove", buttons: 0, pointerId: 3, clientX: 263, preventDefault() {} });
+const tauPctAfterHover = state.antinodePercentile;
+
+console.log(JSON.stringify({
+  scope0, scope1, scope2, scope3,
+  blindAntinodePeakFound: Boolean(blindAntinodePeak),
+  blindAntinodeOutOfHorn: blindAntinodePeak ? blindAntinodePeak._inEwaldHorn === false : false,
+  modeStayedWulffAfterAntiClick,
+  defaultShowPeaks,
+  toggledShowPeaks,
+  btnPeaksActiveAfterToggle,
+  recipPeaksOnCount: recipPeaksOn.count,
+  recipPeaksOffCount: recipPeaksOff.count,
+  recipPeaksOffHkls: recipPeaksOff.hkls,
+  wulffVisOffCount: wulffVisOff.length,
+  detHitOn1Id: detHitOn1 ? detHitOn1.id : null,
+  detHitOn2Id: detHitOn2 ? detHitOn2.id : null,
+  detHitOff1Id: detHitOff1 ? detHitOff1.id : null,
+  detHitOff2Id: detHitOff2 ? detHitOff2.id : null,
+  hasRoiHitTester,
+  zoomBeforeWheel,
+  zoomAfterWheel,
+  tauPctOnDown,
+  tauPctAfterHover,
+}));
+"""
+    )
+    js_path = tmp_path / "all_peaks_peaks_switch_roi_resize.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # A. 3-state scope toggle: 1-Frame -> All-Runs -> All-Peaks -> 1-Frame
+    assert out["scope0"]["mode"] == "single_frame" and out["scope0"]["lbl"] == "1-Frame"
+    assert out["scope1"]["mode"] == "all_runs" and out["scope1"]["lbl"] == "All-Runs"
+    assert out["scope2"]["mode"] == "all_peaks" and out["scope2"]["lbl"] == "All-Peaks"
+    assert out["scope2"]["count"] > 200  # full |hkl| <= 5 reciprocal sphere!
+    assert out["scope3"]["mode"] == "single_frame" and out["scope3"]["lbl"] == "1-Frame"
+    assert out["blindAntinodePeakFound"] is True
+    assert out["modeStayedWulffAfterAntiClick"] is True
+
+    # B. Peaks visibility switch: ON by default; OFF hides ordinary peaks while keeping Antinode-highlighted peaks!
+    assert out["defaultShowPeaks"] is True
+    assert out["toggledShowPeaks"] is False
+    assert out["btnPeaksActiveAfterToggle"] is False
+    assert out["recipPeaksOnCount"] > 50
+    assert (
+        1 <= out["recipPeaksOffCount"] <= 4
+    )  # ONLY Antinode-matched peaks (+ Friedel mates if any) remain!
+    assert any(h == [0, 0, 4] or h == [2, 0, -2] for h in out["recipPeaksOffHkls"])
+    assert out["detHitOn1Id"] == 1 and out["detHitOn2Id"] == 2
+    assert (
+        out["detHitOff1Id"] == 1
+    )  # Antinode-highlighted peak stays visible & selectable!
+    assert out["detHitOff2Id"] is None  # Ordinary Bragg peak hidden!
+
+    # C. ROI sphere removed; wheel adjusts 3D camera zoom directly
+    assert out["hasRoiHitTester"] is False
+    assert out["zoomAfterWheel"] > out["zoomBeforeWheel"] * 1.05
+
+    # D. Tau percentile slider ignores unpressed cursor movement (anti-jump re-grab keeps 0.50)
+    assert np.isclose(out["tauPctOnDown"], 0.50, atol=1e-6)
+    assert np.isclose(out["tauPctAfterHover"], 0.50, atol=1e-6)
+
+
+def test_all_peaks_lod_and_solid_dashed_roi_boundary_resize(tmp_path: Path):
+    """Verify All-Peaks Wulff/3D LOD pruning, constant-thickness solid/dashed ROI boundary, two-triangle cursor, unpressed-cursor immunity, and zero Morse ellipsoids."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    # Large cell (a = 22 Å, UB = diag(0.04545, ...)) with d_min = 1.6 Å -> > 8,000 reflections in All-Peaks!
+    a_star = 1.0 / 22.0
+    antinode_rows = np.array(
+        [
+            [2.0, 0.0, -2.0, 95.0],
+            [-1.0, 2.0, 0.0, -88.0],
+        ],
+        dtype="<f4",
+    )
+    antinodes_b64 = base64.b64encode(antinode_rows.tobytes()).decode("ascii")
+    nodal_data = {
+        "has_phases": True,
+        "d_min": 1.6,
+        "roi": {
+            "mode": "origin",
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 4.5 * a_star,
+            "mean_g_star": a_star,
+        },
+        "brick": {
+            "center_g": [0.0, 0.0, 0.0],
+            "radius_g": 4.5 * a_star,
+            "mean_g_star": a_star,
+        },
+        "antinode_quantiles": [float(i) for i in range(101)],
+        "antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
+        "bragg_antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "bragg_antinodes_count": 2,
+        "bragg_antinodes_b64": antinodes_b64,
+    }
+    payload = {
+        "instrument": "MANDI",
+        "space_group": "P 1",
+        "unit_cell": [22.0, 22.0, 22.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[a_star, 0.0, 0.0], [0.0, a_star, 0.0], [0.0, 0.0, a_star]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [0.8, 5.0],
+        "d_min": 1.6,
+        "mtz_has_phases": True,
+        "nodal_data": nodal_data,
+        "panels": [
+            {
+                "bank": 1,
+                "x_min": -170.0,
+                "x_max": 170.0,
+                "y_min": -0.35,
+                "y_max": 0.35,
+                "el_min": -38.0,
+                "el_max": 38.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [2, 0, -2],
+                "asu_hkl": [2, 0, 2],
+                "det_x": 90.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 7.778,
+                "wavelength": 3.5,
+                "intensity": 320.0,
+                "sigma": 8.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+                "q_hat_lab": [0.707107, 0.0, -0.707107],
+            }
+        ],
+        "sample_peaks": [],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    assert 'id="slider-morse-mahal"' not in html_doc
+    assert 'id="lbl-morse-mahal"' not in html_doc
+
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzLodResize = { state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState, syncWulffUI, syncNodalUI, renderStereoInset, renderDetector };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const winListeners = {};
+const stereoStrokes = [];
+const detStrokes = [];
+const stereoArcs = [];
+function makeCtx(kind) {
+  let curDash = [];
+  let curOps = [];
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() { curOps = []; },
+    closePath() {},
+    moveTo(x, y) { curOps.push(["M", x, y]); },
+    lineTo(x, y) { curOps.push(["L", x, y]); },
+    arc(x, y, r) {
+      curOps.push(["A", x, y, r]);
+      if (kind === "stereo") stereoArcs.push({ x, y, r });
+    },
+    ellipse(cx, cy, rx, ry, rot) { curOps.push(["E", cx, cy, rx, ry, rot]); },
+    quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {},
+    setLineDash(d) { curDash = Array.isArray(d) ? d.slice() : []; },
+    stroke() {
+      const rec = { strokeStyle: String(this.strokeStyle), lineWidth: Number(this.lineWidth), dash: curDash.slice(), ops: curOps.slice() };
+      if (kind === "stereo") stereoStrokes.push(rec);
+      if (kind === "det") detStrokes.push(rec);
+    },
+    fill() {}, clip() {}, save() {}, restore() {},
+    fillText() {}, strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0", max: "1000", step: "1",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    setPointerCapture() {}, releasePointerCapture() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo" ? "stereo" : (id === "canvas-detector" ? "det" : "other"));
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchWindowEvent = (evObj) => { (winListeners[evObj.type] || []).forEach(fn => fn(evObj)); };
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  activeElement: null,
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const {
+  state, nodalCtrl, getAllReciprocalPeaksPool, getWulffPoolCache, getWulffLodState,
+  syncWulffUI, syncNodalUI, renderStereoInset, renderDetector,
+} = globalThis.__rzLodResize;
+
+state.showStereo = true;
+state.wulffExpanded = true;
+state.wulffScope = "all_peaks";
+state.showAntinodes = true;
+state.antinodePercentile = 0.20;
+state.nodalRoiRadiusMult = 4.5;
+syncWulffUI();
+syncNodalUI();
+
+// 1. O(1) pool caching + aggressive 2D Wulff All-Peaks LOD pruning when zoomed out
+const poolRef1 = getAllReciprocalPeaksPool();
+state.wulffZoom = 0.75;
+const poolRef2 = getAllReciprocalPeaksPool();
+const poolCachedRefEqual = (poolRef1 === poolRef2);
+const totalAllPeaks = getWulffPoolCache().uniquePeaks.length;
+
+state.stereoViewMode = "wulff2d";
+state.wulffZoom = 0.75;
+const wulffZoomedOutVis = getWulffLodState().visiblePeaks.slice();
+const antinodeSurvivedZoomOut = wulffZoomedOutVis.some(p => p.hkl[0] === 2 && p.hkl[1] === 0 && p.hkl[2] === -2);
+
+state.wulffZoom = 5.0;
+const wulffZoomedInVis = getWulffLodState().visiblePeaks.slice();
+
+// 2. 3D All-Peaks zoomed-out LOD + O(|Antinodes|) fast path when Peaks is OFF
+state.stereoViewMode = "recip3d";
+state.recip3dZoom = 0.35;
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const arcs3dZoomedOutPeaksOn = stereoArcs.length;
+
+state.showBraggPeaks = false;
+stereoArcs.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const arcs3dZoomedOutPeaksOff = stereoArcs.length;
+state.showBraggPeaks = true;
+
+// 3. Verify zero ROI boundary circles or covariance ellipses are drawn in 3D or 2D Detector (only clean circular Bragg rings!)
+stereoStrokes.length = 0;
+detStrokes.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+renderDetector();
+const stereoEllipsesCount = stereoStrokes.filter(s => s.ops.some(op => op[0] === "E")).length;
+const detEllipsesCount = detStrokes.filter(s => s.ops.some(op => op[0] === "E")).length;
+const detHasYellowRing = detStrokes.some(s => s.strokeStyle === "#fde047" && s.ops.some(op => op[0] === "A"));
+
+console.log(JSON.stringify({
+  poolCachedRefEqual,
+  totalAllPeaks,
+  wulffZoomedOutCount: wulffZoomedOutVis.length,
+  wulffZoomedInCount: wulffZoomedInVis.length,
+  antinodeSurvivedZoomOut,
+  arcs3dZoomedOutPeaksOn,
+  arcs3dZoomedOutPeaksOff,
+  stereoEllipsesCount,
+  detEllipsesCount,
+  detHasYellowRing,
+}));
+"""
+    )
+    js_path = tmp_path / "all_peaks_lod_and_boundary_resize.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1. All-Peaks O(1) pool cache + balanced zoomed-out 2D Wulff LOD pruning (no uniform carpet, not over-thinned!)
+    assert out["poolCachedRefEqual"] is True
+    assert out["totalAllPeaks"] > 4000
+    assert 200 < out["wulffZoomedOutCount"] < 450
+    assert out["wulffZoomedInCount"] > out["wulffZoomedOutCount"] * 1.4
+    assert out["antinodeSurvivedZoomOut"] is True
+
+    # 2. 3D All-Peaks zoomed-out LOD + instant O(|Antinodes|) rendering when Peaks is OFF
+    assert out["arcs3dZoomedOutPeaksOn"] < out["totalAllPeaks"] * 0.25
+    assert out["arcs3dZoomedOutPeaksOff"] <= 20
+
+    # 3. Zero covariance ellipses in 3D or 2D Detector; detector renders clean circular +Re yellow ring
+    assert out["stereoEllipsesCount"] == 0
+    assert out["detEllipsesCount"] == 0
+    assert out["detHasYellowRing"] is True
+
+
+def test_pop_free_all_peaks_lod_and_bragg_antinode_highlights(tmp_path: Path):
+    """Verify full-extent integer-dyadic 3D LOD, zero-pop rotation/zoom, and bright yellow/purple in-view Bragg Antinode color highlights."""
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+
+    import re
+
+    # Cubic cell a = 20 Å -> a* = 0.05 Å^-1. At d_min = 1.25 Å (g_max = 0.80 Å^-1), All-Peaks has ~17,000 reflections
+    # while sceneBounds.radius = 3.5 * a* = 0.175 Å^-1 (4.57× smaller than g_max!), reproducing the exact zoomed-out
+    # detector-wireframe vs inner-sphere regime.
+    a_star = 0.05
+    # Four discrete Bragg antinode reflections:
+    # A: (6, 0, -6)    -> score = +96.0 (>0), d = 2.357 Å >= 1.25, at Rg=I hits +x Bank 1 -> inView=true (bright yellow #fde047)
+    # B: (0, 6, -6)    -> score = -92.0 (<0), d = 2.357 Å >= 1.25, 90° away around z -> inView=false at Rg=I, becomes inView=true (bright purple #e879f9) at φ=-90°!
+    # C: (0, 8, 0)     -> score = +88.0 (>0), d = 2.500 Å >= 1.25, off detector -> inView=false
+    # D: (14, 0, -14)  -> d = 1.010 Å < d_min = 1.25 -> excluded by resolution filter (no out-of-limits stub)
+    antinode_rows = np.array(
+        [
+            [6.0, 0.0, -6.0, 96.0],
+            [0.0, 6.0, -6.0, -92.0],
+            [0.0, 8.0, 0.0, 88.0],
+            [14.0, 0.0, -14.0, 85.0],
+        ],
+        dtype="<f4",
+    )
+    antinodes_b64 = base64.b64encode(antinode_rows.tobytes()).decode("ascii")
+    nodal_data = {
+        "has_phases": True,
+        "d_min": 0.9,
+        "mean_g_star": a_star,
+        "bragg_antinodes_metric_label": "Re(F₀*·ΔF)",
+        "bragg_antinode_quantiles": [float(i) for i in range(101)],
+        "bragg_antinode_log_tail_quantiles": [float(i) * 0.4 for i in range(251)],
+        "bragg_antinodes_count": 4,
+        "bragg_antinodes_b64": antinodes_b64,
+    }
+    payload = {
+        "instrument": "MANDI",
+        "space_group": "P 1",
+        "unit_cell": [20.0, 20.0, 20.0, 90.0, 90.0, 90.0],
+        "ub_matrix": [[a_star, 0.0, 0.0], [0.0, a_star, 0.0], [0.0, 0.0, a_star]],
+        "goniometer_R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        "goniometer_kinematics": {
+            "instrument": "TEST3AX",
+            "axes": [
+                {
+                    "name": "omega",
+                    "short_label": "ω",
+                    "axis": [0.0, 1.0, 0.0],
+                    "sense": 1,
+                    "default_angle_deg": 0.0,
+                },
+                {
+                    "name": "chi",
+                    "short_label": "χ",
+                    "axis": [1.0, 0.0, 0.0],
+                    "sense": 1,
+                    "default_angle_deg": 0.0,
+                },
+                {
+                    "name": "phi",
+                    "short_label": "φ",
+                    "axis": [0.0, 0.0, 1.0],
+                    "sense": 1,
+                    "default_angle_deg": 0.0,
+                },
+            ],
+            "zero_offsets_deg": [0.0, 0.0, 0.0],
+            "angles_deg": [0.0, 0.0, 0.0],
+            "angles_per_run": {"0": [0.0, 0.0, 0.0]},
+        },
+        "incident_beam": [0.0, 0.0, 1.0],
+        "wavelength_range": [1.0, 4.0],
+        "d_min": 1.25,
+        "mtz_has_phases": True,
+        "nodal_data": nodal_data,
+        "detector_configs": {
+            "1": {
+                "panel_type": "flat",
+                "center": [0.40, -0.15, -0.15],
+                "uhat": [0.0, 0.0, 1.0],
+                "vhat": [0.0, 1.0, 0.0],
+                "width": 0.30,
+                "height": 0.30,
+                "m": 256,
+                "n": 256,
+            }
+        },
+        "panels": [
+            {
+                "bank": 1,
+                "az_min": 69.0,
+                "az_max": 111.0,
+                "el_min": -21.0,
+                "el_max": 21.0,
+            }
+        ],
+        "peaks": [
+            {
+                "id": 1,
+                "hkl": [6, 0, -6],
+                "asu_hkl": [6, 0, 6],
+                "bank": 1,
+                "det_x": 90.0,
+                "det_y": 0.0,
+                "det_el": 0.0,
+                "d_spacing": 2.357,
+                "wavelength": 3.3333,
+                "intensity": 400.0,
+                "sigma": 8.0,
+                "q_hat": [0.707107, 0.0, -0.707107],
+                "q_hat_lab": [0.707107, 0.0, -0.707107],
+            }
+        ],
+        "sample_peaks": [],
+        "zones": [],
+    }
+    html_doc = render_rainbow_html(payload=payload)
+    inline_js = re.findall(r"<script>([\s\S]*?)</script>", html_doc)[-1]
+    instrumented_js = (
+        inline_js.rstrip()[: -len("})();")]
+        + "\nglobalThis.__rzPopMorse = { state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool, getRecip3DLodInfo, getWulffPoolCache, buildReciprocalSublatticeChain, setGonioAxisLocked, applyGoniometerAngleChange, syncWulffUI, syncNodalUI, renderStereoInset };\n})();"
+    )
+    vm_js = (
+        """
+const elems = new Map();
+const winListeners = {};
+const stereoStrokes = [];
+const stereoFills = [];
+const stereoTexts = [];
+function makeCtx(kind) {
+  let curDash = [];
+  let curOps = [];
+  return {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    textBaseline: "alphabetic", globalAlpha: 1, imageSmoothingEnabled: true,
+    setTransform() {}, resetTransform() {}, scale() {}, translate() {}, rotate() {}, transform() {},
+    clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() { curOps = []; },
+    closePath() { curOps.push(["Z"]); },
+    moveTo(x, y) { curOps.push(["M", x, y]); },
+    lineTo(x, y) { curOps.push(["L", x, y]); },
+    arc(x, y, r) { curOps.push(["A", x, y, r]); },
+    ellipse(cx, cy, rx, ry, rot) { curOps.push(["E", cx, cy, rx, ry, rot]); },
+    quadraticCurveTo() {}, bezierCurveTo() {},
+    rect() {}, roundRect() {},
+    setLineDash(d) { curDash = Array.isArray(d) ? d.slice() : []; },
+    stroke() {
+      if (kind === "stereo") {
+        stereoStrokes.push({
+          strokeStyle: String(this.strokeStyle),
+          lineWidth: Number(this.lineWidth),
+          alpha: Number(this.globalAlpha),
+          dash: curDash.slice(),
+          ops: curOps.slice(),
+        });
+      }
+    },
+    fill() {
+      if (kind === "stereo") {
+        stereoFills.push({
+          fillStyle: String(this.fillStyle),
+          alpha: Number(this.globalAlpha),
+          ops: curOps.slice(),
+        });
+      }
+    },
+    clip() {}, save() {}, restore() {},
+    fillText(txt) { if (kind === "stereo") stereoTexts.push(String(txt)); },
+    strokeText() {}, drawImage() {},
+    measureText(t) { return { width: String(t).length * 6 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+    getImageData(x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+    putImageData() {}, createImageData(w, h) { return { data: new Uint8ClampedArray(Math.max(4, w * h * 4)) }; },
+  };
+}
+function makeEl(id = "") {
+  const listeners = {};
+  const styleProps = {};
+  const el = {
+    id, tagName: "DIV", value: "", min: "0", max: "1000", step: "1",
+    checked: false, disabled: false, textContent: "", innerHTML: "", title: "",
+    width: 600, height: 600, clientWidth: 600, clientHeight: 600,
+    scrollWidth: 300, scrollHeight: 240, scrollTop: 0, offsetWidth: 300, offsetHeight: 36,
+    files: [], options: [], children: [], parentElement: null, dataset: {},
+    style: new Proxy(styleProps, {
+      get(t, k) {
+        if (k === "setProperty") return (p, v) => { t[p] = v; };
+        if (k === "getPropertyValue") return (p) => t[p] || "";
+        return t[k] ?? "";
+      },
+      set(t, k, v) { t[k] = v; return true; }
+    }),
+    classList: {
+      _s: new Set(id === "stereo-inset" ? ["hidden"] : []),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) { this._s.add(c); return true; } this._s.delete(c); return false; },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(evObj) { (listeners[evObj.type] || []).forEach(fn => fn.call(el, evObj)); },
+    click() { el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} }); },
+    focus() {}, blur() {}, select() {}, remove() {},
+    setPointerCapture() {}, releasePointerCapture() {},
+    appendChild(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    insertBefore(ch) { this.children.push(ch); ch.parentElement = this; return ch; },
+    replaceChildren(...ch) { this.children = ch; },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    removeAttribute(k) { delete this[k]; },
+    contains(target) { return target === el; },
+    getBoundingClientRect() {
+      if (id === "canvas-stereo") return { left: 600, top: 0, right: 1200, bottom: 600, width: 600, height: 600 };
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 };
+    },
+    getContext() {
+      if (!el._ctx) el._ctx = makeCtx(id === "canvas-stereo" ? "stereo" : "other");
+      return el._ctx;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elems.has(id)) elems.set(id, makeEl(id));
+  return elems.get(id);
+}
+globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.parent = globalThis;
+globalThis.top = globalThis;
+globalThis.addEventListener = (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchWindowEvent = (evObj) => { (winListeners[evObj.type] || []).forEach(fn => fn(evObj)); };
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { href: "about:srcdoc", origin: "http://localhost:8080", pathname: "/", search: "" };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.Image = class { set src(v) { this._src = v; } };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+globalThis.document = {
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  activeElement: null,
+  baseURI: "http://localhost:8080/",
+  getElementById: (id) => getEl(id),
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+"""
+        + instrumented_js
+        + """
+const {
+  state, nodalCtrl, getWulffLodState, getAllReciprocalPeaksPool,
+  getRecip3DLodInfo, getWulffPoolCache, buildReciprocalSublatticeChain,
+  setGonioAxisLocked, applyGoniometerAngleChange,
+  syncWulffUI, syncNodalUI, renderStereoInset,
+} = globalThis.__rzPopMorse;
+
+state.showStereo = true;
+state.wulffExpanded = true;
+state.wulffScope = "all_peaks";
+state.showAntinodes = true;
+state.antinodePercentile = 0.20;
+state.dMin = 1.25;
+state.lamMin = 1.0;
+state.lamMax = 4.0;
+syncWulffUI();
+syncNodalUI();
+
+const poolSize125 = getAllReciprocalPeaksPool().length;
+
+// 1. 2D Wulff All-Peaks: ZERO rotation popping across 10 orientation steps & ZERO zoom-in disappearance!
+state.stereoViewMode = "wulff2d";
+state.wulffZoom = 1.0;
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+const baseSetWulff = new Set(getWulffLodState(true).visiblePeaks.map(p => p._hklKey));
+let wulffRotPopTotal = 0;
+for (let step = 1; step <= 10; step++) {
+  state.wulffYawDeg = step * 19.0;
+  state.wulffPitchDeg = -28.0 + step * 5.6;
+  const curSet = new Set(getWulffLodState(true).visiblePeaks.map(p => p._hklKey));
+  baseSetWulff.forEach(k => { if (!curSet.has(k)) wulffRotPopTotal += 1; });
+  curSet.forEach(k => { if (!baseSetWulff.has(k)) wulffRotPopTotal += 1; });
+}
+
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+let wulffZoomDisappeared = 0;
+const zoomSteps = [0.75, 0.90, 1.05, 1.25, 1.40];
+let prevZoomSet = null;
+for (const z of zoomSteps) {
+  state.wulffZoom = z;
+  const curSet = new Set(getWulffLodState(true).visiblePeaks.map(p => p._hklKey));
+  if (prevZoomSet) {
+    prevZoomSet.forEach(k => { if (!curSet.has(k)) wulffZoomDisappeared += 1; });
+  }
+  prevZoomSet = curSet;
+}
+
+// 2. 3D Reciprocal View zoomed far out (zoom = 0.14 so the ENTIRE 1/d_min sphere & blue detector wireframe
+//    fit inside 600x600 despite sceneBounds.radius = 3.5*a* = 0.175 << g_max = 0.80!):
+//    Verify full radial extent matching the blue detector wireframe AND zero rotation popping!
+state.stereoViewMode = "recip3d";
+state.showBraggPeaks = true;
+state.showWulffFriedel = false;
+state.recip3dZoom = 0.14;
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+stereoStrokes.length = 0;
+stereoFills.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+
+const spotFillsYaw0 = stereoFills.filter(
+  f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0
+);
+let maxSpotScreenRad = 0.0;
+for (const f of spotFillsYaw0) {
+  const rScreen = Math.hypot(f.ops[0][1] - 300.0, f.ops[0][2] - 300.0);
+  if (rScreen > maxSpotScreenRad) maxSpotScreenRad = rScreen;
+}
+// Blue detector Ewald horn outer wireframe uses multi-segment "L" strokes in rgba(56, 189, 248, ...)
+let maxHornScreenRad = 0.0;
+for (const s of stereoStrokes) {
+  if (s.strokeStyle.startsWith("rgba(56, 189, 248") && s.ops.length >= 4) {
+    for (const op of s.ops) {
+      if (op[0] === "M" || op[0] === "L") {
+        const rH = Math.hypot(op[1] - 300.0, op[2] - 300.0);
+        if (rH > maxHornScreenRad) maxHornScreenRad = rH;
+      }
+    }
+  }
+}
+
+const spotsCountYaw0 = spotFillsYaw0.length;
+state.wulffYawDeg = 17.5;
+state.wulffPitchDeg = -14.0;
+stereoStrokes.length = 0;
+stereoFills.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const spotsCountYawRot = stereoFills.filter(
+  f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0
+).length;
+
+// Verify smooth perspective-guided zoom across fine steps (NO flat threshold plateaus or 4x cliff jumps!)
+state.wulffYawDeg = 0.0;
+state.wulffPitchDeg = 0.0;
+const fineZoomLevels = [0.11, 0.13, 0.16, 0.19, 0.23, 0.27, 0.32, 0.38];
+const zoomCounts3D = [];
+let hasSoftFadeSpotsAt014 = false;
+for (const z3 of fineZoomLevels) {
+  state.recip3dZoom = z3;
+  stereoFills.length = 0;
+  nodalCtrl.invalidate3D();
+  renderStereoInset(true);
+  const fillsAtZ = stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0);
+  zoomCounts3D.push(fillsAtZ.length);
+  if (Math.abs(z3 - 0.16) < 1e-6) {
+    hasSoftFadeSpotsAt014 = fillsAtZ.some(f => f.alpha > 0.01 && f.alpha < 0.35);
+  }
+}
+
+// Verify foreground-before-background perspective emergence via coherence window Δq(z)/a*:
+// at zoom = 0.19 (yaw=0, pitch=0 -> camera looks from +z toward -z, so pz > 0 is foreground closest to viewer),
+// clickable/visible peaks in the emerging S=2 dyadic shell ((2Z)^3 minus (4Z)^3) have mean gz > 0!
+state.recip3dZoom = 0.19;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const lodInfoCubic = getRecip3DLodInfo();
+const peaksCubic = getWulffPoolCache().uniquePeaks;
+const endsCubic = Array.from(lodInfoCubic.levelEnds);
+const stridesCubic = Array.from(lodInfoCubic.levelStride);
+const idxS4 = stridesCubic.indexOf(4);
+const idxS2 = stridesCubic.indexOf(2);
+const p4End = idxS4 >= 0 ? endsCubic[idxS4] : 0;
+const p2End = idxS2 >= 0 ? endsCubic[idxS2] : 0;
+const s2ShellKeySet = new Set();
+for (let r = p4End; r < p2End; r++) {
+  const p = peaksCubic[lodInfoCubic.order[r]];
+  s2ShellKeySet.add(`${p.hkl[0]},${p.hkl[1]},${p.hkl[2]}`);
+}
+let emergingShellCount = 0;
+let emergingShellMeanGz = 0.0;
+let emergingEvenSumCount = 0;
+for (let yProbe = 60; yProbe <= 540; yProbe += 12) {
+  for (let xProbe = 60; xProbe <= 540; xProbe += 12) {
+    const hitP = nodalCtrl.findNearestPeak3D(xProbe, yProbe);
+    if (hitP && Array.isArray(hitP.hkl)) {
+      const k = `${hitP.hkl[0]},${hitP.hkl[1]},${hitP.hkl[2]}`;
+      if (s2ShellKeySet.has(k)) {
+        s2ShellKeySet.delete(k);
+        emergingShellCount += 1;
+        emergingShellMeanGz += hitP.hkl[2] * 0.05;
+        if ((((hitP.hkl[0] >> 1) + (hitP.hkl[1] >> 1) + (hitP.hkl[2] >> 1)) & 1) === 0) {
+          emergingEvenSumCount += 1;
+        }
+      }
+    }
+  }
+}
+if (emergingShellCount > 0) emergingShellMeanGz /= emergingShellCount;
+const emergingParityRatio = emergingShellCount > 0 ? (emergingEvenSumCount / emergingShellCount) : 0.0;
+
+// Verify 100% pure integer-dyadic sublattice law (h ≡ 0 mod S, k ≡ 0 mod S, l ≡ 0 mod S, S = 2^e, NO fractal parity tiers!)
+let dyadicViolations = 0;
+let prevEnd = 0;
+for (let sh = 0; sh < endsCubic.length; sh++) {
+  const S = stridesCubic[sh];
+  if (S <= 0 || (S & (S - 1)) !== 0) dyadicViolations += 1;
+  for (let r = 0; r < endsCubic[sh]; r++) {
+    const hkl = peaksCubic[lodInfoCubic.order[r]].hkl;
+    if ((hkl[0] % S) !== 0 || (hkl[1] % S) !== 0 || (hkl[2] % S) !== 0) dyadicViolations += 1;
+  }
+  prevEnd = endsCubic[sh];
+}
+
+// Verify isotropic powers-of-two point-group symmetry preservation across all unit cells (shrinking real-space cell by 1/S)
+const anisoRules = buildReciprocalSublatticeChain(
+  [[1.0 / 16.0, 0.0, 0.0], [0.0, 1.0 / 32.0, 0.0], [0.0, 0.0, 1.0 / 64.0]],
+  16, 32, 64
+);
+const pureIsotropicDyadic = anisoRules.length >= 6 && anisoRules.every(
+  r => r.kind === 0 && r.eh === r.ek && r.ek === r.el && r.stride === (1 << r.exp)
+);
+
+// 3. Simplified Bragg Antinode Peak Highlights in 3D (Peaks OFF to inspect Antinode spots cleanly!):
+//    - No green circle (#4ade80 arc)
+//    - No crosshair ticks (#bbf7d0)
+//    - No 45-deg rotated square (#38bdf8 closed polygon "Z")
+//    - In-view Antinode peak (6,0,-6) (score > 0) filled in bright yellow (#fde047)!
+state.showBraggPeaks = false;
+state.recip3dZoom = 0.18;
+state.wulffYawDeg = 18.0;
+state.wulffPitchDeg = 12.0;
+stereoStrokes.length = 0;
+stereoFills.length = 0;
+stereoTexts.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const initialSummary = JSON.parse(JSON.stringify(nodalCtrl.getLastAntinode3DSummary()));
+const hasGreenCircleStroke = stereoStrokes.some(s => s.strokeStyle === "#4ade80" && s.ops.some(o => o[0] === "A"));
+const hasCrosshairTickStroke = stereoStrokes.some(s => s.strokeStyle === "#bbf7d0");
+const hasRotatedSquareStroke = stereoStrokes.some(s => s.strokeStyle === "#38bdf8" && s.ops.some(o => o[0] === "Z"));
+const hasBrightYellowFillInit = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+const hasBrightPurpleFillInit = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+const hudHasCleanAntinodePill = stereoTexts.some(t => t.includes("Antinodes") && t.includes("1/3 in view"));
+
+// 4. Unlock φ (dof 2, z-axis) and rotate φ by -90° so (0, 6, -6) (score = -92 < 0) lands on Bank 1
+//    while (6, 0, -6) rotates off Bank 1 -> bright purple (#e879f9) replaces bright yellow (#fde047)!
+setGonioAxisLocked(2, false);
+applyGoniometerAngleChange([0.0, 0.0, -90.0], { dragging: false });
+stereoStrokes.length = 0;
+stereoFills.length = 0;
+nodalCtrl.invalidate3D();
+renderStereoInset(true);
+const afterPhiMinus90Summary = JSON.parse(JSON.stringify(nodalCtrl.getLastAntinode3DSummary()));
+const hasBrightYellowFillAfter = stereoFills.some(f => f.fillStyle === "#fde047" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+const hasBrightPurpleFillAfter = stereoFills.some(f => f.fillStyle === "#e879f9" && f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][1] > 40.0);
+
+// 4b. Virtual goniometer mode (unlocked φ, 1-Run scope, Peaks ON):
+//     Verify reciprocal Bravais sublattice LOD filters peaks smoothly (including in-horn peaks!)
+//     AND reuses the cached 3D sublattice LOD in O(1) across goniometer rotations!
+state.wulffScope = "single";
+state.showBraggPeaks = true;
+state.dMin = 1.00;
+syncWulffUI();
+applyGoniometerAngleChange([0.0, 0.0, -45.0], { dragging: true });
+const virtPoolBefore = getWulffPoolCache().uniquePeaks;
+const virtInHornTotal = virtPoolBefore.filter(p => p && p._inEwaldHorn === true).length;
+const virtLodBeforeRot = getRecip3DLodInfo();
+
+const virtGonioZoomCounts = [];
+for (const vz of [0.12, 0.17, 0.25]) {
+  state.recip3dZoom = vz;
+  stereoFills.length = 0;
+  nodalCtrl.invalidate3D();
+  renderStereoInset(true);
+  virtGonioZoomCounts.push(
+    stereoFills.filter(f => f.ops.length === 1 && f.ops[0][0] === "A" && f.ops[0][3] < 12.0).length
+  );
+}
+applyGoniometerAngleChange([0.0, 0.0, -72.0], { dragging: true });
+const virtLodAfterRot = getRecip3DLodInfo();
+const virtLodReusedAcrossRot = (virtLodBeforeRot === virtLodAfterRot);
+
+// Also verify crosshairs reset button (#btn-nodal-reset) resets 3D origin while preserving zoom!
+state.recip3dZoom = 0.27;
+nodalCtrl.panByScreenDelta(42.0, -28.0, 600.0, 600.0);
+const centerBeforeResetBtn = nodalCtrl.getCameraCenterG();
+getEl("btn-nodal-reset").click();
+const centerAfterResetBtn = nodalCtrl.getCameraCenterG();
+const zoomAfterResetBtn = state.recip3dZoom;
+
+// 5. Verify high-resolution (>2,000,000 lattice points) direct sphere sampler fallback also spans full 1/d_min!
+state.wulffScope = "all_peaks";
+state.dMin = 0.50;
+const highResPool = getAllReciprocalPeaksPool();
+let minHighResD = 999.0;
+for (let i = 0; i < highResPool.length; i++) {
+  if (highResPool[i].d_spacing < minHighResD) minHighResD = highResPool[i].d_spacing;
+}
+
+console.log(JSON.stringify({
+  poolSize125,
+  wulffBaseCount: baseSetWulff.size,
+  wulffRotPopTotal,
+  wulffZoomDisappeared,
+  spotsCountYaw0,
+  spotsCountYawRot,
+  maxSpotScreenRad,
+  maxHornScreenRad,
+  zoomCounts3D,
+  hasSoftFadeSpotsAt014,
+  emergingShellCount,
+  emergingShellMeanGz,
+  emergingParityRatio,
+  stridesCubic,
+  p4End,
+  p2End,
+  dyadicViolations,
+  pureIsotropicDyadic,
+  initialSummary,
+  hasGreenCircleStroke,
+  hasCrosshairTickStroke,
+  hasRotatedSquareStroke,
+  hasBrightYellowFillInit,
+  hasBrightPurpleFillInit,
+  hudHasCleanAntinodePill,
+  afterPhiMinus90Summary,
+  hasBrightYellowFillAfter,
+  hasBrightPurpleFillAfter,
+  virtPoolLen: virtPoolBefore.length,
+  virtInHornTotal,
+  virtGonioZoomCounts,
+  virtLodReusedAcrossRot,
+  centerBeforeResetBtn,
+  centerAfterResetBtn,
+  zoomAfterResetBtn,
+  highResPoolLen: highResPool.length,
+  minHighResD,
+}));
+"""
+    )
+    js_path = tmp_path / "pop_free_lod_and_morse_color.js"
+    js_path.write_text(vm_js, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(js_path)], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1. Dense All-Peaks pool (~17,000 reflections) + zero-pop 2D Wulff LOD
+    assert out["poolSize125"] > 14000
+    assert out["wulffBaseCount"] > 400
+    assert out["wulffRotPopTotal"] == 0
+    assert out["wulffZoomDisappeared"] == 0
+
+    # 2. Full radial 3D coverage out to the blue detector wireframe + smooth dyadic coherence-window zoom
+    assert out["spotsCountYaw0"] > 280
+    assert (
+        abs(out["spotsCountYaw0"] - out["spotsCountYawRot"])
+        <= 0.05 * out["spotsCountYaw0"]
+    )
+    assert out["maxHornScreenRad"] > 50.0
+    assert out["maxSpotScreenRad"] >= 0.90 * out["maxHornScreenRad"]
+    # Every fine zoom increment smoothly brings more reflections into view without flat plateaus or >1.8x jumps
+    zc = out["zoomCounts3D"]
+    assert len(zc) == 8
+    for i in range(len(zc) - 1):
+        assert zc[i] < zc[i + 1], f"Expected smooth zoom growth at step {i}: {zc}"
+        assert zc[i + 1] < zc[i] * 1.85, (
+            f"Expected gradual non-thresholded zoom step at {i}: {zc}"
+        )
+    assert out["hasSoftFadeSpotsAt014"] is True
+    assert out["emergingShellCount"] >= 15
+    assert out["emergingShellMeanGz"] > 0.15
+    # Both even-sum and odd-sum cosets of (2Z)^3 \ (4Z)^3 appear together (no fractal parity checkerboard!)
+    assert 0.20 < out["emergingParityRatio"] < 0.80
+    assert out["stridesCubic"] == [16, 8, 4, 2, 1]
+    assert out["p4End"] > 200
+    assert out["p2End"] > 1800
+    assert out["dyadicViolations"] == 0
+    assert out["pureIsotropicDyadic"] is True
+
+    # 3. Simplified Morse highlight: only peaks satisfying d >= d_min & lam limits are in summary (total = 3, no (14,0,-14) stub);
+    #    no green circle, no crosshair ticks, no 45° rotated square; in-view (6,0,-6) (Re>0) filled in bright yellow (#fde047)!
+    by_k0 = out["initialSummary"]["byKey"]
+    assert out["initialSummary"]["total"] == 3
+    assert out["initialSummary"]["inView"] == 1
+    assert by_k0["6,0,-6"] is True
+    assert by_k0["0,6,-6"] is False
+    assert by_k0["0,8,0"] is False
+    assert "14,0,-14" not in by_k0
+    assert out["hasGreenCircleStroke"] is False
+    assert out["hasCrosshairTickStroke"] is False
+    assert out["hasRotatedSquareStroke"] is False
+    assert out["hasBrightYellowFillInit"] is True
+    assert out["hasBrightPurpleFillInit"] is False
+    assert out["hudHasCleanAntinodePill"] is True
+
+    # 4. Rotating φ = -90° rotates (0,6,-6) (Re<0) onto Bank 1 -> bright purple (#e879f9) fill, while (6,0,-6) leaves Bank 1!
+    by_rot = out["afterPhiMinus90Summary"]["byKey"]
+    assert out["afterPhiMinus90Summary"]["inView"] == 1
+    assert by_rot["0,6,-6"] is True
+    assert by_rot["6,0,-6"] is False
+    assert out["hasBrightYellowFillAfter"] is False
+    assert out["hasBrightPurpleFillAfter"] is True
+
+    # 4b. Virtual goniometer mode (unlocked φ, 1-Run scope, Peaks ON) applies smooth reciprocal LOD + O(1) rotation LOD reuse,
+    #     and crosshairs reset (#btn-nodal-reset) resets origin [0,0,0] without changing recip3dZoom!
+    assert out["virtPoolLen"] > 20000
+    assert out["virtInHornTotal"] > 250
+    vzc = out["virtGonioZoomCounts"]
+    assert vzc[0] < vzc[1] < vzc[2]
+    assert vzc[1] < out["virtPoolLen"] * 0.10
+    assert out["virtLodReusedAcrossRot"] is True
+    assert np.linalg.norm(out["centerBeforeResetBtn"]) > 0.01
+    assert np.allclose(out["centerAfterResetBtn"], [0.0, 0.0, 0.0], atol=1e-6)
+    assert np.isclose(out["zoomAfterResetBtn"], 0.27, atol=1e-6)
+
+    # 5. Huge-sphere fallback (> 2,000,000 lattice points at d_min = 0.50 Å) samples right out to d_min = 0.50 Å
+    assert out["highResPoolLen"] > 20000
+    assert out["minHighResD"] <= 0.52
