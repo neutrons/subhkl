@@ -41,10 +41,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Applying a detected space group in Galaxy mode strips stale
   `galaxy_dataset_id` attributes and evicts cached dataset IDs on rewritten
   HDF5 files so downstream Careless merges upload the updated dataset.
-- `SUBHKL_SHARED_DIR` canonical path translation (`subhkl.io.shared_storage`)
-  now resolves NFSv4 pseudo-root mounts (e.g. `server:/scratch` vs NFSv3
-  `server:/gpfs/neutronsfs/scratch`) without duplicating mount suffixes on
-  shared superblocks, and reports missing container bind mounts explicitly.
 
 ## [1.7.5]
 
