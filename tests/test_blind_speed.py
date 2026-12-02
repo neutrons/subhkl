@@ -383,3 +383,56 @@ def test_requested_band_is_checked_against_the_events(tmp_path, monkeypatch):
         tof_wavelength_range(tmp_path / "missing.h5", instrument, (2.0, 4.0))[1] is None
     )
     assert tof_wavelength_range(path, None, (2.0, 4.0)) == ((2.0, 4.0), None)
+
+
+def test_pixel_grids_are_mapped_to_observations_as_by_a_plain_loop():
+    """Every observation takes dev, weight and validity from the grid of its
+    own (run, bank); pairs without a grid keep the fallback values."""
+    from types import SimpleNamespace
+
+    from subhkl.search.pixel_em import PixelEMClassifier
+
+    rng = np.random.default_rng(0)
+    hb = wb = 16
+    runs, banks = range(5), [1, 5, 12, 33, 58]
+    dev_rb = {
+        (r, b): rng.random((hb, wb)) for r in runs for b in banks if (r, b) != (3, 12)
+    }
+    weight_rb = {k: rng.normal(size=(hb, wb)) for k in dev_rb}
+    gamma = {b: (rng.random((hb, wb)) > 0.2).astype(float) for b in banks}
+    em = SimpleNamespace(
+        b=8, hb=hb, wb=wb, dev_rb=dev_rb, weight_rb=weight_rb, gamma_valid=gamma
+    )
+    for n in (0, 1, 4000):
+        obs_banks = rng.choice([*banks, 99], n)  # 99: a bank without grids
+        obs_runs = rng.integers(0, 6, n)  # run 5 has none either
+        pr = rng.integers(0, 140, n).astype(float)  # beyond the grid: clipped
+        pc = rng.integers(0, 140, n).astype(float)
+        fallback_dev, fallback_w = rng.random(n), rng.random(n)
+        dev, w, gv = PixelEMClassifier.map_to_observations(
+            em, obs_banks, pr, pc, obs_runs, fallback_dev, fallback_w
+        )
+        want_dev, want_w, want_gv = fallback_dev.copy(), fallback_w.copy(), np.ones(n)
+        br = np.clip((pr // 8).astype(int), 0, hb - 1)
+        bc = np.clip((pc // 8).astype(int), 0, wb - 1)
+        for i in range(n):
+            key = (int(obs_runs[i]), int(obs_banks[i]))
+            if key in dev_rb:
+                want_dev[i] = dev_rb[key][br[i], bc[i]]
+                want_w[i] = weight_rb[key][br[i], bc[i]]
+                want_gv[i] = gamma[key[1]][br[i], bc[i]]
+        assert np.array_equal(dev, want_dev)
+        assert np.array_equal(w, want_w)
+        assert np.array_equal(gv, want_gv)
+    # nothing to map from: the fallback comes back untouched
+    empty = SimpleNamespace(b=8, hb=hb, wb=wb, dev_rb={}, weight_rb={}, gamma_valid={})
+    dev, w, gv = PixelEMClassifier.map_to_observations(
+        empty,
+        np.array([1, 5]),
+        np.zeros(2),
+        np.zeros(2),
+        np.array([0, 0]),
+        np.ones(2),
+        np.ones(2),
+    )
+    assert np.array_equal(dev, np.ones(2)) and np.array_equal(gv, np.ones(2))

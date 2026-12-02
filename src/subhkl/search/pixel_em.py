@@ -1415,15 +1415,33 @@ class PixelEMClassifier:
         br_all = np.clip((np.asarray(obs_pr) // self.b).astype(int), 0, self.hb - 1)
         bc_all = np.clip((np.asarray(obs_pc) // self.b).astype(int), 0, self.wb - 1)
 
-        for (r, bk), dev_grid in self.dev_rb.items():
-            m = (obs_runs == r) & (obs_banks == bk)
-            if not np.any(m):
-                continue
-            rr_m = br_all[m]
-            cc_m = bc_all[m]
-            out_dev[m] = dev_grid[rr_m, cc_m]
-            out_w[m] = self.weight_rb[(r, bk)][rr_m, cc_m]
-            out_gv[m] = self.gamma_valid[bk][rr_m, cc_m]
+        if n == 0 or not self.dev_rb:
+            return out_dev, out_w, out_gv
+        # One lookup for all observations: each (run, bank) grid gets a slot,
+        # every observation the slot of its own pair (-1: none, keep the
+        # fallback).  Scanning the observations once per pair instead costs
+        # pairs x observations, seconds per call for millions of bins.
+        keys = list(self.dev_rb)
+        runs_k = np.array([k[0] for k in keys], dtype=np.int64)
+        banks_k = np.array([k[1] for k in keys], dtype=np.int64)
+        obs_r = np.asarray(obs_runs).astype(np.int64)
+        obs_b = np.asarray(obs_banks).astype(np.int64)
+        r_lo, b_lo = min(runs_k.min(), obs_r.min()), min(banks_k.min(), obs_b.min())
+        n_r = max(runs_k.max(), obs_r.max()) - r_lo + 1
+        n_b = max(banks_k.max(), obs_b.max()) - b_lo + 1
+        slot_of = np.full((n_r, n_b), -1, dtype=np.int64)
+        slot_of[runs_k - r_lo, banks_k - b_lo] = np.arange(len(keys))
+        slot = slot_of[obs_r - r_lo, obs_b - b_lo]
+        hit = slot >= 0
+        if not hit.any():
+            return out_dev, out_w, out_gv
+        dev_stack = np.stack([self.dev_rb[k] for k in keys])
+        weight_stack = np.stack([self.weight_rb[k] for k in keys])
+        gamma_stack = np.stack([self.gamma_valid[k[1]] for k in keys])
+        sel = (slot[hit], br_all[hit], bc_all[hit])
+        out_dev[hit] = dev_stack[sel]
+        out_w[hit] = weight_stack[sel]
+        out_gv[hit] = gamma_stack[sel]
         return out_dev, out_w, out_gv
 
     def _splat_hits_to_grid(
