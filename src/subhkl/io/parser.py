@@ -451,6 +451,27 @@ def solve(
             help="Detector panel border width in pixels to mask during band refinement (0 disables border masking)",
         ),
     ] = 4,
+    blind_cell: Annotated[
+        bool,
+        typer.Option(
+            "--blind-cell/--no-blind-cell",
+            help="Discover unit cell blindly (3D FFT + per-run goniometer alignment on TOF events, or reciprocal-basis search on Laue/monochromatic images)",
+        ),
+    ] = False,
+    blind_symmetry: Annotated[
+        bool,
+        typer.Option(
+            "--blind-symmetry/--no-blind-symmetry",
+            help="Leave crystal space-group symmetry undetermined: solve in the metric lattice group and stamp centred P 1 metadata for integration",
+        ),
+    ] = False,
+    aligned_out_h5: Annotated[
+        str | None,
+        typer.Option(
+            "--aligned-out-h5",
+            help="Optional path to save per-run goniometer-aligned frames HDF5 during TOF blind cell discovery",
+        ),
+    ] = None,
 ):
     """Solve orientation support and detector geometry from counts together.
 
@@ -458,6 +479,8 @@ def solve(
     valid bins. Band refinement can index finder observations blindly, or
     refine count data with an explicit orientation seed.
     """
+    import numpy as np
+
     from subhkl.solve import run_solve
 
     try:
@@ -470,16 +493,145 @@ def solve(
         static_mask_file, _ = _resolve_cli_input(static_mask_file)
         profile_file, _ = _resolve_cli_input(profile_file)
         background_file, _ = _resolve_cli_input(background_file)
+        geometry_from_h5, _ = _resolve_cli_input(geometry_from_h5)
+        sg_raw = str(space_group).strip() if space_group is not None else ""
+        if sg_raw.lower() in ("auto", "blind"):
+            blind_symmetry = True
+            space_group = None
+        elif not sg_raw:
+            space_group = None
         values = [float(v.strip()) for v in cell.split(",")] if cell else None
         if refinement not in ("poisson", "band"):
             raise ValueError("refinement must be poisson or band")
         if refinement == "band":
+            from subhkl.io.events import has_events
             from subhkl.scan_refine import run_scan_refinement
+            from subhkl.viz.blind_workflow import (
+                read_blind_metadata,
+                run_blind_solve_stage,
+            )
 
             if not refine or fixed_geometry:
                 raise ValueError(
                     "band uses --refine-modes to select free geometry; omit --no-refine/--fixed-geometry"
                 )
+            scan_bmeta = read_blind_metadata(frames_filename) or {}
+            has_sample_cell = False
+            has_sample_sg = False
+            scan_cell_vals: list[float] | None = None
+            scan_inst: str | None = None
+            with h5py.File(frames_filename, "r") as f_scan_chk:
+                has_sample_cell = all(
+                    f"sample/{k}" in f_scan_chk
+                    for k in ("a", "b", "c", "alpha", "beta", "gamma")
+                )
+                if has_sample_cell:
+                    scan_cell_vals = [
+                        float(f_scan_chk[f"sample/{k}"][()])
+                        for k in ("a", "b", "c", "alpha", "beta", "gamma")
+                    ]
+                has_sample_sg = (
+                    "sample/space_group" in f_scan_chk or "space_group" in f_scan_chk
+                )
+                raw_ai = f_scan_chk.attrs.get("instrument")
+                if raw_ai is not None:
+                    scan_inst = (
+                        raw_ai.decode("utf-8", "ignore")
+                        if isinstance(raw_ai, (bytes, np.bytes_))
+                        else str(raw_ai)
+                    ).strip()
+            eff_blind_cell = bool(
+                blind_cell
+                or (
+                    values is None
+                    and not has_sample_cell
+                    and (
+                        bool(scan_bmeta.get("blind_cell"))
+                        or has_events(frames_filename)
+                    )
+                )
+            )
+            eff_blind_sym = bool(
+                blind_symmetry
+                or (
+                    space_group is None
+                    and not has_sample_sg
+                    and bool(scan_bmeta.get("blind_symmetry"))
+                )
+            )
+            if eff_blind_cell or eff_blind_sym:
+                eff_inst = str(
+                    instrument
+                    or scan_inst
+                    or (frames_ptr or {}).get("instrument")
+                    or ""
+                ).strip()
+                if not eff_inst and metadata and os.path.isfile(metadata):
+                    with h5py.File(metadata, "r") as f_meta:
+                        raw_mi = f_meta.attrs.get("instrument")
+                        if raw_mi is not None:
+                            eff_inst = (
+                                raw_mi.decode("utf-8", "ignore")
+                                if isinstance(raw_mi, (bytes, np.bytes_))
+                                else str(raw_mi)
+                            ).strip()
+                if not eff_inst:
+                    raise ValueError(
+                        "instrument is required for blind solve (pass --instrument or stamp attrs['instrument'] on frames HDF5)"
+                    )
+                eff_cell = values if values is not None else scan_cell_vals
+                if not eff_blind_cell and eff_cell is None:
+                    raise ValueError(
+                        "Known-cell --blind-symmetry requires --cell or sample/a..gamma in frames HDF5; pass --blind-cell to discover the unit cell too."
+                    )
+                band_result = run_blind_solve_stage(
+                    frames_h5=frames_filename,
+                    output_h5=output_filename,
+                    instrument=eff_inst,
+                    wavelength_min=wavelength_min,
+                    wavelength_max=wavelength_max,
+                    d_min=d_min,
+                    border_width=border_width,
+                    refine_modes=refine_modes,
+                    binning=binning,
+                    blind_cell=eff_blind_cell,
+                    blind_symmetry=eff_blind_sym,
+                    cell=eff_cell,
+                    space_group=space_group,
+                    cell_volume=cell_volume,
+                    cell_length=cell_length,
+                    geometry_from_h5=geometry_from_h5,
+                    aligned_out_h5=aligned_out_h5,
+                    runs=[int(x) for x in runs.split(",")] if runs else None,
+                    stable_runs=[int(x) for x in stable_runs.split(",")]
+                    if stable_runs
+                    else None,
+                    n_zones=band_zones,
+                    maxiter=band_maxiter,
+                    min_deviance=min_deviance,
+                    pixel_polish=pixel_polish,
+                    finder=finder_peaks,
+                    static_mask_file=static_mask_file,
+                    search_samples=search_samples,
+                    search_seed=search_seed,
+                    search_candidates=n_candidates,
+                    global_rot_axis=global_rot_axis,
+                    assignment_wavelength=(
+                        assignment_wavelength_min,
+                        assignment_wavelength_max,
+                    ),
+                )
+                if band_result["status"] != "converged":
+                    raise typer.Exit(1)
+                _copy_scan_provenance_to_derived_h5(
+                    frames_filename,
+                    output_filename,
+                    instrument=eff_inst,
+                    space_group=None,
+                    pointer_meta=frames_ptr,
+                )
+                return
+
             band_result = run_scan_refinement(
                 frames_filename,
                 output_filename,
@@ -1451,6 +1603,13 @@ def integrator(
             "the time gate, with sideband background."
         ),
     ] = "joint",
+    auto_apply_blind_symmetry: Annotated[
+        bool,
+        typer.Option(
+            "--auto-apply-blind-symmetry/--no-auto-apply-blind-symmetry",
+            help="Automatically apply the top-ranked TOF blind crystal space group to the integrated HDF5 before MTZ export (for non-interactive batch pipelines).",
+        ),
+    ] = False,
 ):
     """
     Integrates predicted peaks using the Dense Sparse RBF network approach on GPU.
@@ -1508,6 +1667,7 @@ def integrator(
         tof_max_variance_inflation=tof_max_variance_inflation,
         tof_amplitude_ridge=tof_amplitude_ridge,
         tof_fit=tof_fit,
+        auto_apply_blind_symmetry=auto_apply_blind_symmetry,
     )
     _copy_scan_provenance_to_derived_h5(
         resolved_scan,
@@ -1954,13 +2114,55 @@ def merge_images(
         ),
     ],
     output_filename: Annotated[str, typer.Argument(help="Output master .h5 file")],
-    a: float = typer.Argument(..., help="Unit cell parameter a"),
-    b: float = typer.Argument(..., help="Unit cell parameter b"),
-    c: float = typer.Argument(..., help="Unit cell parameter c"),
-    alpha: float = typer.Argument(..., help="Unit cell parameter alpha"),
-    beta: float = typer.Argument(..., help="Unit cell parameter beta"),
-    gamma: float = typer.Argument(..., help="Unit cell parameter gamma"),
-    space_group: str = typer.Argument(..., help="Space group (e.g. 'P 1')"),
+    a: float | None = typer.Argument(
+        None, help="Unit cell parameter a (optional when --blind-cell)"
+    ),
+    b: float | None = typer.Argument(
+        None, help="Unit cell parameter b (optional when --blind-cell)"
+    ),
+    c: float | None = typer.Argument(
+        None, help="Unit cell parameter c (optional when --blind-cell)"
+    ),
+    alpha: float | None = typer.Argument(
+        None, help="Unit cell parameter alpha (optional when --blind-cell)"
+    ),
+    beta: float | None = typer.Argument(
+        None, help="Unit cell parameter beta (optional when --blind-cell)"
+    ),
+    gamma: float | None = typer.Argument(
+        None, help="Unit cell parameter gamma (optional when --blind-cell)"
+    ),
+    space_group: str | None = typer.Argument(
+        None, help="Space group (e.g. 'P 1'; optional when --blind-symmetry)"
+    ),
+    cell: Annotated[
+        str | None,
+        typer.Option(
+            "--cell",
+            help="Comma-separated a,b,c,alpha,beta,gamma in Angstrom/degrees (alternative to positional arguments).",
+        ),
+    ] = None,
+    space_group_opt: Annotated[
+        str | None,
+        typer.Option(
+            "--space-group",
+            help="Space group symbol (alternative to positional space_group when omitting positional cell).",
+        ),
+    ] = None,
+    blind_cell: Annotated[
+        bool,
+        typer.Option(
+            "--blind-cell/--no-blind-cell",
+            help="Omit unit cell from merged HDF5 so solve discovers it blindly.",
+        ),
+    ] = False,
+    blind_symmetry: Annotated[
+        bool,
+        typer.Option(
+            "--blind-symmetry/--no-blind-symmetry",
+            help="Omit crystal space group from merged HDF5 so solve/symmetry discovery determines it.",
+        ),
+    ] = False,
     dials: Annotated[bool, typer.Option("--dials", "-dials", help=_DIALS_HELP)] = False,
     dials_prefix: Annotated[
         str | None, typer.Option("--dials-prefix", help=_DIALS_PREFIX_HELP)
@@ -1996,6 +2198,15 @@ def merge_images(
         publish_shared_artifact,
     )
 
+    if cell:
+        c_parts = [float(v.strip()) for v in cell.split(",") if v.strip()]
+        if len(c_parts) != 6:
+            raise typer.BadParameter(
+                "--cell must contain 6 comma-separated values: a,b,c,alpha,beta,gamma"
+            )
+        a, b, c, alpha, beta, gamma = c_parts
+    eff_sg = space_group_opt if space_group_opt is not None else space_group
+
     clean_src_files = [str(p).strip() for p in (source_files or []) if str(p).strip()]
     tag_hint = ""
     if clean_src_files:
@@ -2024,7 +2235,9 @@ def merge_images(
                     alpha,
                     beta,
                     gamma,
-                    space_group,
+                    eff_sg,
+                    blind_cell=blind_cell,
+                    blind_symmetry=blind_symmetry,
                 )
                 if os.path.isfile(local_tmp) and (clean_src_files or instrument):
                     with h5py.File(local_tmp, "r+") as hf:
@@ -2069,7 +2282,17 @@ def merge_images(
             return
 
         run_merge_images(
-            input_pattern, output_filename, a, b, c, alpha, beta, gamma, space_group
+            input_pattern,
+            output_filename,
+            a,
+            b,
+            c,
+            alpha,
+            beta,
+            gamma,
+            eff_sg,
+            blind_cell=blind_cell,
+            blind_symmetry=blind_symmetry,
         )
         if os.path.isfile(output_filename) and (clean_src_files or instrument):
             with h5py.File(output_filename, "r+") as hf:

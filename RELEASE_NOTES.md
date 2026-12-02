@@ -4,6 +4,44 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.6]
+
+### Added
+
+- **Blind cell and symmetry discovery on Pulsar GPU workers in Galaxy mode (`parser`, `commands`, `nova_rainbow_view`, `blind_workflow`, `export`)**:
+  - `SUBHKL_EXEC_MODE=galaxy` now dispatches blind `Reduce`, `Solve`, and
+    `Integrate` stages to remote Pulsar GPU workers (`imaginex_subhkl_*` 0.4.0,
+    with automatic fallback to 0.3.0 tools) instead of running blind `solve`
+    locally on CPU inside the interactive UI container.
+  - `subhkl solve` adds `--blind-cell`, `--blind-symmetry`, `--aligned-out-h5`,
+    `--space-group auto`, and shared-pointer resolution for
+    `--geometry-from-h5`. On time-of-flight blind runs without
+    `--aligned-out-h5`, a temporary `ExternalLink` frames file is staged so
+    `solve.h5` records the aligned per-run goniometer rotations.
+  - `subhkl merge-images` makes unit-cell parameters and `space_group` optional
+    and adds `--cell`, `--space-group`, `--blind-cell`, and `--blind-symmetry`,
+    avoiding placeholder cell/symmetry metadata in shared `merged.h5` scans.
+  - `subhkl peak-predictor` resolves `blind/p1_symbol` (`P 1`, `C 1`, `I 1`,
+    `F 1`) from `solve.h5` when `--space-group` is omitted or `auto` under
+    blind symmetry, and propagates the `/blind` metadata group to
+    `peak_predictor.h5`.
+  - `subhkl integrator` propagates `/blind`, precomputes the time-of-flight
+    `symmetry_report` on the GPU worker so `Detect SG` on a CPU-only UI host
+    can display it without re-reading raw events, and adds
+    `--auto-apply-blind-symmetry` for non-interactive workflows.
+  - `MTZExporter` reads per-run `DPHI`, `DTX..DTZ`, and `SIGEFF` directly from
+    `integrator.h5` when `--corrections-file` is omitted.
+
+### Fixed
+
+- `blind_cell.write_aligned_images` now recomputes `goniometer/R` from the
+  aligned angles when `goniometer/R` is stored in the input frames file,
+  preventing `run_scan_refinement` from raising `ValueError: stored R disagrees
+  with axes/angles`.
+- Applying a detected space group in Galaxy mode strips stale
+  `galaxy_dataset_id` attributes and evicts cached dataset IDs on rewritten
+  HDF5 files so downstream Careless merges upload the updated dataset.
+
 ## [1.7.5]
 
 ### Added

@@ -1175,8 +1175,28 @@ def run_peak_predictor(
         beta = float(f_idx["sample/beta"][()])
         gamma = float(f_idx["sample/gamma"][()])
 
-        if space_group is None:
-            space_group = f_idx["sample/space_group"][()].decode("utf-8")
+        if space_group is None or str(space_group).strip().lower() in (
+            "",
+            "auto",
+            "blind",
+        ):
+            use_blind_p1 = False
+            if "blind" in f_idx and "blind_symmetry" in f_idx["blind"]:
+                use_blind_p1 = bool(f_idx["blind/blind_symmetry"][()])
+            if use_blind_p1 and "blind/p1_symbol" in f_idx:
+                raw_p1 = f_idx["blind/p1_symbol"][()]
+                space_group = (
+                    raw_p1.decode("utf-8")
+                    if isinstance(raw_p1, (bytes, np.bytes_))
+                    else str(raw_p1)
+                ).strip()
+            else:
+                raw_sg = f_idx["sample/space_group"][()]
+                space_group = (
+                    raw_sg.decode("utf-8")
+                    if isinstance(raw_sg, (bytes, np.bytes_))
+                    else str(raw_sg)
+                ).strip()
 
         wavelength = f_idx["instrument/wavelength"][()]
         if wavel_min:
@@ -1482,6 +1502,10 @@ def run_peak_predictor(
                 if "goniometer/per_run" in f:
                     del f["goniometer/per_run"]
                 f_in.copy("goniometer/per_run", f["goniometer"])
+            if "blind" in f_in:
+                if "blind" in f:
+                    del f["blind"]
+                f_in.copy("blind", f)
 
 
 def run_rbf_integrator(
@@ -1515,6 +1539,8 @@ def run_rbf_integrator(
     tof_max_variance_inflation: float | None = 1000.0,
     tof_amplitude_ridge: str = "fixed",
     tof_fit: str = "joint",
+    precompute_blind_symmetry: bool = True,
+    auto_apply_blind_symmetry: bool = False,
 ):
     """Integrate the predicted reflections.
 
@@ -1743,6 +1769,55 @@ def run_rbf_integrator(
                 if "goniometer/per_run" in f:
                     del f["goniometer/per_run"]
                 f_in.copy("goniometer/per_run", f["goniometer"])
+            if "blind" in f_in:
+                if "blind" in f:
+                    del f["blind"]
+                f_in.copy("blind", f)
+
+    if (precompute_blind_symmetry or auto_apply_blind_symmetry) and os.path.isfile(
+        output_filename
+    ):
+        try:
+            from subhkl.io.events import has_events
+            from subhkl.viz.blind_workflow import (
+                apply_detected_space_group,
+                detect_symmetry_report,
+                read_blind_metadata,
+            )
+
+            bmeta_out = read_blind_metadata(output_filename) or {}
+            if bool(bmeta_out.get("blind_symmetry")) and has_events(filename):
+                sym_d_min = 1.5
+                with h5py.File(output_filename, "r") as f_chk:
+                    if "peaks/d_spacing" in f_chk and len(f_chk["peaks/d_spacing"]) > 0:
+                        d_vals = np.asarray(f_chk["peaks/d_spacing"][()], dtype=float)
+                        finite_d = d_vals[np.isfinite(d_vals) & (d_vals > 0)]
+                        if finite_d.size > 0:
+                            sym_d_min = max(1.5, round(float(np.min(finite_d)), 3))
+                sym_rep = detect_symmetry_report(
+                    images_h5=filename,
+                    integrated_h5=output_filename,
+                    instrument=instrument,
+                    d_min=sym_d_min,
+                    sohncke=True,
+                    force_recompute=True,
+                )
+                print(
+                    f"[blind-symmetry] TOF point group {sym_rep.get('point_group')} "
+                    f"(Laue {sym_rep.get('laue_class')}), recommended space group: "
+                    f"{sym_rep.get('recommended_space_group')}"
+                )
+                if auto_apply_blind_symmetry and sym_rep.get("recommended_space_group"):
+                    applied = apply_detected_space_group(
+                        str(sym_rep["recommended_space_group"]),
+                        integrated_h5=output_filename,
+                    )
+                    print(
+                        f"[blind-symmetry] Auto-applied space group '{applied['space_group']}' "
+                        f"to {output_filename}"
+                    )
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as sym_exc:
+            print(f"WARNING: Blind TOF symmetry evaluation skipped: {sym_exc}")
 
 
 def run_mtz_exporter(
@@ -1909,22 +1984,41 @@ def run_reduce_batch(
 def run_merge_images(
     input_pattern: str,
     output_filename: str,
-    a: float,
-    b: float,
-    c: float,
-    alpha: float,
-    beta: float,
-    gamma: float,
-    space_group: str,
+    a: float | None = None,
+    b: float | None = None,
+    c: float | None = None,
+    alpha: float | None = None,
+    beta: float | None = None,
+    gamma: float | None = None,
+    space_group: str | None = None,
+    *,
+    blind_cell: bool = False,
+    blind_symmetry: bool = False,
 ):
     import glob
 
     from subhkl.core.spacegroup import get_space_group_object
+    from subhkl.viz.blind_workflow import stamp_blind_metadata
 
-    try:
-        get_space_group_object(space_group)
-    except ValueError as e:
-        raise ValueError(f"ERROR: Invalid space group '{space_group}': {e}")
+    sg_clean = str(space_group or "").strip()
+    if sg_clean.lower() in ("", "auto", "blind", "none"):
+        sg_clean = ""
+    if blind_symmetry:
+        sg_clean = ""
+    if sg_clean:
+        try:
+            get_space_group_object(sg_clean)
+        except ValueError as e:
+            raise ValueError(f"ERROR: Invalid space group '{sg_clean}': {e}")
+
+    cell_vals = [a, b, c, alpha, beta, gamma]
+    has_any_cell = any(v is not None for v in cell_vals)
+    has_all_cell = all(v is not None for v in cell_vals)
+    if has_any_cell and not has_all_cell and not blind_cell:
+        raise ValueError(
+            "Provide all 6 unit-cell parameters (a b c alpha beta gamma) or omit all 6 for blind cell discovery."
+        )
+    embed_cell = has_all_cell and not blind_cell
 
     if " " in input_pattern:
         h5_files = []
@@ -1950,17 +2044,34 @@ def run_merge_images(
             instrument = src.attrs["instrument"]
 
     with h5py.File(output_filename, "a") as f:
-        f["sample/a"] = a
-        f["sample/b"] = b
-        f["sample/c"] = c
-        f["sample/alpha"] = alpha
-        f["sample/beta"] = beta
-        f["sample/gamma"] = gamma
-        f["sample/space_group"] = space_group.encode("utf-8")
+        if embed_cell:
+            f["sample/a"] = float(a)  # type: ignore[arg-type]
+            f["sample/b"] = float(b)  # type: ignore[arg-type]
+            f["sample/c"] = float(c)  # type: ignore[arg-type]
+            f["sample/alpha"] = float(alpha)  # type: ignore[arg-type]
+            f["sample/beta"] = float(beta)  # type: ignore[arg-type]
+            f["sample/gamma"] = float(gamma)  # type: ignore[arg-type]
+        if sg_clean:
+            f["sample/space_group"] = sg_clean.encode("utf-8")
         if instrument is not None:
             f.attrs["instrument"] = instrument
 
-    print(f"Successfully created {output_filename} with unit cell info embedded.")
+    eff_blind_cell = bool(blind_cell or not embed_cell)
+    eff_blind_sym = bool(blind_symmetry or not sg_clean)
+    if eff_blind_cell or eff_blind_sym:
+        stamp_blind_metadata(
+            output_filename,
+            blind_cell=eff_blind_cell,
+            blind_symmetry=eff_blind_sym,
+        )
+    summary_parts = []
+    summary_parts.append(
+        "unit cell embedded" if embed_cell else "blind unit cell (deferred to solve)"
+    )
+    summary_parts.append(
+        f"space group '{sg_clean}'" if sg_clean else "blind crystal symmetry (deferred)"
+    )
+    print(f"Successfully created {output_filename} ({', '.join(summary_parts)}).")
 
 
 def run_finder_visualize(

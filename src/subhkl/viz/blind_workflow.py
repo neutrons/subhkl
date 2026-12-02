@@ -526,6 +526,7 @@ def detect_symmetry_report(
     d_min: float = 2.0,
     sohncke: bool = True,
     pixel_positions: Any = None,
+    force_recompute: bool = False,
 ) -> dict[str, Any]:
     """Detect crystal point group and rank space-group candidates for the active workspace.
 
@@ -658,6 +659,30 @@ def detect_symmetry_report(
 
     warnings_list: list[str] = []
     test_d_min = max(0.6, float(d_min or 2.0))
+
+    # Reuse a GPU-precomputed TOF symmetry report when running on a CPU-only UI host
+    # unless the user changed (d_min, sohncke), Careless merged.mtz arrived, or force_recompute=True.
+    if (
+        not force_recompute
+        and int_available
+        and merged_mtz_path is None
+        and isinstance(bmeta.get("symmetry_report"), dict)
+    ):
+        cached_rep = bmeta["symmetry_report"]
+        if (
+            cached_rep.get("status") == "ok"
+            and cached_rep.get("mode") == "tof"
+            and bool(cached_rep.get("sohncke")) == bool(sohncke)
+            and abs(float(cached_rep.get("d_min") or 0.0) - round(test_d_min, 3)) < 1e-3
+        ):
+            on_cpu_only = os.environ.get("JAX_PLATFORMS", "").strip().lower() == "cpu"
+            if not on_cpu_only:
+                with contextlib.suppress(Exception):
+                    import jax
+
+                    on_cpu_only = jax.default_backend() == "cpu"
+            if on_cpu_only:
+                return dict(cached_rep)
 
     # 1. TOF / unmerged P1 integration symmetry determination
     if int_available and merged_mtz_path is None:
@@ -1127,6 +1152,9 @@ def apply_detected_space_group(
             sgrp["space_group"] = np.bytes_(canonical_sg)
             if "space_group" in hf:
                 del hf["space_group"]
+            for prov_attr in ("galaxy_dataset_id", "galaxy_file_size"):
+                if prov_attr in hf.attrs:
+                    del hf.attrs[prov_attr]
             hf.flush()
         stamp_blind_metadata(
             target, blind_symmetry=False, applied_space_group=canonical_sg
@@ -1175,8 +1203,8 @@ def run_blind_solve_stage(
     frames_h5: str,
     output_h5: str,
     instrument: str,
-    wavelength_min: float,
-    wavelength_max: float,
+    wavelength_min: float | None,
+    wavelength_max: float | None,
     d_min: float,
     border_width: int = 4,
     refine_modes: str | None = None,
@@ -1189,18 +1217,42 @@ def run_blind_solve_stage(
     cell_length: float | None = None,
     geometry_from_h5: str | None = None,
     aligned_out_h5: str | None = None,
+    runs: list[int] | None = None,
+    stable_runs: list[int] | None = None,
+    n_zones: int = 400,
+    maxiter: int = 600,
+    min_deviance: float = 100.0,
+    pixel_polish: bool = False,
+    finder: str | None = None,
+    static_mask_file: str | None = None,
+    search_samples: int = 16384,
+    search_seed: int = 0,
+    search_candidates: int = 4,
+    global_rot_axis: str | None = "0,1,0",
+    assignment_wavelength: tuple[float | None, float | None] = (None, None),
 ) -> dict[str, Any]:
     """Execute Step 2 (`solve`) with blind unit-cell and/or blind symmetry discovery."""
+    from subhkl.config import reduction_settings
     from subhkl.scan_refine import run_scan_refinement
 
-    wl = (float(wavelength_min), float(wavelength_max))
+    def_wl = reduction_settings.get(str(instrument), {}).get(
+        "WavelengthBand", [1.0, 4.5]
+    )
+    wl: tuple[float, float] = (
+        float(def_wl[0] if wavelength_min is None else wavelength_min),
+        float(def_wl[1] if wavelength_max is None else wavelength_max),
+    )
     checked, band_note = tof_wavelength_range(frames_h5, instrument, wl)
     if band_note and checked is not None:
         print(f"[blind-solve] {band_note}", flush=True)
         wl = checked
     modes_list = (
-        [m.strip() for m in refine_modes.split(",") if m.strip()]
-        if refine_modes
+        [
+            m.strip()
+            for m in refine_modes.split(",")
+            if m.strip() and m.strip().lower() != "none"
+        ]
+        if refine_modes is not None
         else None
     )
     tof_events = has_events(frames_h5)
@@ -1209,6 +1261,22 @@ def run_blind_solve_stage(
     bootstrap_h5: str | None = None
     seed_tmp: str | None = None
     tmp_stripped_frames: str | None = None
+    tmp_aligned_frames: str | None = None
+    common_band_kwargs: dict[str, Any] = {
+        "finder": finder,
+        "assignment_wavelength": assignment_wavelength,
+        "runs": runs,
+        "stable_runs": stable_runs,
+        "n_zones": int(n_zones),
+        "maxiter": int(maxiter),
+        "min_deviance": float(min_deviance),
+        "pixel_polish": bool(pixel_polish),
+        "static_mask_file": static_mask_file,
+        "search_samples": int(search_samples),
+        "search_seed": int(search_seed),
+        "search_candidates": int(search_candidates),
+        "global_rot_axis": global_rot_axis,
+    }
 
     try:
         if blind_cell and tof_events:
@@ -1223,33 +1291,29 @@ def run_blind_solve_stage(
                 d_min=cell_d_min,
                 log=lambda m: print(f"  [align-runs] {m}"),
             )
+            align_target = aligned_out_h5
+            if not align_target:
+                tmp_aligned_frames = f"{output_h5}.aligned_frames.h5"
+                align_target = tmp_aligned_frames
+            miss = write_aligned_images(frames_h5, runs_aligned.rotations, align_target)
             if aligned_out_h5:
-                miss = write_aligned_images(
-                    frames_h5, runs_aligned.rotations, aligned_out_h5
-                )
                 print(
                     f"  [align-runs] Wrote aligned goniometers -> {aligned_out_h5} "
                     f"(residual {miss:.4f} deg)"
                 )
-                solve_frames = aligned_out_h5
-                found = find_cell(
-                    solve_frames,
-                    instrument,
-                    d_min=cell_d_min,
-                    volume=cell_volume,
-                    length=cell_length,
-                    log=lambda m: print(f"  [find-cell] {m}"),
-                )
             else:
-                found = find_cell(
-                    frames_h5,
-                    instrument,
-                    rotations=runs_aligned.rotations,
-                    d_min=cell_d_min,
-                    volume=cell_volume,
-                    length=cell_length,
-                    log=lambda m: print(f"  [find-cell] {m}"),
+                print(
+                    f"  [align-runs] Aligned per-run goniometers (residual {miss:.4f} deg)"
                 )
+            solve_frames = align_target
+            found = find_cell(
+                solve_frames,
+                instrument,
+                d_min=cell_d_min,
+                volume=cell_volume,
+                length=cell_length,
+                log=lambda m: print(f"  [find-cell] {m}"),
+            )
             seed_tmp = f"{output_h5}.blind_seed.h5"
             write_seed(found, solve_frames, instrument, seed_tmp)
             bootstrap_h5 = seed_tmp
@@ -1277,6 +1341,7 @@ def run_blind_solve_stage(
                 binning=binning,
                 border_width=int(border_width),
                 geometry_from=geometry_from_h5,
+                **common_band_kwargs,
             )
         elif blind_cell:
             print(
@@ -1318,6 +1383,7 @@ def run_blind_solve_stage(
                 geometry_from=geometry_from_h5,
                 blind_cell_volume=cell_volume,
                 blind_cell_length=cell_length,
+                **common_band_kwargs,
             )
         else:
             assert cell is not None and len(cell) == 6
@@ -1347,6 +1413,7 @@ def run_blind_solve_stage(
                 binning=binning,
                 border_width=int(border_width),
                 geometry_from=geometry_from_h5,
+                **common_band_kwargs,
             )
 
         if os.path.isfile(output_h5):
@@ -1363,7 +1430,7 @@ def run_blind_solve_stage(
             )
         return res
     finally:
-        for p_clean in (seed_tmp, tmp_stripped_frames):
+        for p_clean in (seed_tmp, tmp_stripped_frames, tmp_aligned_frames):
             if p_clean and os.path.isfile(p_clean):
                 with contextlib.suppress(OSError):
                     os.remove(p_clean)
