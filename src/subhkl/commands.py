@@ -750,6 +750,11 @@ def run_index(
             f.attrs["instrument"] = instrument_name
         elif "instrument" in input_data:
             f.attrs["instrument"] = input_data["instrument"]
+        # The image stack (or nexus file) the peaks were indexed against, as
+        # the predictor and integrator record theirs, so later steps and
+        # viewers can find the images behind this file.
+        if original_nexus_filename:
+            f.attrs["source"] = os.path.abspath(original_nexus_filename)
 
         for key, value in copied_data.items():
             f[key] = value
@@ -1509,6 +1514,7 @@ def run_rbf_integrator(
     tof_sideband_measure: str = "spectrum",
     tof_max_variance_inflation: float | None = 1000.0,
     tof_amplitude_ridge: str = "fixed",
+    tof_fit: str = "joint",
 ):
     """Integrate the predicted reflections.
 
@@ -1517,6 +1523,10 @@ def run_rbf_integrator(
     data, "lo,hi" sets its relative edges around the predicted time, and
     "off" integrates the images of the whole wavelength band as before.
     Files without events are always integrated that way.
+
+    ``tof_fit`` chooses how events are fitted: "joint" fits all
+    reflections of an image at once in position and time, "gated" fits
+    one time-gated tile per reflection.
     """
     apply_detector_calibration(integration_peaks_filename, instrument)
 
@@ -1600,8 +1610,8 @@ def run_rbf_integrator(
             event_store = None
         else:
             print(
-                f"Time-of-flight gated integration (L1 = {event_store.l1} m, "
-                f"gate: {tof_gate})"
+                f"Time-of-flight integration (L1 = {event_store.l1} m, "
+                f"gate: {tof_gate}, fit: {tof_fit})"
             )
 
     def _read_events(img_key):
@@ -1648,6 +1658,7 @@ def run_rbf_integrator(
         tof_sideband_measure=tof_sideband_measure,
         tof_max_variance_inflation=tof_max_variance_inflation,
         tof_amplitude_ridge=tof_amplitude_ridge,
+        tof_fit=tof_fit,
         tof_band=peaks_band,
     )
     if event_store is not None:
@@ -1685,6 +1696,7 @@ def run_rbf_integrator(
             if used.coverage is not None:
                 grp.attrs["coverage"] = used.coverage
             grp.attrs["L1"] = event_store.l1
+            grp.attrs["fit"] = result.tof_info.get("fit", "gated")
             grp["stack_edges"] = result.tof_info["stack_edges"]
             grp["stack_counts"] = result.tof_info["stack_hist"]
 
@@ -1929,6 +1941,14 @@ def run_merge_images(
     merger = ImageStackMerger(h5_files)
     merger.merge(output_filename)
 
+    # Propagate the instrument name from the reduced inputs so the merged file is
+    # self-describing -- the --dials export needs it to build the detector, and it
+    # spares downstream steps from having to be told the instrument again.
+    instrument = None
+    with h5py.File(h5_files[0], "r") as src:
+        if "instrument" in src.attrs:
+            instrument = src.attrs["instrument"]
+
     with h5py.File(output_filename, "a") as f:
         f["sample/a"] = a
         f["sample/b"] = b
@@ -1937,6 +1957,8 @@ def run_merge_images(
         f["sample/beta"] = beta
         f["sample/gamma"] = gamma
         f["sample/space_group"] = space_group.encode("utf-8")
+        if instrument is not None:
+            f.attrs["instrument"] = instrument
 
     print(f"Successfully created {output_filename} with unit cell info embedded.")
 

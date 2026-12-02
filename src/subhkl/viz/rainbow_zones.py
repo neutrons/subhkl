@@ -343,6 +343,400 @@ def _build_space_group_symmetry_lookup_json() -> str:
     return _CACHED_SG_SYMMETRY_JSON
 
 
+_CACHED_INSTRUMENT_GONIOMETERS_JSON: str | None = None
+
+_GONIO_SYMBOL_MAP: dict[str, str] = {
+    "omega": "ω",
+    "chi": "χ",
+    "phi": "φ",
+    "kappa": "κ",
+    "alpha": "α",
+}
+
+
+def _short_gonio_axis_label(full_name: str, fallback_idx: int) -> tuple[str, str, bool]:
+    """Return ``(short_name, display_symbol, is_coupled_tag)`` for a goniometer axis."""
+    raw = str(full_name or "").strip()
+    is_coupled_bracket = "#" in raw
+    tail = raw.split(":")[-1].strip() if raw else f"ax{fallback_idx + 1}"
+    base = tail.split("#")[0].strip() or f"ax{fallback_idx + 1}"
+    sym = _GONIO_SYMBOL_MAP.get(base.lower(), base)
+    return base, sym, is_coupled_bracket
+
+
+def _build_goniometer_dofs_spec(
+    names: list[str],
+    short_names: list[str],
+    symbols: list[str],
+    sample_angles_deg: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Group coupled stages sharing a parameter name (e.g. ``alpha`` tilt/antitilt) into lockable DOFs."""
+    dofs: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    for idx, nm in enumerate(names):
+        sh = short_names[idx] if idx < len(short_names) else f"ax{idx + 1}"
+        sym = symbols[idx] if idx < len(symbols) else sh
+        key_norm = sh.strip().lower() or f"ax{idx + 1}"
+        existing = by_key.get(key_norm)
+        can_couple = False
+        if existing is not None:
+            first_i = int(existing["stage_indices"][0])
+            if "#" in str(nm) or "#" in str(names[first_i]):
+                can_couple = True
+            elif sample_angles_deg is not None and len(sample_angles_deg) > idx:
+                can_couple = (
+                    abs(
+                        float(sample_angles_deg[idx])
+                        - float(sample_angles_deg[first_i])
+                    )
+                    <= 1e-2
+                )
+            else:
+                can_couple = True
+        if existing is not None and can_couple:
+            existing["stage_indices"].append(idx)
+        else:
+            unique_key = key_norm if key_norm not in by_key else f"{key_norm}_{idx}"
+            entry = {
+                "key": unique_key,
+                "name": sh,
+                "short_label": sym,
+                "stage_indices": [idx],
+            }
+            by_key[unique_key] = entry
+            dofs.append(entry)
+    return dofs
+
+
+def _lookup_instrument_goniometer_spec(
+    instrument: str,
+) -> tuple[list[str], np.ndarray]:
+    """Resolve ``(names, axes_Mx4)`` for ``instrument`` from ``reduction_settings.json``."""
+    inst_norm = str(instrument or "").strip().upper()
+    with contextlib.suppress(Exception):
+        from subhkl.config import reduction_settings
+
+        all_cfg = reduction_settings.copy()
+        cand_cfg = None
+        for k, v in all_cfg.items():
+            if not isinstance(v, dict):
+                continue
+            if (
+                str(k).strip().upper() == inst_norm
+                or str(v.get("Name") or "").strip().upper() == inst_norm
+                or str(v.get("InstrumentName") or "").strip().upper() == inst_norm
+                or str(v.get("FancyName") or "").strip().upper() == inst_norm
+            ):
+                cand_cfg = v
+                break
+        if isinstance(cand_cfg, dict) and isinstance(cand_cfg.get("Goniometer"), dict):
+            g_dict = cand_cfg["Goniometer"]
+            names = [str(nm) for nm in g_dict]
+            axes = np.asarray([g_dict[nm] for nm in names], dtype=float)
+            if axes.ndim == 2 and len(axes) > 0 and axes.shape[1] >= 4:
+                return names, axes[:, :4]
+    # Standard 3-circle Euler fallback (omega, chi, phi) for standalone .mtz / generic instruments
+    return (
+        ["omega", "chi", "phi"],
+        np.array(
+            [
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+            ],
+            dtype=float,
+        ),
+    )
+
+
+def _build_instrument_goniometers_json() -> str:
+    """Serialize all beamline goniometer specifications from ``reduction_settings.json``."""
+    global _CACHED_INSTRUMENT_GONIOMETERS_JSON
+    if _CACHED_INSTRUMENT_GONIOMETERS_JSON is not None:
+        return _CACHED_INSTRUMENT_GONIOMETERS_JSON
+    out: dict[str, dict[str, Any]] = {}
+    with contextlib.suppress(Exception):
+        from subhkl.config import reduction_settings
+
+        for key, cfg in reduction_settings.items():
+            if not isinstance(cfg, dict) or not isinstance(cfg.get("Goniometer"), dict):
+                continue
+            g_dict = cfg["Goniometer"]
+            names = [str(nm) for nm in g_dict]
+            axes_list: list[list[float]] = []
+            short_names: list[str] = []
+            symbols: list[str] = []
+            default_angles: list[float] = []
+            for idx, nm in enumerate(names):
+                row = [float(x) for x in g_dict[nm][:4]]
+                axes_list.append(row)
+                sh, sym, _is_coupled = _short_gonio_axis_label(nm, idx)
+                short_names.append(sh)
+                symbols.append(sym)
+                default_angles.append(45.0 if sh.lower() == "alpha" else 0.0)
+            dofs_spec = _build_goniometer_dofs_spec(
+                names,
+                short_names,
+                symbols,
+                np.asarray(default_angles, dtype=float),
+            )
+            spec_doc = {
+                "names": names,
+                "short_names": short_names,
+                "symbols": symbols,
+                "axes": axes_list,
+                "dofs": dofs_spec,
+                "default_angles_deg": default_angles,
+            }
+            for alias in {
+                str(key).strip(),
+                str(key).strip().upper(),
+                str(cfg.get("Name") or "").strip().upper(),
+                str(cfg.get("InstrumentName") or "").strip().upper(),
+                str(cfg.get("FancyName") or "").strip().upper(),
+            }:
+                if alias:
+                    out[alias] = spec_doc
+    _CACHED_INSTRUMENT_GONIOMETERS_JSON = json.dumps(out, separators=(",", ":"))
+    return _CACHED_INSTRUMENT_GONIOMETERS_JSON
+
+
+def _so3_log_vec(R_mat: np.ndarray) -> np.ndarray:
+    """Right-handed rotation vector ``psi`` (rad) such that ``exp([psi]_x) == R_mat``."""
+    tr = float(np.trace(R_mat))
+    cos_th = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+    th = math.acos(cos_th)
+    vee = np.array(
+        [
+            float(R_mat[2, 1] - R_mat[1, 2]),
+            float(R_mat[0, 2] - R_mat[2, 0]),
+            float(R_mat[1, 0] - R_mat[0, 1]),
+        ],
+        dtype=float,
+    )
+    if th < 1e-7:
+        return 0.5 * vee
+    sin_th = math.sin(th)
+    if abs(sin_th) > 1e-5:
+        return (0.5 * th / sin_th) * vee
+    # Near pi: extract unit axis from symmetric part (R + I) / 2
+    diag = np.maximum(0.0, 0.5 * (np.diag(R_mat) + 1.0))
+    ax = np.sqrt(diag)
+    i_max = int(np.argmax(ax))
+    for j in range(3):
+        if j != i_max and R_mat[i_max, j] + R_mat[j, i_max] < 0.0:
+            ax[j] = -ax[j]
+    nrm = float(np.linalg.norm(ax))
+    if nrm > 1e-12:
+        ax = ax / nrm
+    if float(np.dot(ax, vee)) < 0.0:
+        ax = -ax
+    return th * ax
+
+
+def _decompose_goniometer_angles_deg(
+    axes: np.ndarray,
+    editable_flags: list[bool],
+    zero_offs_deg: np.ndarray,
+    default_angles_deg: np.ndarray,
+    R_target: np.ndarray,
+) -> np.ndarray:
+    """Solve ``R_kin(angles + zero_offs) ≈ R_target`` over editable motor degrees of freedom."""
+    from subhkl.instrument.goniometer import calc_goniometer_rotation_matrix
+
+    n_axes = len(axes)
+    free_idx = [i for i, ed in enumerate(editable_flags) if ed]
+    base = np.asarray(default_angles_deg[:n_axes], dtype=float).copy()
+    if len(free_idx) == 0 or np.allclose(
+        calc_goniometer_rotation_matrix(axes, base + zero_offs_deg[:n_axes]),
+        R_target,
+        atol=1e-7,
+    ):
+        return base
+
+    seeds = [np.zeros(len(free_idx), dtype=float)]
+    if len(free_idx) >= 2:
+        for mid_deg in (25.0, -25.0, 90.0, -90.0, 135.0):
+            s = np.zeros(len(free_idx), dtype=float)
+            s[min(1, len(free_idx) - 1)] = mid_deg
+            seeds.append(s)
+
+    best_ang = base.copy()
+    best_err = float("inf")
+    deg2rad = math.pi / 180.0
+    rad2deg = 180.0 / math.pi
+
+    for seed in seeds:
+        ang = base.copy()
+        for k, ax_i in enumerate(free_idx):
+            ang[ax_i] = seed[k]
+        for _it in range(22):
+            true_deg = ang + zero_offs_deg[:n_axes]
+            # Forward chain + Lab-frame Jacobian columns j_k
+            R_cum = np.eye(3, dtype=float)
+            stage_R: list[np.ndarray] = []
+            j_cols: list[np.ndarray] = []
+            free_pos = set(free_idx)
+            for m in range(n_axes):
+                u = np.asarray(axes[m, :3], dtype=float)
+                un = float(np.linalg.norm(u))
+                if un > 0.0:
+                    u = u / un
+                s_dir = float(axes[m, 3]) if axes.shape[1] > 3 else 1.0
+                if m in free_pos:
+                    j_cols.append(s_dir * (R_cum @ u))
+                th = s_dir * float(true_deg[m]) * deg2rad
+                K = np.array(
+                    [
+                        [0.0, -u[2], u[1]],
+                        [u[2], 0.0, -u[0]],
+                        [-u[1], u[0], 0.0],
+                    ],
+                    dtype=float,
+                )
+                Rm = np.eye(3) + math.sin(th) * K + (1.0 - math.cos(th)) * (K @ K)
+                stage_R.append(Rm)
+                R_cum = R_cum @ Rm
+            err_lab = _so3_log_vec(R_target @ R_cum.T)
+            err_nrm = float(np.linalg.norm(err_lab))
+            if err_nrm < best_err:
+                best_err = err_nrm
+                best_ang = ang.copy()
+            if err_nrm < 1e-9:
+                break
+            J = np.column_stack(j_cols)  # (3, K)
+            JJT = J.T @ J + 1e-4 * np.eye(len(free_idx))
+            dtheta_rad = np.linalg.solve(JJT, J.T @ err_lab)
+            max_step = float(np.max(np.abs(dtheta_rad)))
+            if max_step > 0.65:
+                dtheta_rad = dtheta_rad * (0.65 / max_step)
+            for k, ax_i in enumerate(free_idx):
+                ang[ax_i] += float(dtheta_rad[k]) * rad2deg
+        if best_err < 1e-7:
+            break
+
+    for ax_i in free_idx:
+        wrapped = ((float(best_ang[ax_i]) + 180.0) % 360.0) - 180.0
+        best_ang[ax_i] = 0.0 if abs(wrapped) < 1e-7 else wrapped
+    return best_ang
+
+
+def _build_goniometer_kinematics_payload(
+    instrument: str,
+    gonio_axes: np.ndarray | None,
+    decoded_gonio_names: list[str],
+    gonio_zero_offs: np.ndarray,
+    angles_per_run_raw: dict[int, np.ndarray],
+    R_single: np.ndarray,
+    R_per_run_all: dict[int, np.ndarray],
+    active_frame: int,
+) -> dict[str, Any]:
+    """Build client-side goniometer kinematics metadata for virtual experiment planning."""
+    if (
+        gonio_axes is not None
+        and np.asarray(gonio_axes).ndim == 2
+        and len(gonio_axes) > 0
+        and np.asarray(gonio_axes).shape[1] >= 3
+    ):
+        raw_ax = np.asarray(gonio_axes, dtype=float)
+        if raw_ax.shape[1] == 3:
+            axes_arr = np.column_stack([raw_ax, np.ones(len(raw_ax), dtype=float)])
+        else:
+            axes_arr = raw_ax[:, :4].copy()
+        n_ax = len(axes_arr)
+        if len(decoded_gonio_names) >= n_ax and any(decoded_gonio_names[:n_ax]):
+            names = [decoded_gonio_names[i] or f"ax{i + 1}" for i in range(n_ax)]
+        else:
+            spec_names, spec_axes = _lookup_instrument_goniometer_spec(instrument)
+            if len(spec_names) == n_ax and np.allclose(spec_axes, axes_arr, atol=1e-4):
+                names = spec_names
+            else:
+                names = [
+                    (
+                        decoded_gonio_names[i]
+                        if i < len(decoded_gonio_names) and decoded_gonio_names[i]
+                        else f"ax{i + 1}"
+                    )
+                    for i in range(n_ax)
+                ]
+        zero_offs = np.zeros(n_ax, dtype=float)
+        n_cp = min(n_ax, len(gonio_zero_offs))
+        if n_cp > 0:
+            zero_offs[:n_cp] = np.asarray(gonio_zero_offs[:n_cp], dtype=float)
+    else:
+        names, axes_arr = _lookup_instrument_goniometer_spec(instrument)
+        n_ax = len(axes_arr)
+        zero_offs = np.zeros(n_ax, dtype=float)
+
+    short_names: list[str] = []
+    symbols: list[str] = []
+    coupled_tags: list[bool] = []
+    default_angles = np.zeros(n_ax, dtype=float)
+    for idx, nm in enumerate(names):
+        sh, sym, is_coupled = _short_gonio_axis_label(nm, idx)
+        short_names.append(sh)
+        symbols.append(sym)
+        coupled_tags.append(is_coupled)
+        if sh.lower() == "alpha":
+            default_angles[idx] = 45.0
+
+    sample_raw_ang = next(
+        (
+            np.asarray(v, dtype=float)
+            for v in angles_per_run_raw.values()
+            if v is not None and len(v) == n_ax
+        ),
+        default_angles,
+    )
+    dofs_spec = _build_goniometer_dofs_spec(names, short_names, symbols, sample_raw_ang)
+    # When decomposing an R matrix without explicit HDF5 angles, hold coupled multi-stage
+    # brackets (such as alpha=45°) at their nominal default so 3-circle motors solve uniquely.
+    decomp_free_flags = [True] * n_ax
+    for d in dofs_spec:
+        s_idxs = d["stage_indices"]
+        if len(s_idxs) > 1 or any(coupled_tags[si] for si in s_idxs):
+            for si in s_idxs:
+                decomp_free_flags[si] = False
+
+    resolved_by_run: dict[int, np.ndarray] = {}
+    all_run_keys = sorted(
+        set(R_per_run_all.keys()) | set(angles_per_run_raw.keys()) | {int(active_frame)}
+    )
+    for ur_i in all_run_keys:
+        raw_ang = angles_per_run_raw.get(ur_i)
+        if raw_ang is not None and len(raw_ang) == n_ax:
+            resolved_by_run[ur_i] = np.asarray(raw_ang, dtype=float).copy()
+        else:
+            R_run = R_per_run_all.get(
+                ur_i, R_single if ur_i == int(active_frame) else np.eye(3, dtype=float)
+            )
+            with contextlib.suppress(Exception):
+                resolved_by_run[ur_i] = _decompose_goniometer_angles_deg(
+                    axes_arr,
+                    decomp_free_flags,
+                    zero_offs,
+                    default_angles,
+                    np.asarray(R_run, dtype=float),
+                )
+            if ur_i not in resolved_by_run:
+                resolved_by_run[ur_i] = default_angles.copy()
+
+    active_angles = resolved_by_run.get(int(active_frame), default_angles)
+    return {
+        "axes": [[round(float(v), 8) for v in row] for row in axes_arr.tolist()],
+        "names": names,
+        "short_names": short_names,
+        "symbols": symbols,
+        "dofs": dofs_spec,
+        "zero_offsets_deg": [round(float(v), 6) for v in zero_offs.tolist()],
+        "base_angles_deg": [round(float(v), 4) for v in active_angles.tolist()],
+        "angles_per_run": {
+            str(k): [round(float(v), 4) for v in ang.tolist()]
+            for k, ang in sorted(resolved_by_run.items())
+        },
+    }
+
+
 def _decode_str(val: Any, default: str = "") -> str:
     if val is None:
         return default
@@ -1906,14 +2300,249 @@ def _raycast_hkl_on_detectors(
     }
 
 
+def _derive_f_sigf_from_i_sigi(
+    i_arr: np.ndarray,
+    sigi_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Recover positive structure factor amplitudes ``(F, SigF)`` from ``(I, SigI)``.
+
+    Inverts Careless's ``I = F^2 + SigF^2`` and ``SigI ≈ sqrt(4 F^2 SigF^2 + 2 SigF^4)``
+    in the moderate/high-SNR regime with a smooth positive French-Wilson-style
+    floor when ``I <= sqrt(0.5) * SigI``.
+    """
+    i_v = np.asarray(i_arr, dtype=np.float64)
+    s_v = np.maximum(np.where(np.isfinite(sigi_arr), sigi_arr, 1.0), 1e-6)
+    i_pos = np.maximum(np.where(np.isfinite(i_v), i_v, 0.0), 0.0)
+    disc = np.maximum(0.0, i_pos * i_pos - 0.5 * s_v * s_v)
+    sigf2 = np.maximum(1e-12, i_pos - np.sqrt(disc))
+    low_m = i_pos <= (np.sqrt(0.5) * s_v)
+    f_out = np.sqrt(np.maximum(0.0, i_pos - np.where(low_m, 0.0, sigf2)))
+    sigf_out = np.sqrt(sigf2)
+    if np.any(low_m):
+        f_low = np.where(i_v > 0.0, np.sqrt(i_pos), 0.0)
+        sf_low = s_v / np.maximum(2.0 * np.maximum(f_low, np.sqrt(0.5 * s_v)), 1e-6)
+        f_out = np.where(low_m, f_low, f_out)
+        sigf_out = np.where(low_m, np.maximum(sf_low, 1e-6), sigf_out)
+    return f_out, np.maximum(sigf_out, 1e-6)
+
+
+def _interp_wavelength_profile_bins(
+    wavelength: float | None,
+    profile: dict[str, Any] | None,
+    series_key: str,
+    global_key: str,
+) -> float | None:
+    """Interpolate a positive wavelength-binned Careless profile series."""
+    if not isinstance(profile, dict):
+        return None
+    meds = profile.get(series_key)
+    step = float(profile.get("bin_step") or 0.05)
+    lo = float(profile.get("bin_lo") or 0.0)
+    g_med = profile.get(global_key)
+    g_val = (
+        float(g_med)
+        if isinstance(g_med, (int, float)) and np.isfinite(g_med) and g_med > 0.0
+        else None
+    )
+    if wavelength is None or not np.isfinite(wavelength) or not isinstance(meds, list):
+        return g_val
+    valid_pts: list[tuple[float, float]] = []
+    for idx_b, mv in enumerate(meds):
+        if isinstance(mv, (int, float)) and np.isfinite(mv) and mv > 0.0:
+            valid_pts.append((lo + (idx_b + 0.5) * step, float(mv)))
+    if not valid_pts:
+        return g_val
+    wl = float(wavelength)
+    if wl <= valid_pts[0][0]:
+        return valid_pts[0][1]
+    if wl >= valid_pts[-1][0]:
+        return valid_pts[-1][1]
+    for j in range(len(valid_pts) - 1):
+        x0, y0 = valid_pts[j]
+        x1, y1 = valid_pts[j + 1]
+        if x0 <= wl <= x1:
+            t = (wl - x0) / max(x1 - x0, 1e-9)
+            return float(y0 + t * (y1 - y0))
+    return g_val
+
+
+def _eval_careless_scale_profile(
+    wavelength: float | None,
+    profile: dict[str, Any] | None,
+) -> float | None:
+    """Interpolate the wavelength-dependent Careless scale factor ``Σ(λ)``."""
+    return _interp_wavelength_profile_bins(
+        wavelength, profile, "scale_med", "global_median"
+    )
+
+
+def _eval_careless_snr_scale_profile(
+    wavelength: float | None,
+    profile: dict[str, Any] | None,
+) -> float | None:
+    """Interpolate Careless instrument SNR scale ``Σ(λ) / σ_{I_obs}(λ)``."""
+    v = _interp_wavelength_profile_bins(
+        wavelength, profile, "snr_scale_med", "global_snr_scale_median"
+    )
+    if v is not None:
+        return v
+    scl = _interp_wavelength_profile_bins(
+        wavelength, profile, "scale_med", "global_median"
+    )
+    sig = _interp_wavelength_profile_bins(
+        wavelength, profile, "sigma_med", "global_sigma_median"
+    )
+    if scl is not None and sig is not None and sig > 1e-9:
+        return float(scl / sig)
+    return None
+
+
+def extract_ref_mtz_intensity_lookup(
+    ref_mtz_path: str | os.PathLike,
+    active_sg_hm: str | None,
+    mtz_global_i_scale: float = 1.0,
+    prefer_i_col: bool = False,
+) -> tuple[
+    dict[str, list[float]],
+    dict[str, list[float]] | None,
+    int,
+]:
+    """Extract raw & primary-scale-normalized intensities `[I_raw, I_norm]` from a reference `.mtz`."""
+    import gemmi
+
+    mtz = gemmi.read_mtz_file(str(ref_mtz_path))
+    active_sg = (
+        gemmi.find_spacegroup_by_name(str(active_sg_hm or "P 1"))
+        or mtz.spacegroup
+        or gemmi.SpaceGroup("P 1")
+    )
+    mtz_sg = mtz.spacegroup or active_sg
+    asu = gemmi.ReciprocalAsu(mtz_sg)
+    ops = mtz_sg.operations()
+    cols = {c.label: np.array(c, dtype=np.float64) for c in mtz.columns}
+    col_types = {c.label: str(c.type) for c in mtz.columns}
+    if not all(k in cols for k in ("H", "K", "L")):
+        return {}, None, 0
+
+    h_col = cols["H"].astype(int)
+    k_col = cols["K"].astype(int)
+    l_col = cols["L"].astype(int)
+    is_unmerged = any(lbl in cols for lbl in ("M/ISYM", "BATCH"))
+
+    f_lbl: str | None = None
+    for cand in ("F", "FP", "FC", "FWT", "f_calc", "F_calc", "F-model", "FMODEL"):
+        if cand in cols and col_types.get(cand) == "F":
+            f_lbl = cand
+            break
+    if f_lbl is None:
+        f_cands = [c.label for c in mtz.columns if str(c.type) == "F"]
+        if f_cands:
+            f_lbl = f_cands[0]
+
+    i_lbl: str | None = None
+    for cand in ("I", "IMEAN", "IOBS", "I-obs", "I_obs", "IC", "i_calc", "I_calc"):
+        if cand in cols and col_types.get(cand) in ("J", "K"):
+            i_lbl = cand
+            break
+    if i_lbl is None:
+        j_cands = [c.label for c in mtz.columns if str(c.type) in ("J", "K")]
+        if j_cands:
+            i_lbl = j_cands[0]
+
+    if i_lbl is not None and (prefer_i_col or f_lbl is None):
+        raw_i = np.asarray(cols[i_lbl], dtype=np.float64)
+    elif f_lbl is not None:
+        f_pos = np.maximum(np.asarray(cols[f_lbl], dtype=np.float64), 0.0)
+        raw_i = f_pos * f_pos
+    else:
+        non_data = {
+            "H",
+            "K",
+            "L",
+            "M/ISYM",
+            "BATCH",
+            "RUN",
+            "WAVEL",
+            "THETA",
+            "PHI",
+            "FreeR_flag",
+            "FREE",
+            "R-free-flags",
+            "test",
+        }
+        fb_cands = [
+            c.label
+            for c in mtz.columns
+            if c.label not in non_data
+            and str(c.type) not in ("P", "W", "I", "B", "Y", "H", "A")
+        ]
+        if not fb_cands:
+            return {}, None, 0
+        raw_i = np.asarray(cols[fb_cands[0]], dtype=np.float64)
+
+    valid = np.isfinite(raw_i) & ((h_col != 0) | (k_col != 0) | (l_col != 0))
+    if not np.any(valid):
+        return {}, None, 0
+
+    hkl_v = np.column_stack((h_col[valid], k_col[valid], l_col[valid]))
+    iv_v = raw_i[valid]
+    ord_abs = np.argsort(-np.abs(iv_v), kind="mergesort")
+    lit_hkl, lit_first = np.unique(hkl_v[ord_abs], axis=0, return_index=True)
+    lit_i = iv_v[ord_abs][lit_first]
+
+    eff_scale = (
+        float(mtz_global_i_scale)
+        if (
+            isinstance(mtz_global_i_scale, (int, float))
+            and np.isfinite(mtz_global_i_scale)
+            and mtz_global_i_scale > 1e-12
+        )
+        else 1.0
+    )
+
+    asu_raw: dict[tuple[int, int, int], float] = {}
+    exact_lookup: dict[str, list[float]] = {}
+    for idx in range(len(lit_hkl)):
+        hh, kk, ll = int(lit_hkl[idx, 0]), int(lit_hkl[idx, 1]), int(lit_hkl[idx, 2])
+        iv = float(lit_i[idx])
+        if is_unmerged and len(lit_hkl) <= 120000:
+            exact_lookup[f"{hh},{kk},{ll}"] = [
+                round(iv, 4 if abs(iv) < 10.0 else 2),
+                round(iv / eff_scale, 5),
+            ]
+        asu_hkl, _ = asu.to_asu([hh, kk, ll], ops)
+        ak = (int(asu_hkl[0]), int(asu_hkl[1]), int(asu_hkl[2]))
+        if ak not in asu_raw or abs(iv) > abs(asu_raw[ak]):
+            asu_raw[ak] = iv
+
+    asu_lookup: dict[str, list[float]] = {}
+    if len(asu_raw) <= 120000:
+        asu_lookup = {
+            f"{k[0]},{k[1]},{k[2]}": [
+                round(v, 4 if abs(v) < 10.0 else 2),
+                round(v / eff_scale, 5),
+            ]
+            for k, v in asu_raw.items()
+        }
+    return (
+        asu_lookup,
+        (exact_lookup if is_unmerged and exact_lookup else None),
+        len(asu_raw),
+    )
+
+
 def apply_mtz_to_payload(
     payload: dict[str, Any],
     mtz_path: str | os.PathLike,
     ds_info: dict[str, Any] | None = None,
     *,
     select_mtz_color: bool = True,
+    ref_mtz_path: str | os.PathLike | None = None,
+    heterodyne_mode: str = "auto",
+    compute_nodal: bool = True,
+    update_sample_peaks: bool = True,
 ) -> dict[str, Any]:
-    """Attach external MTZ I/SIGI data columns onto active UB reflection peaks without modifying B or U."""
+    """Attach external MTZ structure-factor/intensity columns onto active UB reflection peaks without modifying B or U."""
     import gemmi
 
     from subhkl.core.crystallography import cartesian_matrix_metric_tensor
@@ -2020,68 +2649,252 @@ def apply_mtz_to_payload(
     asu = gemmi.ReciprocalAsu(mtz_sg)
     ops = mtz_sg.operations()
     cols = {c.label: np.array(c, dtype=np.float64) for c in mtz.columns}
+    col_types = {c.label: str(c.type) for c in mtz.columns}
+    col_order = [c.label for c in mtz.columns]
     if not all(k in cols for k in ("H", "K", "L")):
         raise ValueError("MTZ file does not contain H, K, L columns.")
 
     h_col = cols["H"].astype(int)
     k_col = cols["K"].astype(int)
     l_col = cols["L"].astype(int)
-    i_col = None
-    s_col = None
-    for ic, sc in (
+
+    _non_data_labels = {
+        "H",
+        "K",
+        "L",
+        "M/ISYM",
+        "BATCH",
+        "RUN",
+        "half",
+        "repeat",
+        "WAVEL",
+        "THETA",
+        "PHI",
+        "asu_id",
+        "image_id",
+        "file_id",
+        "test",
+        "FreeR_flag",
+        "FREE",
+        "R-free-flags",
+    }
+
+    def _find_matching_sigma_col(
+        val_lbl: str,
+        explicit_sig_lbl: str | None = None,
+    ) -> str | None:
+        if (
+            explicit_sig_lbl
+            and explicit_sig_lbl in cols
+            and col_types.get(explicit_sig_lbl) not in ("P", "W", "I", "B", "Y", "H")
+        ):
+            return explicit_sig_lbl
+        for cand_s in (
+            f"SIG{val_lbl}",
+            f"Sig{val_lbl}",
+            f"sig{val_lbl}",
+            f"STD{val_lbl}",
+            val_lbl.replace("F", "SIGF", 1) if val_lbl.startswith("F") else "",
+            val_lbl.replace("F", "SigF", 1) if val_lbl.startswith("F") else "",
+            val_lbl.replace("I", "SIGI", 1) if val_lbl.startswith("I") else "",
+            val_lbl.replace("I", "SigI", 1) if val_lbl.startswith("I") else "",
+        ):
+            if (
+                cand_s
+                and cand_s != val_lbl
+                and cand_s in cols
+                and col_types.get(cand_s) in ("Q", "L", "M", "R")
+            ):
+                return cand_s
+        idx_c = col_order.index(val_lbl) if val_lbl in col_order else -1
+        if 0 <= idx_c + 1 < len(col_order):
+            nxt = col_order[idx_c + 1]
+            if col_types.get(nxt) in ("Q", "L", "M") and nxt.upper().startswith(
+                ("SIG", "STD", "E_")
+            ):
+                return nxt
+        return None
+
+    # 1. Detect structure-factor amplitude column F (preferred for unscaled F/σ_F & Careless F_obs comparison)
+    f_col_label: str | None = None
+    sigf_col_label: str | None = None
+    for fc_cand, sfc_cand in (
+        ("F", "SIGF"),
+        ("F", "SigF"),
+        ("FP", "SIGFP"),
+        ("FOBS", "SIGFOBS"),
+        ("F-obs", "SIGF-obs"),
+        ("F_obs", "SIGF_obs"),
+        ("F(+)", "SIGF(+)"),
+        ("FC", "SIGFC"),
+        ("FC_ALL", "SIGFC_ALL"),
+        ("f_calc", None),
+        ("FCALC", None),
+        ("FWT", None),
+    ):
+        if fc_cand in cols and col_types.get(fc_cand) not in (
+            "P",
+            "W",
+            "I",
+            "B",
+            "Y",
+            "H",
+        ):
+            f_col_label = fc_cand
+            sigf_col_label = _find_matching_sigma_col(fc_cand, sfc_cand)
+            break
+    if f_col_label is None:
+        for lbl_c in col_order:
+            if lbl_c in _non_data_labels:
+                continue
+            if col_types.get(lbl_c) in ("F", "G"):
+                f_col_label = lbl_c
+                sigf_col_label = _find_matching_sigma_col(lbl_c)
+                break
+
+    # 2. Detect intensity column I (used directly when present, or synthesized from F^2 when absent)
+    i_col_label: str | None = None
+    sigi_col_label: str | None = None
+    for ic_cand, sic_cand in (
         ("I", "SIGI"),
         ("I", "SigI"),
         ("IMEAN", "SIGIMEAN"),
         ("Iobs", "SigIobs"),
         ("Ipred", "SigIpred"),
         ("I(+)", "SIGI(+)"),
-        ("FP", "SIGFP"),
-        ("F", "SIGF"),
     ):
-        if ic in cols:
-            i_col = cols[ic]
-            s_col = cols.get(sc, np.ones_like(i_col))
+        if ic_cand in cols and col_types.get(ic_cand) not in (
+            "P",
+            "W",
+            "I",
+            "B",
+            "Y",
+            "H",
+        ):
+            i_col_label = ic_cand
+            sigi_col_label = _find_matching_sigma_col(ic_cand, sic_cand)
             break
-    if i_col is None:
+    if i_col_label is None:
+        for lbl_c in col_order:
+            if lbl_c in _non_data_labels:
+                continue
+            if col_types.get(lbl_c) in ("J", "K"):
+                i_col_label = lbl_c
+                sigi_col_label = _find_matching_sigma_col(lbl_c)
+                break
+
+    has_f_col = f_col_label is not None
+    has_sigf_col = sigf_col_label is not None
+    has_i_col = i_col_label is not None
+
+    if has_f_col:
+        f_raw_all = np.asarray(cols[f_col_label], dtype=np.float64)
+        sigf_raw_all = (
+            np.asarray(cols[sigf_col_label], dtype=np.float64)
+            if sigf_col_label is not None
+            else None
+        )
+    else:
+        f_raw_all = None
+        sigf_raw_all = None
+
+    if has_i_col:
+        i_arr = np.asarray(cols[i_col_label], dtype=np.float64)
+        s_arr = (
+            np.asarray(cols[sigi_col_label], dtype=np.float64)
+            if sigi_col_label is not None
+            else np.ones_like(i_arr)
+        )
+    elif has_f_col and f_raw_all is not None:
+        f_clean_tmp = np.where(
+            np.isfinite(f_raw_all), np.maximum(f_raw_all, 0.0), np.nan
+        )
+        if sigf_raw_all is not None:
+            sf_clean_tmp = np.maximum(
+                np.where(np.isfinite(sigf_raw_all), sigf_raw_all, 1.0), 1e-6
+            )
+            i_arr = f_clean_tmp * f_clean_tmp + sf_clean_tmp * sf_clean_tmp
+            s_arr = sf_clean_tmp * np.sqrt(
+                np.maximum(
+                    4.0 * f_clean_tmp * f_clean_tmp + 2.0 * sf_clean_tmp * sf_clean_tmp,
+                    1e-12,
+                )
+            )
+        else:
+            i_arr = f_clean_tmp * f_clean_tmp
+            s_arr = np.ones_like(i_arr)
+    else:
+        # Generic non-phase, non-flag real data column fallback
         val_cols = [
             c.label
             for c in mtz.columns
-            if c.label
-            not in ("H", "K", "L", "M/ISYM", "BATCH", "half", "WAVEL", "THETA", "PHI")
+            if c.label not in _non_data_labels
+            and str(c.type) not in ("P", "W", "I", "B", "Y", "H", "A")
         ]
         if val_cols:
-            i_col = cols[val_cols[0]]
-            s_col = cols[val_cols[1]] if len(val_cols) > 1 else np.ones_like(i_col)
+            first_lbl = val_cols[0]
+            sig_lbl = _find_matching_sigma_col(first_lbl)
+            i_arr = np.asarray(cols[first_lbl], dtype=np.float64)
+            s_arr = (
+                np.asarray(cols[sig_lbl], dtype=np.float64)
+                if sig_lbl is not None
+                else np.ones_like(i_arr)
+            )
         else:
-            i_col = np.full(len(h_col), 100.0, dtype=np.float64)
-            s_col = np.ones(len(h_col), dtype=np.float64)
+            i_arr = np.full(len(h_col), 100.0, dtype=np.float64)
+            s_arr = np.ones(len(h_col), dtype=np.float64)
 
-    i_arr = np.asarray(i_col, dtype=np.float64)
-    s_arr = (
-        np.asarray(s_col, dtype=np.float64)
-        if s_col is not None
-        else np.ones_like(i_arr)
+    primary_finite = (
+        np.isfinite(f_raw_all)
+        if (has_f_col and f_raw_all is not None)
+        else np.isfinite(i_arr)
     )
-    valid_m = np.isfinite(i_arr) & ((h_col != 0) | (k_col != 0) | (l_col != 0))
+    valid_m = (
+        primary_finite
+        & np.isfinite(i_arr)
+        & ((h_col != 0) | (k_col != 0) | (l_col != 0))
+    )
     hkl_valid = np.column_stack((h_col[valid_m], k_col[valid_m], l_col[valid_m]))
     i_valid = i_arr[valid_m]
     s_raw = s_arr[valid_m]
-    s_valid = np.maximum(np.where(np.isfinite(s_raw), s_raw, 1.0), 1e-3)
+    s_valid = np.maximum(np.where(np.isfinite(s_raw), s_raw, 1.0), 1e-6)
+    if has_f_col and f_raw_all is not None:
+        f_valid = np.maximum(f_raw_all[valid_m], 0.0)
+        sigf_valid = (
+            np.maximum(
+                np.where(
+                    np.isfinite(sigf_raw_all[valid_m]), sigf_raw_all[valid_m], 1.0
+                ),
+                1e-6,
+            )
+            if sigf_raw_all is not None
+            else None
+        )
+    else:
+        f_valid, sigf_valid = _derive_f_sigf_from_i_sigi(i_valid, s_valid)
 
     if len(hkl_valid) > 0:
-        ord_abs = np.argsort(-np.abs(i_valid), kind="mergesort")
+        sort_mag = f_valid if has_f_col else np.abs(i_valid)
+        ord_abs = np.argsort(-sort_mag, kind="mergesort")
         hkl_s = hkl_valid[ord_abs]
         i_s = i_valid[ord_abs]
         s_s = s_valid[ord_abs]
+        f_s = f_valid[ord_abs]
+        sf_s = sigf_valid[ord_abs] if sigf_valid is not None else None
         lit_hkl, lit_first = np.unique(hkl_s, axis=0, return_index=True)
         lit_i = i_s[lit_first]
         lit_s = s_s[lit_first]
+        lit_f = f_s[lit_first]
+        lit_sf = sf_s[lit_first] if sf_s is not None else None
     else:
         lit_hkl = np.zeros((0, 3), dtype=int)
         lit_i = np.zeros(0, dtype=np.float64)
         lit_s = np.zeros(0, dtype=np.float64)
+        lit_f = np.zeros(0, dtype=np.float64)
+        lit_sf = np.zeros(0, dtype=np.float64) if sigf_valid is not None else None
 
     asu_map: dict[tuple[int, int, int], tuple[float, float]] = {}
+    asu_f_raw_map: dict[tuple[int, int, int], tuple[float, float | None]] = {}
     for u_idx in range(len(lit_hkl)):
         hh, kk, ll = (
             int(lit_hkl[u_idx, 0]),
@@ -2089,10 +2902,170 @@ def apply_mtz_to_payload(
             int(lit_hkl[u_idx, 2]),
         )
         iv, sv_clean = float(lit_i[u_idx]), float(lit_s[u_idx])
+        fv = float(lit_f[u_idx])
+        sfv = float(lit_sf[u_idx]) if lit_sf is not None else None
         asu_hkl, _ = asu.to_asu([hh, kk, ll], ops)
         key = (int(asu_hkl[0]), int(asu_hkl[1]), int(asu_hkl[2]))
         if key not in asu_map or abs(iv) > abs(asu_map[key][0]):
             asu_map[key] = (iv, sv_clean)
+            asu_f_raw_map[key] = (fv, sfv)
+
+    # Determine single global squared-structure-factor scale `mtz_global_i_scale`
+    # (`mtz_global_f_scale = sqrt(mtz_global_i_scale)`) so normalized |F̃_calc(h)|^2
+    # sits on the exact same scale as Careless's normalized merged |F_obs(h)|^2 (`merged_i`).
+    careless_i_ref: dict[tuple[int, int, int], float] = {}
+    raw_ci_lu = payload.get("careless_i_asu_lookup")
+    if isinstance(raw_ci_lu, dict):
+        for k_str, pair_ci in raw_ci_lu.items():
+            if isinstance(pair_ci, list) and len(pair_ci) >= 1:
+                parts_k = str(k_str).split(",")
+                if len(parts_k) == 3:
+                    with contextlib.suppress(ValueError, TypeError):
+                        iv_c = float(pair_ci[0])
+                        if np.isfinite(iv_c) and iv_c > 0.0:
+                            careless_i_ref[
+                                (int(parts_k[0]), int(parts_k[1]), int(parts_k[2]))
+                            ] = iv_c
+    raw_cf_lu = payload.get("careless_f_asu_lookup")
+    if not careless_i_ref and isinstance(raw_cf_lu, dict):
+        for k_str, pair_cf in raw_cf_lu.items():
+            if isinstance(pair_cf, list) and len(pair_cf) >= 1:
+                parts_k = str(k_str).split(",")
+                if len(parts_k) == 3:
+                    with contextlib.suppress(ValueError, TypeError):
+                        fv_c = float(pair_cf[0])
+                        if np.isfinite(fv_c) and fv_c > 0.0:
+                            careless_i_ref[
+                                (int(parts_k[0]), int(parts_k[1]), int(parts_k[2]))
+                            ] = fv_c * fv_c
+    if not careless_i_ref:
+        for pk_bucket_c in (
+            payload.get("integrated_sample_peaks"),
+            payload.get("integrated_peaks"),
+            payload.get("peaks"),
+        ):
+            if not isinstance(pk_bucket_c, list):
+                continue
+            for pk_c in pk_bucket_c:
+                if not isinstance(pk_c, dict):
+                    continue
+                if (
+                    pk_c.get("careless_residual") is None
+                    and pk_c.get("careless_scale") is None
+                    and pk_c.get("merged_f") is None
+                ):
+                    continue
+                asu_c = pk_c.get("asu_hkl")
+                if not (isinstance(asu_c, list) and len(asu_c) == 3):
+                    continue
+                ak_c = (int(asu_c[0]), int(asu_c[1]), int(asu_c[2]))
+                if ak_c in careless_i_ref:
+                    continue
+                mi_c = pk_c.get("merged_i")
+                if isinstance(mi_c, (int, float)) and np.isfinite(mi_c) and mi_c > 0.0:
+                    careless_i_ref[ak_c] = float(mi_c)
+                else:
+                    mf_c = pk_c.get("merged_f")
+                    if (
+                        isinstance(mf_c, (int, float))
+                        and np.isfinite(mf_c)
+                        and mf_c > 0.0
+                    ):
+                        careless_i_ref[ak_c] = float(mf_c) * float(mf_c)
+
+    def _raw_fsq_val(fv_r: float, iv_r: float) -> float:
+        return float(fv_r * fv_r) if has_f_col else float(iv_r)
+
+    all_raw_fsq = np.asarray(
+        [
+            _raw_fsq_val(asu_f_raw_map[k_m][0], asu_map[k_m][0])
+            for k_m in asu_map
+            if np.isfinite(_raw_fsq_val(asu_f_raw_map[k_m][0], asu_map[k_m][0]))
+        ],
+        dtype=np.float64,
+    )
+    mtz_is_signed_i = bool(
+        not has_f_col and len(all_raw_fsq) > 0 and np.any(all_raw_fsq < -1e-6)
+    )
+
+    shared_i_mtz: list[float] = []
+    shared_i_obs: list[float] = []
+    if same_sg and careless_i_ref and not mtz_is_signed_i:
+        for ak_m, (fv_m, _) in asu_f_raw_map.items():
+            iv_raw_m = _raw_fsq_val(fv_m, asu_map[ak_m][0])
+            if iv_raw_m > 0.0 and ak_m in careless_i_ref:
+                shared_i_mtz.append(iv_raw_m)
+                shared_i_obs.append(careless_i_ref[ak_m])
+
+    mtz_scale_basis = "unit_wilson_rms"
+    mtz_global_i_scale = 1.0
+    if len(shared_i_mtz) >= 3:
+        arr_im = np.asarray(shared_i_mtz, dtype=np.float64)
+        arr_io = np.asarray(shared_i_obs, dtype=np.float64)
+        q75_im = float(np.quantile(arr_im, 0.75))
+        q75_io = float(np.quantile(arr_io, 0.75))
+        if q75_im > 1e-9 and q75_io > 1e-9:
+            mtz_global_i_scale = q75_im / q75_io
+            mtz_scale_basis = "careless_shared_q75"
+    if mtz_scale_basis == "unit_wilson_rms":
+        mag_i = (
+            np.abs(all_raw_fsq)[np.abs(all_raw_fsq) > 0.0]
+            if mtz_is_signed_i
+            else all_raw_fsq[all_raw_fsq > 0.0]
+        )
+        if len(mag_i) > 0:
+            i_cap = (
+                float(np.quantile(mag_i, 0.99))
+                if len(mag_i) >= 20
+                else float(np.max(mag_i))
+            )
+            i_win = np.minimum(mag_i, max(i_cap, 1e-9))
+            mean_i = float(np.mean(i_win))
+            if np.isfinite(mean_i) and mean_i > 1e-9:
+                mtz_global_i_scale = mean_i
+    mtz_global_f_scale = float(np.sqrt(max(mtz_global_i_scale, 1e-18)))
+
+    # Build normalized structure-factor lookup maps:
+    # (F̃_calc, σ̃_F_calc | None, F_mtz/σ_F (or F̃_calc), |F̃_calc|^2)
+    def _norm_f_entry(
+        fv_raw: float,
+        sfv_raw: float | None,
+        iv_raw: float,
+    ) -> tuple[float, float | None, float, float]:
+        f_n = float(fv_raw) / mtz_global_f_scale
+        if sfv_raw is not None and np.isfinite(sfv_raw) and sfv_raw > 0.0:
+            sf_n: float | None = float(sfv_raw) / mtz_global_f_scale
+            fsigf_v = float(fv_raw) / max(float(sfv_raw), 1e-6)
+        else:
+            sf_n = None
+            fsigf_v = f_n
+        i_n = _raw_fsq_val(fv_raw, iv_raw) / mtz_global_i_scale
+        return (f_n, sf_n, fsigf_v, i_n)
+
+    asu_f_norm_map: dict[
+        tuple[int, int, int], tuple[float, float | None, float, float]
+    ] = {
+        k: _norm_f_entry(
+            asu_f_raw_map[k][0],
+            asu_f_raw_map[k][1],
+            asu_map[k][0],
+        )
+        for k in asu_map
+    }
+    exact_f_norm_map: dict[
+        tuple[int, int, int], tuple[float, float | None, float, float]
+    ] = {}
+    for u_idx in range(len(lit_hkl)):
+        hk_u = (
+            int(lit_hkl[u_idx, 0]),
+            int(lit_hkl[u_idx, 1]),
+            int(lit_hkl[u_idx, 2]),
+        )
+        exact_f_norm_map[hk_u] = _norm_f_entry(
+            float(lit_f[u_idx]),
+            float(lit_sf[u_idx]) if lit_sf is not None else None,
+            float(lit_i[u_idx]),
+        )
 
     # Expand merged ASU MTZs across symmetry + Friedel mates carrying (I, SIGI) directly in NumPy.
     # Symmetry matrices operate purely on integer (H, K, L) indices; mtz.cell is never used to rescale B.
@@ -2350,7 +3323,8 @@ def apply_mtz_to_payload(
         frames_meta = out.get("frames") or []
         r_per_run_raw = out.get("goniometer_R_per_run") or {}
         if (
-            detectors_all
+            update_sample_peaks
+            and detectors_all
             and active_panel_banks
             and len(frames_meta) > 1
             and isinstance(r_per_run_raw, dict)
@@ -2468,7 +3442,15 @@ def apply_mtz_to_payload(
                     sig_all_m = sig_all_m[prio_m]
                     run_all_m = run_all_m[prio_m]
                     _, u_first = np.unique(hkl_all_m, axis=0, return_index=True)
-                    u_keep = np.sort(u_first)[:8000]
+                    if len(u_first) > 24000:
+                        qn_u = np.linalg.norm(
+                            hkl_all_m[u_first].astype(float) @ UB_curr.T, axis=1
+                        )
+                        u_keep = np.sort(
+                            u_first[np.argsort(qn_u, kind="mergesort")[:24000]]
+                        )
+                    else:
+                        u_keep = np.sort(u_first)
                     extra_samp = _serialize_sample_peaks(
                         {
                             "peaks_xyz": pts_all_m[u_keep],
@@ -2498,19 +3480,64 @@ def apply_mtz_to_payload(
                     out["predicted_sample_peaks"] = (
                         list(out.get("predicted_sample_peaks") or []) + extra_samp
                     )
-        elif not out.get("predicted_sample_peaks"):
+        elif update_sample_peaks and not out.get("predicted_sample_peaks"):
             out["predicted_sample_peaks"] = list(out.get("predicted_peaks") or [])
 
-    # Annotate predicted & integrated peak sets with mtz_i / mtz_sigi / mtz_isigi data columns
+    # Annotate predicted & integrated peak sets with normalized MTZ |F̃_calc|² and I_pred/σ columns
     # (filtering to active_panel_banks when panel banks are known) without altering U, B, UB, cell, or zones.
+    scale_prof = out.get("careless_scale_profile")
+    if not isinstance(scale_prof, dict):
+        for _prof_bucket in (
+            out.get("integrated_sample_peaks"),
+            out.get("integrated_peaks"),
+            out.get("peaks"),
+        ):
+            if isinstance(_prof_bucket, list) and _prof_bucket:
+                _w_p, _s_p, _sig_p = [], [], []
+                for _item in _prof_bucket:
+                    if not isinstance(_item, dict):
+                        continue
+                    _wv = _item.get("wavelength")
+                    _sv = _item.get("careless_scale")
+                    if (
+                        isinstance(_wv, (int, float))
+                        and isinstance(_sv, (int, float))
+                        and np.isfinite(_wv)
+                        and np.isfinite(_sv)
+                        and _sv > 0.0
+                    ):
+                        _w_p.append(float(_wv))
+                        _s_p.append(float(_sv))
+                        _sgv = _item.get("sigma")
+                        _sig_p.append(
+                            float(_sgv)
+                            if isinstance(_sgv, (int, float))
+                            and np.isfinite(_sgv)
+                            and _sgv > 0.0
+                            else np.nan
+                        )
+                if _w_p:
+                    scale_prof = _compute_careless_scale_profile(
+                        np.asarray(_w_p, dtype=float),
+                        np.asarray(_s_p, dtype=float),
+                        sigma=np.asarray(_sig_p, dtype=float),
+                    )
+                    if scale_prof is not None:
+                        out["careless_scale_profile"] = scale_prof
+                        break
     asu_lookup_cache: dict[tuple[int, int, int], tuple[int, int, int]] = {}
     matched_counts: dict[str, int] = {}
-    for list_key in (
-        "predicted_peaks",
-        "predicted_sample_peaks",
-        "integrated_peaks",
-        "integrated_sample_peaks",
-    ):
+    annot_keys = (
+        (
+            "predicted_peaks",
+            "predicted_sample_peaks",
+            "integrated_peaks",
+            "integrated_sample_peaks",
+        )
+        if update_sample_peaks
+        else ("predicted_peaks", "integrated_peaks")
+    )
+    for list_key in annot_keys:
         pk_list = out.get(list_key)
         if not isinstance(pk_list, list):
             continue
@@ -2526,15 +3553,26 @@ def apply_mtz_to_payload(
             ):
                 continue
             pk_copy = dict(pk)
-            pk_copy.pop("mtz_i", None)
-            pk_copy.pop("mtz_sigi", None)
-            pk_copy.pop("mtz_isigi", None)
+            for _drop_m in (
+                "mtz_i",
+                "mtz_sigi",
+                "mtz_isigi",
+                "mtz_f",
+                "mtz_sigf",
+                "mtz_fsigf",
+                "mtz_i_norm",
+                "mtz_inst_i",
+                "mtz_ipred_isigi",
+            ):
+                pk_copy.pop(_drop_m, None)
             hit: tuple[float, float] | None = None
+            hit_f: tuple[float, float | None, float, float] | None = None
             hkl_v = pk_copy.get("hkl")
             if isinstance(hkl_v, list) and len(hkl_v) == 3:
                 hk_key = (int(hkl_v[0]), int(hkl_v[1]), int(hkl_v[2]))
                 hit = exact_hkl_map.get(hk_key)
-                if hit is None and not is_unmerged_mtz:
+                hit_f = exact_f_norm_map.get(hk_key)
+                if not is_unmerged_mtz and (hit is None or hit_f is None):
                     asu_pre = pk_copy.get("asu_hkl") if same_sg else None
                     if isinstance(asu_pre, list) and len(asu_pre) == 3:
                         ak_t = (int(asu_pre[0]), int(asu_pre[1]), int(asu_pre[2]))
@@ -2544,14 +3582,66 @@ def apply_mtz_to_payload(
                             asu_k, _ = asu.to_asu(list(hk_key), ops)
                             ak_t = (int(asu_k[0]), int(asu_k[1]), int(asu_k[2]))
                             asu_lookup_cache[hk_key] = ak_t
-                    hit = asu_map.get(ak_t)
+                    if hit is None:
+                        hit = asu_map.get(ak_t)
+                    if hit_f is None:
+                        hit_f = asu_f_norm_map.get(ak_t)
             if hit is not None:
                 iv_m, sv_m = float(hit[0]), max(float(hit[1]), 1e-6)
-                pk_copy["mtz_i"] = round(iv_m, 2)
-                pk_copy["mtz_sigi"] = round(sv_m, 2)
-                pk_copy["mtz_isigi"] = round(iv_m / sv_m, 3)
-                pk_copy["merged_i"] = round(iv_m, 2)
-                pk_copy["merged_sigi"] = round(sv_m, 2)
+                pk_copy["mtz_i"] = round(iv_m, 4 if abs(iv_m) < 10.0 else 2)
+                pk_copy["mtz_sigi"] = round(sv_m, 4 if abs(sv_m) < 10.0 else 2)
+                if has_i_col or not has_f_col:
+                    pk_copy["mtz_isigi"] = round(iv_m / sv_m, 3)
+                if hit_f is not None:
+                    f_n, sf_n, fsigf_v, i_n = hit_f
+                    pk_copy["mtz_f"] = round(float(f_n), 4)
+                    if sf_n is not None:
+                        pk_copy["mtz_sigf"] = round(float(sf_n), 4)
+                    pk_copy["mtz_fsigf"] = round(float(fsigf_v), 3)
+                    pk_copy["mtz_i_norm"] = round(float(i_n), 5)
+                    if not has_i_col and has_f_col:
+                        pk_copy["mtz_isigi"] = round(float(fsigf_v), 3)
+                    cs_val = pk_copy.get("careless_scale")
+                    sig_obs_val = pk_copy.get("sigma")
+                    if (
+                        isinstance(cs_val, (int, float))
+                        and np.isfinite(cs_val)
+                        and cs_val > 0.0
+                    ):
+                        pk_copy["mtz_inst_i"] = round(float(cs_val) * float(i_n), 3)
+                        if (
+                            isinstance(sig_obs_val, (int, float))
+                            and np.isfinite(sig_obs_val)
+                            and sig_obs_val > 0.0
+                        ):
+                            pk_copy["mtz_ipred_isigi"] = round(
+                                (float(cs_val) * float(i_n))
+                                / max(float(sig_obs_val), 1e-6),
+                                3,
+                            )
+                        else:
+                            snr_scl = _eval_careless_snr_scale_profile(
+                                pk_copy.get("wavelength"), scale_prof
+                            )
+                            if snr_scl is not None and snr_scl > 0.0:
+                                pk_copy["mtz_ipred_isigi"] = round(
+                                    float(snr_scl) * float(i_n), 3
+                                )
+                    else:
+                        cs_prof = _eval_careless_scale_profile(
+                            pk_copy.get("wavelength"), scale_prof
+                        )
+                        if cs_prof is not None and cs_prof > 0.0:
+                            pk_copy["mtz_inst_i"] = round(
+                                float(cs_prof) * float(i_n), 3
+                            )
+                        snr_scl = _eval_careless_snr_scale_profile(
+                            pk_copy.get("wavelength"), scale_prof
+                        )
+                        if snr_scl is not None and snr_scl > 0.0:
+                            pk_copy["mtz_ipred_isigi"] = round(
+                                float(snr_scl) * float(i_n), 3
+                            )
                 n_hit += 1
             new_list.append(pk_copy)
         out[list_key] = new_list
@@ -2577,9 +3667,20 @@ def apply_mtz_to_payload(
     out.pop("mtz_peaks", None)
     out.pop("mtz_sample_peaks", None)
     out["default_peak_source"] = active_src
+    preferred_mtz_mode = "mtz_fcalc"
     if select_mtz_color or not out.get("default_color_mode"):
-        out["default_color_mode"] = "mtz_isigi"
+        out["default_color_mode"] = preferred_mtz_mode
     out["mtz_fresh_overlay"] = bool(select_mtz_color)
+    out["mtz_is_external"] = True
+    out["mtz_has_f_column"] = bool(has_f_col)
+    out["mtz_has_sigf_column"] = bool(has_sigf_col)
+    out["mtz_has_i_column"] = bool(has_i_col)
+    out["mtz_is_signed_i"] = bool(mtz_is_signed_i)
+    out["mtz_f_column"] = f_col_label
+    out["mtz_sigf_column"] = sigf_col_label
+    out["mtz_global_f_scale"] = round(float(mtz_global_f_scale), 6)
+    out["mtz_global_i_scale"] = round(float(mtz_global_i_scale), 6)
+    out["mtz_scale_basis"] = mtz_scale_basis
     if active_src == "integrated":
         out["peaks"] = out.get("integrated_peaks") or []
         out["sample_peaks"] = out.get("integrated_sample_peaks") or out["peaks"]
@@ -2596,10 +3697,28 @@ def apply_mtz_to_payload(
             f"{k[0]},{k[1]},{k[2]}": [round(float(v[0]), 2), round(float(v[1]), 2)]
             for k, v in asu_map.items()
         }
+        out["mtz_f_asu_lookup"] = {
+            f"{k[0]},{k[1]},{k[2]}": [
+                round(float(v[0]), 4),
+                round(float(v[1]), 4) if v[1] is not None else None,
+                round(float(v[2]), 3),
+                round(float(v[3]), 5),
+            ]
+            for k, v in asu_f_norm_map.items()
+        }
     if is_unmerged_mtz and len(exact_hkl_map) <= 120000:
         out["mtz_exact_lookup"] = {
             f"{k[0]},{k[1]},{k[2]}": [round(float(v[0]), 2), round(float(v[1]), 2)]
             for k, v in exact_hkl_map.items()
+        }
+        out["mtz_f_exact_lookup"] = {
+            f"{k[0]},{k[1]},{k[2]}": [
+                round(float(v[0]), 4),
+                round(float(v[1]), 4) if v[1] is not None else None,
+                round(float(v[2]), 3),
+                round(float(v[3]), 5),
+            ]
+            for k, v in exact_f_norm_map.items()
         }
     out["mtz_overlay_matched"] = max(
         matched_counts.get("predicted_peaks", 0),
@@ -2608,6 +3727,56 @@ def apply_mtz_to_payload(
     out["mtz_overlay_space_group"] = mtz_sg_label
     out["mtz_overlay_cell"] = mtz_cell_vals
     out["mtz_overlay_warning"] = mtz_overlay_warning
+
+    from subhkl.viz.nodal_surfaces import (
+        compute_nodal_surfaces_payload,
+        detect_mtz_f_and_phase_columns,
+    )
+
+    _f_ph, _phi_ph = detect_mtz_f_and_phase_columns(mtz)
+    has_phases = bool(_f_ph is not None and _phi_ph is not None)
+    out["mtz_has_phases"] = has_phases
+    out["mtz_phi_column"] = _phi_ph.label if _phi_ph is not None else None
+    if compute_nodal and has_phases:
+        nodal_doc = compute_nodal_surfaces_payload(
+            mtz_path,
+            UB_curr,
+            d_min=float(out.get("d_min") or 1.5),
+            space_group_override=active_sg.hm,
+            ref_mtz_path=ref_mtz_path,
+            heterodyne_mode=heterodyne_mode,
+        )
+        out["nodal_data"] = nodal_doc
+        out["ref_mtz_overlay_name"] = nodal_doc.get("ref_name") or (
+            os.path.basename(str(ref_mtz_path)) if ref_mtz_path else None
+        )
+    else:
+        out["nodal_data"] = None
+        out["ref_mtz_overlay_name"] = (
+            os.path.basename(str(ref_mtz_path))
+            if (ref_mtz_path and os.path.isfile(str(ref_mtz_path)))
+            else None
+        )
+
+    if ref_mtz_path and os.path.isfile(str(ref_mtz_path)):
+        if not compute_nodal and out.get("ref_mtz_i_asu_lookup") is not None:
+            pass
+        else:
+            try:
+                ref_asu_lu, ref_ex_lu, _ = extract_ref_mtz_intensity_lookup(
+                    ref_mtz_path,
+                    active_sg.hm,
+                    mtz_global_i_scale=mtz_global_i_scale,
+                    prefer_i_col=bool(has_i_col and not has_f_col),
+                )
+                out["ref_mtz_i_asu_lookup"] = ref_asu_lu or None
+                out["ref_mtz_i_exact_lookup"] = ref_ex_lu
+            except (OSError, ValueError, RuntimeError):
+                out["ref_mtz_i_asu_lookup"] = None
+                out["ref_mtz_i_exact_lookup"] = None
+    else:
+        out["ref_mtz_i_asu_lookup"] = None
+        out["ref_mtz_i_exact_lookup"] = None
     return out
 
 
@@ -3407,6 +4576,27 @@ def _extract_from_h5(
         careless_scale = _read_pk_col("peaks/careless_scale", float)
         merged_i = _read_pk_col("peaks/merged_i", float)
         merged_sigi = _read_pk_col("peaks/merged_sigi", float)
+        merged_f = _read_pk_col("peaks/merged_f", float)
+        merged_sigf = _read_pk_col("peaks/merged_sigf", float)
+        if (
+            (merged_f is None or merged_sigf is None)
+            and merged_i is not None
+            and merged_sigi is not None
+            and len(merged_i) == len(merged_sigi)
+            and (
+                (
+                    careless_residual is not None
+                    and np.any(np.isfinite(careless_residual))
+                )
+                or (careless_scale is not None and np.any(np.isfinite(careless_scale)))
+                or "careless/metrics_json" in f
+            )
+        ):
+            merged_f, merged_sigf = _derive_f_sigf_from_i_sigi(merged_i, merged_sigi)
+            nan_m = ~(np.isfinite(merged_i) & np.isfinite(merged_sigi))
+            if np.any(nan_m):
+                merged_f = np.where(nan_m, np.nan, merged_f)
+                merged_sigf = np.where(nan_m, np.nan, merged_sigf)
 
         def _normalize_merge_metrics(doc_m: dict[str, Any]) -> dict[str, Any]:
             out = dict(doc_m)
@@ -3705,6 +4895,7 @@ def _extract_from_h5(
                     harm_motor_col = idx_nm
                     break
 
+        angles_per_run_raw: dict[int, np.ndarray] = {}
         for ur_i in range(n_runs_total):
             f0_r = (
                 int(offsets[ur_i])
@@ -3732,6 +4923,8 @@ def _extract_from_h5(
                     if ax_i < len(ang_eff_r) and pm_low in nm_s.lower():
                         ang_eff_r[ax_i] += float(per_run_delta[ur_i])
                         ref_differs_from_nom = True
+            if ang_eff_r is not None:
+                angles_per_run_raw[ur_i] = np.asarray(ang_eff_r, dtype=float).copy()
 
             R_cand_all = _extract_R_from_R_all(f0_r, ur_i)
             R_kin_r: np.ndarray | None = None
@@ -4118,6 +5311,38 @@ def _extract_from_h5(
                         "sigma": None,
                     }
 
+        # Compute exact unfiltered wavelength bandpass quantile profile across ALL
+        # runs BEFORE SNR>=2.5 truncation (`all_runs_data`) or active-frame slicing.
+        wavelength_bandpass_profile = _compute_wavelength_bandpass_profile(
+            lam,
+            intensity,
+            sigma,
+            hkl=hkl,
+        )
+        careless_scale_profile = _compute_careless_scale_profile(
+            lam if lam is not None else _read_pk_col("peaks/wavelength", float),
+            careless_scale,
+            sigma=sigma,
+        )
+        if (
+            careless_scale_profile is None
+            and pk_slice != slice(None)
+            and "peaks/lambda" in f
+            and "peaks/careless_scale" in f
+        ):
+            with contextlib.suppress(
+                OSError, RuntimeError, ValueError, TypeError, KeyError
+            ):
+                careless_scale_profile = _compute_careless_scale_profile(
+                    np.asarray(f["peaks/lambda"][()], dtype=float),
+                    np.asarray(f["peaks/careless_scale"][()], dtype=float),
+                    sigma=(
+                        np.asarray(f["peaks/sigma"][()], dtype=float)
+                        if "peaks/sigma" in f
+                        else None
+                    ),
+                )
+
         # Capture all-runs sample-space peak arrays before filtering to active_frame
         all_runs_data: dict[str, Any] | None = None
         if (
@@ -4214,6 +5439,12 @@ def _extract_from_h5(
                 "merged_sigi": merged_sigi[idx_all]
                 if merged_sigi is not None and len(merged_sigi) == len(peaks_xyz)
                 else None,
+                "merged_f": merged_f[idx_all]
+                if merged_f is not None and len(merged_f) == len(peaks_xyz)
+                else None,
+                "merged_sigf": merged_sigf[idx_all]
+                if merged_sigf is not None and len(merged_sigf) == len(peaks_xyz)
+                else None,
                 "R_per_run": R_per_run,
                 "s_lab_per_run": s_lab_per_run_all,
             }
@@ -4258,6 +5489,10 @@ def _extract_from_h5(
                     merged_i = merged_i[mask_run]
                 if merged_sigi is not None and len(merged_sigi) == len(mask_run):
                     merged_sigi = merged_sigi[mask_run]
+                if merged_f is not None and len(merged_f) == len(mask_run):
+                    merged_f = merged_f[mask_run]
+                if merged_sigf is not None and len(merged_sigf) == len(mask_run):
+                    merged_sigf = merged_sigf[mask_run]
                 run_index = run_index[mask_run]
 
         # Filter out zero/noise predictions in integrated.h5 (keep significant reflections I/sigma >= 2.5)
@@ -4301,6 +5536,10 @@ def _extract_from_h5(
                     merged_i = merged_i[snr_mask]
                 if merged_sigi is not None and len(merged_sigi) == len(snr_mask):
                     merged_sigi = merged_sigi[snr_mask]
+                if merged_f is not None and len(merged_f) == len(snr_mask):
+                    merged_f = merged_f[snr_mask]
+                if merged_sigf is not None and len(merged_sigf) == len(snr_mask):
+                    merged_sigf = merged_sigf[snr_mask]
                 if run_index is not None and len(run_index) == len(snr_mask):
                     run_index = run_index[snr_mask]
 
@@ -4732,7 +5971,11 @@ def _extract_from_h5(
             "careless_scale": careless_scale,
             "merged_i": merged_i,
             "merged_sigi": merged_sigi,
+            "merged_f": merged_f,
+            "merged_sigf": merged_sigf,
             "merge_metrics": merge_metrics,
+            "wavelength_bandpass_profile": wavelength_bandpass_profile,
+            "careless_scale_profile": careless_scale_profile,
             "all_runs_data": all_runs_data,
             "predicted_frame_data": predicted_frame_data,
             "predicted_all_runs_data": predicted_all_runs_data,
@@ -4740,6 +5983,10 @@ def _extract_from_h5(
             "has_tof_data": has_tof_data,
             "R_per_run_all": R_per_run_all,
             "R_gonio": R_gonio,
+            "gonio_axes": gonio_axes,
+            "decoded_gonio_names": decoded_gonio_names,
+            "gonio_zero_offs": gonio_zero_offs,
+            "angles_per_run_raw": angles_per_run_raw,
             "s_lab_per_run_all": s_lab_per_run_all,
             "sample_offset_lab": s_lab_active,
             "solve_diagnostics": solve_diagnostics,
@@ -4749,6 +5996,199 @@ def _extract_from_h5(
             "frames": frames_meta,
             "frame_index": active_frame,
         }
+
+
+def _compute_wavelength_bandpass_profile(
+    lam: np.ndarray | None,
+    intensity: np.ndarray | None,
+    sigma: np.ndarray | None,
+    *,
+    hkl: np.ndarray | None = None,
+    bin_step: float = 0.05,
+) -> dict[str, Any] | None:
+    """Compute unfiltered, outlier-robust per-bin wavelength I/σ quantiles.
+
+    Excludes higher harmonic orders (``gcd(|h|,|k|,|l|) > 1``) when enough
+    fundamental reflections exist so Laue harmonic spot overlaps do not leak
+    strong in-band intensities onto off-band wavelengths, and Winsorizes extreme
+    single-spot I/σ outliers at the 98.5th percentile.
+    """
+    if lam is None or intensity is None or sigma is None:
+        return None
+    lam_a = np.asarray(lam, dtype=float).ravel()
+    int_a = np.asarray(intensity, dtype=float).ravel()
+    sig_a = np.asarray(sigma, dtype=float).ravel()
+    n_tot = len(lam_a)
+    if n_tot < 6 or len(int_a) != n_tot or len(sig_a) != n_tot:
+        return None
+    valid = (
+        np.isfinite(lam_a)
+        & (lam_a > 0.05)
+        & np.isfinite(int_a)
+        & np.isfinite(sig_a)
+        & (sig_a > 0.0)
+    )
+    if int(np.sum(valid)) < 6:
+        return None
+    if hkl is not None:
+        hkl_a = np.asarray(hkl, dtype=np.int64)
+        if hkl_a.ndim == 2 and len(hkl_a) == n_tot and hkl_a.shape[1] >= 3:
+            gcds = np.gcd.reduce(np.abs(hkl_a[:, :3]), axis=1)
+            fund = valid & (gcds <= 1)
+            if int(np.sum(fund)) >= 20:
+                valid = fund
+    w = lam_a[valid]
+    s = int_a[valid] / sig_a[valid]
+    finite_s = np.isfinite(s)
+    if int(np.sum(finite_s)) < 6:
+        return None
+    w = w[finite_s]
+    s = s[finite_s]
+
+    step = max(0.01, float(bin_step))
+    q_cap = max(4.0, float(np.quantile(s, 0.985)))
+    s_win = np.minimum(s, q_cap)
+
+    lo_edge = round(float(np.floor(float(np.min(w)) / step) * step), 4)
+    hi_edge = round(float(np.ceil(float(np.max(w)) / step) * step), 4)
+    if hi_edge <= lo_edge + 1e-6:
+        hi_edge = round(lo_edge + step, 4)
+    n_bins = max(1, min(240, round((hi_edge - lo_edge) / step)))
+    edges = lo_edge + np.arange(n_bins + 1, dtype=float) * step
+
+    counts_out: list[int] = []
+    q50_out: list[float | None] = []
+    q75_out: list[float | None] = []
+    q90_out: list[float | None] = []
+    f_strong_out: list[float] = []
+
+    bin_idx = np.clip(
+        np.floor((w - lo_edge) / step).astype(np.int64),
+        0,
+        n_bins - 1,
+    )
+    for b_i in range(n_bins):
+        m = bin_idx == b_i
+        c = int(np.sum(m))
+        counts_out.append(c)
+        if c == 0:
+            q50_out.append(None)
+            q75_out.append(None)
+            q90_out.append(None)
+            f_strong_out.append(0.0)
+        elif c == 1:
+            v0 = round(float(s_win[m][0]), 3)
+            q50_out.append(v0)
+            q75_out.append(v0)
+            q90_out.append(v0)
+            f_strong_out.append(1.0 if float(s[m][0]) >= 4.0 else 0.0)
+        else:
+            sb = s_win[m]
+            q50_v, q75_v, q90_v = np.quantile(sb, [0.50, 0.75, 0.90])
+            q50_out.append(round(float(q50_v), 3))
+            q75_out.append(round(float(q75_v), 3))
+            q90_out.append(round(float(q90_v), 3))
+            f_strong_out.append(round(float(np.mean(s[m] >= 4.0)), 4))
+
+    return {
+        "bin_lo": lo_edge,
+        "bin_step": round(step, 4),
+        "edges": [round(float(x), 4) for x in edges],
+        "n": counts_out,
+        "q50": q50_out,
+        "q75": q75_out,
+        "q90": q90_out,
+        "f_strong": f_strong_out,
+    }
+
+
+def _compute_careless_scale_profile(
+    lam: np.ndarray | None,
+    careless_scale: np.ndarray | None,
+    sigma: np.ndarray | None = None,
+    *,
+    bin_step: float = 0.05,
+) -> dict[str, Any] | None:
+    """Compute wavelength-binned median Careless scale ``Σ(λ)`` and SNR scale ``Σ(λ)/σ_{I_obs}(λ)``.
+
+    Allows mapping normalized structure-factor intensities ``|F̃_calc(hkl)|^2`` back
+    into expected instrument SNR ``I_pred / σ_{I_obs} = Σ(λ) · |F̃_calc(hkl)|^2 / σ_{I_obs}(λ)``
+    across goniometer frames for any predicted or re-oriented reflection.
+    """
+    if lam is None or careless_scale is None:
+        return None
+    lam_a = np.asarray(lam, dtype=float).ravel()
+    scl_a = np.asarray(careless_scale, dtype=float).ravel()
+    n_tot = len(lam_a)
+    if n_tot < 1 or len(scl_a) != n_tot:
+        return None
+    sig_a: np.ndarray | None = None
+    if sigma is not None:
+        cand_sig = np.asarray(sigma, dtype=float).ravel()
+        if len(cand_sig) == n_tot:
+            sig_a = cand_sig
+    valid = np.isfinite(lam_a) & (lam_a > 0.05) & np.isfinite(scl_a) & (scl_a > 0.0)
+    if not np.any(valid):
+        return None
+    w = lam_a[valid]
+    s = scl_a[valid]
+    sig_v = sig_a[valid] if sig_a is not None else None
+    global_med = round(float(np.median(s)), 4)
+    global_sig_med: float | None = None
+    global_snr_scl_med: float | None = None
+    if sig_v is not None:
+        m_sig = np.isfinite(sig_v) & (sig_v > 1e-6)
+        if np.any(m_sig):
+            global_sig_med = round(float(np.median(sig_v[m_sig])), 4)
+            global_snr_scl_med = round(float(np.median(s[m_sig] / sig_v[m_sig])), 4)
+    step = max(0.01, float(bin_step))
+    lo_edge = round(float(np.floor(float(np.min(w)) / step) * step), 4)
+    hi_edge = round(float(np.ceil(float(np.max(w)) / step) * step), 4)
+    if hi_edge <= lo_edge + 1e-6:
+        hi_edge = round(lo_edge + step, 4)
+    n_bins = max(1, min(240, round((hi_edge - lo_edge) / step)))
+    bin_idx = np.clip(
+        np.floor((w - lo_edge) / step).astype(np.int64),
+        0,
+        n_bins - 1,
+    )
+    counts_out: list[int] = []
+    med_out: list[float | None] = []
+    sig_med_out: list[float | None] = []
+    snr_scl_out: list[float | None] = []
+    for b_i in range(n_bins):
+        m = bin_idx == b_i
+        c = int(np.sum(m))
+        counts_out.append(c)
+        if c == 0:
+            med_out.append(None)
+            sig_med_out.append(None)
+            snr_scl_out.append(None)
+        else:
+            med_out.append(round(float(np.median(s[m])), 4))
+            if sig_v is not None:
+                sb = sig_v[m]
+                ms = np.isfinite(sb) & (sb > 1e-6)
+                if np.any(ms):
+                    sig_med_out.append(round(float(np.median(sb[ms])), 4))
+                    snr_scl_out.append(round(float(np.median(s[m][ms] / sb[ms])), 4))
+                else:
+                    sig_med_out.append(None)
+                    snr_scl_out.append(None)
+            else:
+                sig_med_out.append(None)
+                snr_scl_out.append(None)
+    return {
+        "bin_lo": lo_edge,
+        "bin_step": round(step, 4),
+        "n": counts_out,
+        "scale_med": med_out,
+        "sigma_med": sig_med_out,
+        "snr_scale_med": snr_scl_out,
+        "global_median": global_med,
+        "global_sigma_median": global_sig_med,
+        "global_snr_scale_median": global_snr_scl_med,
+    }
 
 
 def _h5_has_tof_data(*candidates: str | os.PathLike[str] | None) -> bool:
@@ -8109,6 +9549,8 @@ def _serialize_peak_entries(
     careless_scale_arr: np.ndarray | None = None,
     merged_i_arr: np.ndarray | None = None,
     merged_sigi_arr: np.ndarray | None = None,
+    merged_f_arr: np.ndarray | None = None,
+    merged_sigf_arr: np.ndarray | None = None,
     ub_matrix: np.ndarray | None,
     R_gonio: np.ndarray | None,
     ki_hat: np.ndarray,
@@ -8173,6 +9615,10 @@ def _serialize_peak_entries(
             merged_i_arr = merged_i_arr[order]
         if merged_sigi_arr is not None and len(merged_sigi_arr) == n_raw:
             merged_sigi_arr = merged_sigi_arr[order]
+        if merged_f_arr is not None and len(merged_f_arr) == n_raw:
+            merged_f_arr = merged_f_arr[order]
+        if merged_sigf_arr is not None and len(merged_sigf_arr) == n_raw:
+            merged_sigf_arr = merged_sigf_arr[order]
         if spot_ang_err_arr is not None and len(spot_ang_err_arr) == n_raw:
             spot_ang_err_arr = spot_ang_err_arr[order]
         if (
@@ -8554,6 +10000,24 @@ def _serialize_peak_entries(
             and np.isfinite(merged_sigi_arr[i])
         ):
             pk_entry["merged_sigi"] = round(float(merged_sigi_arr[i]), 2)
+        if (
+            merged_f_arr is not None
+            and i < len(merged_f_arr)
+            and np.isfinite(merged_f_arr[i])
+        ):
+            pk_entry["merged_f"] = round(float(merged_f_arr[i]), 4)
+        if (
+            merged_sigf_arr is not None
+            and i < len(merged_sigf_arr)
+            and np.isfinite(merged_sigf_arr[i])
+            and merged_sigf_arr[i] > 0.0
+        ):
+            pk_entry["merged_sigf"] = round(float(merged_sigf_arr[i]), 4)
+            if "merged_f" in pk_entry:
+                pk_entry["merged_fsigf"] = round(
+                    float(merged_f_arr[i]) / max(float(merged_sigf_arr[i]), 1e-6),
+                    3,
+                )
         if i in ellipse_cyl_by_idx:
             s_maj = sigma_major_by_idx[i]
             s_min = sigma_minor_by_idx[i]
@@ -8584,6 +10048,8 @@ def _serialize_sample_peaks(
     ub_matrix: np.ndarray | None = None,
     merged_i_arr: np.ndarray | None = None,
     merged_sigi_arr: np.ndarray | None = None,
+    merged_f_arr: np.ndarray | None = None,
+    merged_sigf_arr: np.ndarray | None = None,
     peak_source: str = "predicted",
     d_min: float = 0.0,
     sample_offset_lab: Any = None,
@@ -8607,6 +10073,8 @@ def _serialize_sample_peaks(
     scl_all = all_runs_data.get("careless_scale")
     m_i_all = all_runs_data.get("merged_i")
     m_sigi_all = all_runs_data.get("merged_sigi")
+    m_f_all = all_runs_data.get("merged_f")
+    m_sigf_all = all_runs_data.get("merged_sigf")
     if (
         m_i_all is None
         and merged_i_arr is not None
@@ -8619,6 +10087,18 @@ def _serialize_sample_peaks(
         and len(merged_sigi_arr) == len(pts_all)
     ):
         m_sigi_all = merged_sigi_arr
+    if (
+        m_f_all is None
+        and merged_f_arr is not None
+        and len(merged_f_arr) == len(pts_all)
+    ):
+        m_f_all = merged_f_arr
+    if (
+        m_sigf_all is None
+        and merged_sigf_arr is not None
+        and len(merged_sigf_arr) == len(pts_all)
+    ):
+        m_sigf_all = merged_sigf_arr
     R_per_run = all_runs_data.get("R_per_run") or {}
     s_per_run = all_runs_data.get("s_lab_per_run") or {}
     s_default = (
@@ -8779,6 +10259,19 @@ def _serialize_sample_peaks(
             and np.isfinite(m_sigi_all[j])
         ):
             sp_item["merged_sigi"] = round(float(m_sigi_all[j]), 2)
+        if m_f_all is not None and j < len(m_f_all) and np.isfinite(m_f_all[j]):
+            sp_item["merged_f"] = round(float(m_f_all[j]), 4)
+        if (
+            m_sigf_all is not None
+            and j < len(m_sigf_all)
+            and np.isfinite(m_sigf_all[j])
+            and m_sigf_all[j] > 0.0
+        ):
+            sp_item["merged_sigf"] = round(float(m_sigf_all[j]), 4)
+            if "merged_f" in sp_item:
+                sp_item["merged_fsigf"] = round(
+                    float(m_f_all[j]) / max(float(m_sigf_all[j]), 1e-6), 3
+                )
         sample_peaks.append(sp_item)
     return sample_peaks
 
@@ -8908,13 +10401,21 @@ def build_rainbow_zone_payload(
     careless_scale_arr = None
     merged_i_arr = None
     merged_sigi_arr = None
+    merged_f_arr = None
+    merged_sigf_arr = None
     merge_metrics: dict[str, Any] | None = None
+    wavelength_bandpass_profile: dict[str, Any] | None = None
+    careless_scale_profile: dict[str, Any] | None = None
     all_runs_data: dict[str, Any] | None = None
     predicted_frame_data: dict[str, np.ndarray] | None = None
     predicted_all_runs_data: dict[str, Any] | None = None
     has_predictor_h5 = False
     has_tof_data = False
     R_per_run_all: dict[int, np.ndarray] = {}
+    gonio_axes: np.ndarray | None = None
+    decoded_gonio_names: list[str] = []
+    gonio_zero_offs = np.zeros(0, dtype=float)
+    angles_per_run_raw: dict[int, np.ndarray] = {}
     solve_diagnostics = None
     pixel_class_by_bank: dict[int, np.ndarray] | None = None
     em_mask_summary: dict[str, Any] = {"available": False}
@@ -8967,13 +10468,22 @@ def build_rainbow_zone_payload(
         careless_scale_arr = extracted.get("careless_scale")
         merged_i_arr = extracted.get("merged_i")
         merged_sigi_arr = extracted.get("merged_sigi")
+        merged_f_arr = extracted.get("merged_f")
+        merged_sigf_arr = extracted.get("merged_sigf")
         merge_metrics = extracted.get("merge_metrics")
+        wavelength_bandpass_profile = extracted.get("wavelength_bandpass_profile")
+        careless_scale_profile = extracted.get("careless_scale_profile")
         all_runs_data = extracted.get("all_runs_data")
         predicted_frame_data = extracted.get("predicted_frame_data")
         predicted_all_runs_data = extracted.get("predicted_all_runs_data")
         has_predictor_h5 = bool(extracted.get("has_predictor_h5"))
         has_tof_data = bool(extracted.get("has_tof_data"))
         R_per_run_all = dict(extracted.get("R_per_run_all") or {})
+        gonio_axes = extracted.get("gonio_axes")
+        decoded_gonio_names = list(extracted.get("decoded_gonio_names") or [])
+        if extracted.get("gonio_zero_offs") is not None:
+            gonio_zero_offs = np.asarray(extracted["gonio_zero_offs"], dtype=float)
+        angles_per_run_raw = dict(extracted.get("angles_per_run_raw") or {})
         s_lab_per_run_all = dict(extracted.get("s_lab_per_run_all") or {})
         s_lab_single = np.asarray(
             extracted.get("sample_offset_lab", np.zeros(3, dtype=float)),
@@ -9133,6 +10643,8 @@ def build_rainbow_zone_payload(
         careless_scale_arr=careless_scale_arr,
         merged_i_arr=merged_i_arr,
         merged_sigi_arr=merged_sigi_arr,
+        merged_f_arr=merged_f_arr,
+        merged_sigf_arr=merged_sigf_arr,
         ub_matrix=ub_matrix,
         R_gonio=R_gonio,
         ki_hat=ki_hat,
@@ -9179,6 +10691,8 @@ def build_rainbow_zone_payload(
             ub_matrix=ub_matrix,
             merged_i_arr=merged_i_arr,
             merged_sigi_arr=merged_sigi_arr,
+            merged_f_arr=merged_f_arr,
+            merged_sigf_arr=merged_sigf_arr,
             peak_source=primary_source,
             d_min=d_min_use,
             sample_offset_lab=s_lab_single,
@@ -9806,6 +11320,7 @@ def build_rainbow_zone_payload(
             beamline_detectors[_inst_k] = inst_entries
 
     careless_mtz_asu_lookup: dict[str, list[float]] | None = None
+    careless_f_asu_lookup: dict[str, list[float]] | None = None
     if (
         include_all_runs_peaks
         and replay_h5 is not None
@@ -9824,6 +11339,11 @@ def build_rainbow_zone_payload(
                 c_asu = np.asarray(cf_lu["careless/asu_hkl"][()], dtype=int)
                 c_mi = np.asarray(cf_lu["careless/merged_i"][()], dtype=float)
                 c_ms = np.asarray(cf_lu["careless/merged_sigi"][()], dtype=float)
+                if "careless/merged_f" in cf_lu and "careless/merged_sigf" in cf_lu:
+                    c_mf = np.asarray(cf_lu["careless/merged_f"][()], dtype=float)
+                    c_msf = np.asarray(cf_lu["careless/merged_sigf"][()], dtype=float)
+                else:
+                    c_mf, c_msf = _derive_f_sigf_from_i_sigi(c_mi, c_ms)
                 if (
                     c_asu.ndim == 2
                     and c_asu.shape[1] == 3
@@ -9838,6 +11358,37 @@ def build_rainbow_zone_payload(
                         for j in range(len(c_asu))
                         if np.isfinite(c_mi[j]) and np.isfinite(c_ms[j])
                     }
+                    if len(c_mf) == len(c_asu) and len(c_msf) == len(c_asu):
+                        careless_f_asu_lookup = {
+                            f"{int(c_asu[j, 0])},{int(c_asu[j, 1])},{int(c_asu[j, 2])}": [
+                                round(float(c_mf[j]), 4),
+                                round(float(c_msf[j]), 4),
+                            ]
+                            for j in range(len(c_asu))
+                            if np.isfinite(c_mf[j])
+                            and np.isfinite(c_msf[j])
+                            and c_msf[j] > 0.0
+                        }
+
+    goniometer_kinematics = _build_goniometer_kinematics_payload(
+        instrument=str(instrument),
+        gonio_axes=gonio_axes,
+        decoded_gonio_names=decoded_gonio_names,
+        gonio_zero_offs=gonio_zero_offs,
+        angles_per_run_raw=angles_per_run_raw,
+        R_single=R_single,
+        R_per_run_all=R_per_run_all,
+        active_frame=int(active_frame),
+    )
+    if gonio_summary == "—" and goniometer_kinematics.get("dofs"):
+        base_angs = goniometer_kinematics["base_angles_deg"]
+        gonio_summary = (
+            " ".join(
+                f"{dof['short_label']}={base_angs[dof['stage_indices'][0]]:.1f}°"
+                for dof in goniometer_kinematics["dofs"]
+            )
+            or "—"
+        )
 
     from subhkl.viz.blind_workflow import read_blind_metadata
 
@@ -9867,6 +11418,7 @@ def build_rainbow_zone_payload(
         "d_min": round(d_min_use, 3),
         "frame_index": int(active_frame),
         "goniometer_summary": gonio_summary,
+        "goniometer_kinematics": goniometer_kinematics,
         "goniometer_R": [[round(float(v), 8) for v in row] for row in R_single],
         "goniometer_R_per_run": gonio_R_per_run_payload,
         "sample_offset_lab": [round(float(v), 8) for v in s_lab_single],
@@ -9906,6 +11458,21 @@ def build_rainbow_zone_payload(
             else None
         ),
         "merge_metrics": merge_metrics,
+        "wavelength_bandpass_profile": (
+            wavelength_bandpass_profile
+            if wavelength_bandpass_profile is not None
+            else _compute_wavelength_bandpass_profile(
+                lam_arr,
+                intensity_arr,
+                sigma_arr,
+                hkl=hkl_arr,
+            )
+        ),
+        "careless_scale_profile": (
+            careless_scale_profile
+            if careless_scale_profile is not None
+            else _compute_careless_scale_profile(lam_arr, careless_scale_arr)
+        ),
         "peaks": peaks_list,
         "sample_peaks": sample_peaks,
         "predicted_peaks": predicted_peaks,
@@ -9917,7 +11484,29 @@ def build_rainbow_zone_payload(
         "ladder_steps": ladder_steps,
         "pipeline_stages": pipeline_stages,
     }
+    if careless_f_asu_lookup:
+        out_payload["careless_f_asu_lookup"] = careless_f_asu_lookup
+        for _pk_bucket in (
+            peaks_list,
+            sample_peaks,
+            predicted_peaks,
+            predicted_sample_peaks,
+            integrated_peaks,
+            integrated_sample_peaks,
+        ):
+            for _pk in _pk_bucket:
+                if not isinstance(_pk, dict) or _pk.get("merged_fsigf") is not None:
+                    continue
+                _orb = _pk.get("asu_orbit_id")
+                _fpair = careless_f_asu_lookup.get(_orb) if _orb else None
+                if _fpair is not None and len(_fpair) >= 2:
+                    _mf, _msf = float(_fpair[0]), float(_fpair[1])
+                    _pk["merged_f"] = _mf
+                    _pk["merged_sigf"] = _msf
+                    if _msf > 0.0 and np.isfinite(_mf / _msf):
+                        _pk["merged_fsigf"] = round(float(_mf / _msf), 3)
     if careless_mtz_asu_lookup:
+        out_payload["careless_i_asu_lookup"] = careless_mtz_asu_lookup
         out_payload["mtz_asu_lookup"] = careless_mtz_asu_lookup
         for _pk_bucket in (
             peaks_list,
@@ -9928,16 +11517,20 @@ def build_rainbow_zone_payload(
             integrated_sample_peaks,
         ):
             for _pk in _pk_bucket:
-                if not isinstance(_pk, dict) or _pk.get("mtz_isigi") is not None:
+                if not isinstance(_pk, dict):
                     continue
                 _orb = _pk.get("asu_orbit_id")
                 _pair = careless_mtz_asu_lookup.get(_orb) if _orb else None
                 if _pair is not None and len(_pair) >= 2:
                     _mi, _ms = float(_pair[0]), float(_pair[1])
-                    _pk["mtz_i"] = _mi
-                    _pk["mtz_sigi"] = _ms
-                    if _ms > 0.0 and np.isfinite(_mi / _ms):
-                        _pk["mtz_isigi"] = round(float(_mi / _ms), 2)
+                    if _pk.get("merged_i") is None:
+                        _pk["merged_i"] = _mi
+                        _pk["merged_sigi"] = _ms
+                    if _pk.get("mtz_isigi") is None:
+                        _pk["mtz_i"] = _mi
+                        _pk["mtz_sigi"] = _ms
+                        if _ms > 0.0 and np.isfinite(_mi / _ms):
+                            _pk["mtz_isigi"] = round(float(_mi / _ms), 2)
         out_payload["mtz_overlay_name"] = "merged.mtz"
     return out_payload
 
@@ -9956,19 +11549,46 @@ def merge_frame_only_payload(
         "sample_peaks",
         "predicted_sample_peaks",
         "integrated_sample_peaks",
+    ):
+        prev_val = prev_payload.get(keep_key)
+        if prev_val is not None and not frame_payload.get(keep_key):
+            frame_payload[keep_key] = prev_val
+    for keep_key in (
+        "wavelength_bandpass_profile",
+        "careless_scale_profile",
+        "careless_i_asu_lookup",
+        "careless_f_asu_lookup",
         "pixel_mask_bits",
         "blind_info",
+        "mtz_is_external",
         "mtz_overlay_name",
         "mtz_overlay_reflections",
         "mtz_overlay_matched",
         "mtz_overlay_space_group",
         "mtz_overlay_cell",
         "mtz_overlay_warning",
+        "mtz_has_f_column",
+        "mtz_has_sigf_column",
+        "mtz_has_i_column",
+        "mtz_is_signed_i",
+        "mtz_f_column",
+        "mtz_sigf_column",
+        "mtz_global_f_scale",
+        "mtz_global_i_scale",
+        "mtz_scale_basis",
         "mtz_asu_lookup",
         "mtz_exact_lookup",
+        "mtz_f_asu_lookup",
+        "mtz_f_exact_lookup",
+        "mtz_has_phases",
+        "mtz_phi_column",
+        "ref_mtz_overlay_name",
+        "ref_mtz_i_asu_lookup",
+        "ref_mtz_i_exact_lookup",
+        "nodal_data",
     ):
         prev_val = prev_payload.get(keep_key)
-        if prev_val is not None and not frame_payload.get(keep_key):
+        if prev_val is not None and frame_payload.get(keep_key) is None:
             frame_payload[keep_key] = prev_val
     return frame_payload
 
@@ -9981,6 +11601,10 @@ def build_frame_only_response(payload: dict[str, Any]) -> dict[str, Any]:
         "sample_peaks",
         "predicted_sample_peaks",
         "integrated_sample_peaks",
+        "wavelength_bandpass_profile",
+        "careless_scale_profile",
+        "careless_i_asu_lookup",
+        "careless_f_asu_lookup",
         "pixel_mask_bits",
         "merge_metrics",
         "beamline_detectors",
@@ -9988,6 +11612,11 @@ def build_frame_only_response(payload: dict[str, Any]) -> dict[str, Any]:
         "space_group_ops",
         "mtz_asu_lookup",
         "mtz_exact_lookup",
+        "mtz_f_asu_lookup",
+        "mtz_f_exact_lookup",
+        "ref_mtz_i_asu_lookup",
+        "ref_mtz_i_exact_lookup",
+        "nodal_data",
     ):
         out.pop(drop_key, None)
     # Avoid JSON-serializing the primary peak list twice (`peaks` aliases `integrated_peaks` or `predicted_peaks`)
@@ -10022,9 +11651,10 @@ def render_rainbow_html(
         if projection in ("cylindrical", "spherical")
         else payload.get("default_projection", default_projection_for_instrument(inst))
     )
-    init_wl = payload.get("wavelength_range") or [2.8, 4.5]
-    init_wl_min = float(init_wl[0]) if len(init_wl) >= 2 else 2.8
-    init_wl_max = float(init_wl[1]) if len(init_wl) >= 2 else 4.5
+    def_wl_init = _get_instrument_default_wavelength(inst)
+    init_wl = payload.get("wavelength_range") or [def_wl_init[0], def_wl_init[1]]
+    init_wl_min = float(init_wl[0]) if len(init_wl) >= 2 else float(def_wl_init[0])
+    init_wl_max = float(init_wl[1]) if len(init_wl) >= 2 else float(def_wl_init[1])
     init_wl_dom_min = min(0.20, max(0.05, math.floor(init_wl_min * 20.0) / 20.0))
     init_wl_dom_max = max(
         6.0, math.ceil(max(init_wl_max * 1.35, init_wl_max + 0.5) * 2.0) / 2.0
@@ -10056,13 +11686,16 @@ def render_rainbow_html(
     sel_bin_4 = " selected" if init_binning == "4" else ""
     sel_bin_2 = " selected" if init_binning == "2" else ""
     sg_symmetry_groups_json = _build_space_group_symmetry_lookup_json()
+    instrument_goniometers_json = _build_instrument_goniometers_json()
     from subhkl.viz.arcade_exit_quips import (
         ARCADE_PIXEL_FONT_DATA_URI,
         build_arcade_exit_quips_json,
     )
+    from subhkl.viz.nodal_surfaces import get_nodal_surfaces_js
 
     arcade_exit_quips_json = build_arcade_exit_quips_json()
     arcade_pixel_font_uri = ARCADE_PIXEL_FONT_DATA_URI
+    nodal_surfaces_js = get_nodal_surfaces_js()
     ep_env = os.environ.get("EP_PATH", "").strip().rstrip("/")
     base_tag_html = (
         f'<base href="{ep_env}/" />\n' if ep_env and ep_env.startswith("/") else ""
@@ -10251,10 +11884,186 @@ def render_rainbow_html(
   }}
 
   #val-gonio {{
-    max-width: calc(175px * var(--top-bar-scale, 1));
-    overflow: hidden;
-    text-overflow: ellipsis;
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: calc(3px * var(--top-bar-scale, 1));
+  }}
+
+  #hud-gonio-pill {{
+    gap: calc(4px * var(--top-bar-scale, 1));
+    align-items: center;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }}
+
+  #hud-gonio-pill.unlocked {{
+    border-color: rgba(245, 158, 11, 0.72);
+    box-shadow: 0 0 8px rgba(245, 158, 11, 0.18);
+  }}
+
+  #hud-gonio-pill.gonio-virtual-offset {{
+    border-color: rgba(251, 191, 36, 0.78);
+  }}
+
+  .gonio-dof-list {{
+    display: inline-flex;
+    align-items: center;
+    gap: calc(3px * var(--top-bar-scale, 1));
+  }}
+
+  .gonio-axis-lock-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 !important;
+    width: calc(15px * var(--top-bar-scale, 1));
+    height: calc(14px * var(--top-bar-scale, 1));
+    border-radius: 3px;
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    color: #38bdf8;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }}
+
+  .gonio-axis-lock-btn:hover {{
+    border-color: #7dd3fc;
+    color: #bae6fd;
+  }}
+
+  .gonio-axis-lock-btn.unlocked {{
+    background: rgba(245, 158, 11, 0.20);
+    border-color: rgba(245, 158, 11, 0.88);
+    color: #fbbf24;
+  }}
+
+  .gonio-axis-lock-btn.unlocked:hover {{
+    border-color: #fde047;
+    color: #fef08a;
+  }}
+
+  .gonio-lock-svg {{
+    width: calc(10px * var(--top-bar-scale, 1));
+    height: calc(10px * var(--top-bar-scale, 1));
+    display: block;
+    pointer-events: none;
+  }}
+
+  .gonio-reset-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 calc(4px * var(--top-bar-scale, 1)) !important;
+    height: calc(18px * var(--top-bar-scale, 1));
+    border-radius: 4px;
+    background: rgba(244, 63, 133, 0.14);
+    border: 1px solid rgba(244, 63, 133, 0.55);
+    color: #fda4af;
+    line-height: 1;
+    cursor: pointer;
+  }}
+
+  .gonio-dof-chip {{
+    display: inline-flex;
+    align-items: center;
+    gap: calc(2.5px * var(--top-bar-scale, 1));
+    background: rgba(15, 23, 42, 0.86);
+    border: 1px solid rgba(71, 85, 105, 0.58);
+    border-radius: 4px;
+    padding: 0 calc(3px * var(--top-bar-scale, 1)) 0 calc(2px * var(--top-bar-scale, 1));
+    height: calc(18px * var(--top-bar-scale, 1));
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }}
+
+  .gonio-dof-chip.unlocked {{
+    border-color: rgba(245, 158, 11, 0.78);
+    background: rgba(30, 27, 18, 0.88);
+  }}
+
+  .gonio-dof-chip.unlocked:hover {{
+    border-color: #fde047;
+  }}
+
+  .gonio-dof-name {{
+    font-size: calc(0.64rem * var(--top-bar-scale, 1));
+    color: #94a3b8;
+    font-weight: 600;
+  }}
+
+  .gonio-dof-chip.unlocked .gonio-dof-name {{
+    color: #fde68a;
+  }}
+
+  .gonio-dof-val {{
+    font-size: calc(0.68rem * var(--top-bar-scale, 1));
+    color: var(--accent-gold);
+    font-weight: 700;
+    padding: 0 1px;
+    min-width: calc(30px * var(--top-bar-scale, 1));
+    text-align: right;
+  }}
+
+  .gonio-dof-chip.locked .gonio-dof-val {{
+    color: #cbd5e1;
+    cursor: default;
+  }}
+
+  .gonio-dof-chip.unlocked .gonio-dof-val {{
+    color: #fbbf24;
+    cursor: text;
+  }}
+
+  .gonio-dof-input {{
+    width: calc(46px * var(--top-bar-scale, 1));
+    height: calc(15px * var(--top-bar-scale, 1));
+    background: #070913;
+    color: #fde047;
+    border: 1px solid #fbbf24;
+    border-radius: 3px;
+    font-family: var(--font-display);
+    font-size: calc(0.66rem * var(--top-bar-scale, 1));
+    font-weight: 700;
+    padding: 0 2px;
+    text-align: right;
+    outline: none;
+  }}
+
+  .gonio-step-col {{
+    display: inline-flex;
+    flex-direction: column;
+    justify-content: center;
+    line-height: 1;
+    margin-left: 1px;
+    gap: 1px;
+  }}
+
+  .gonio-step-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 1px !important;
+    width: calc(10px * var(--top-bar-scale, 1));
+    height: calc(7px * var(--top-bar-scale, 1));
+    background: transparent !important;
+    border: none !important;
+    color: #cbd5e1 !important;
+    cursor: pointer;
+  }}
+
+  .gonio-step-btn:hover {{
+    color: #fde047 !important;
+  }}
+
+  .gonio-step-svg {{
+    width: calc(8px * var(--top-bar-scale, 1));
+    height: calc(6px * var(--top-bar-scale, 1));
+    display: block;
+    pointer-events: none;
   }}
 
   .controls-cluster {{
@@ -10353,6 +12162,13 @@ def render_rainbow_html(
     overflow: hidden;
   }}
 
+  #canvas-detector {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }}
+
   canvas {{
     display: block;
     width: 100%;
@@ -10380,7 +12196,7 @@ def render_rainbow_html(
     overflow: hidden;
     backdrop-filter: blur(8px);
     z-index: 35;
-    transition: opacity 0.18s ease, width 0.18s ease, height 0.18s ease;
+    transition: opacity 0.16s ease;
   }}
 
   .stereo-inset.expanded {{
@@ -10491,26 +12307,275 @@ def render_rainbow_html(
   }}
 
   #btn-wulff-scope {{
-    flex: 0 0 54px;
-    width: 54px;
-    min-width: 54px;
+    flex: 0 0 58px;
+    width: 58px;
+    min-width: 58px;
     padding-left: 0;
     padding-right: 0;
     text-align: center;
   }}
 
-  #sel-wulff-color {{
-    flex: 1 1 0;
-    min-width: 0;
-    max-width: 108px;
+  #btn-wulff-scope.scope-all-peaks {{
+    border-color: #f59e0b !important;
+    color: #fde047 !important;
+    background: rgba(245, 158, 11, 0.20) !important;
+    font-weight: 700;
+  }}
+
+  .stereo-mode-switch {{
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }}
+
+  .stereo-mode-switch button {{
+    border: none !important;
+    border-radius: 0 !important;
+    padding: 1px 5px;
+    font-size: 0.56rem;
+    background: var(--bg-card);
+    color: var(--text-dim);
+  }}
+
+  .stereo-mode-switch button.active-btn {{
+    background: rgba(6, 182, 212, 0.25);
+    color: var(--accent-cyan);
+    font-weight: 700;
+  }}
+
+  .stereo-nodal-bar {{
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 3px;
+    padding: 3px 6px;
+    background: rgba(8, 12, 24, 0.94);
+    border-bottom: 1px solid var(--border-color);
+    font-family: var(--font-display);
+    font-size: 0.56rem;
+  }}
+
+  .stereo-nodal-bar.hidden {{
+    display: none;
+  }}
+
+  .stereo-nodal-bar button, .stereo-nodal-bar select {{
+    font-size: 0.55rem;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-card);
+    color: var(--text-dim);
+    border: 1px solid var(--border-color);
+    font-family: var(--font-display);
+    cursor: pointer;
+    white-space: nowrap;
+  }}
+
+  .stereo-nodal-bar button.nodal-antinode-pill.active-btn {{
+    border-color: #f59e0b;
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.18);
+  }}
+
+  .stereo-nodal-bar button.nodal-peaks-pill.active-btn {{
+    border-color: #34d399;
+    color: #6ee7b7;
+    background: rgba(52, 211, 153, 0.16);
+  }}
+
+  .stereo-nodal-bar button.nodal-reset-icon-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1px 4px;
+    min-width: 19px;
+    line-height: 1;
+  }}
+
+  .stereo-nodal-bar button.nodal-reset-icon-btn:hover {{
+    color: var(--accent-cyan);
+    border-color: var(--accent-cyan);
+  }}
+
+  .antinode-slider-shell {{
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 68px;
+    height: 12px;
+    vertical-align: middle;
+    --anti-fill: 60.4%;
+  }}
+
+  .antinode-slider-shell::before {{
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 3px;
+    height: 6px;
+    border-radius: 3px;
+    border: 1px solid rgba(148, 163, 184, 0.34);
+    background: linear-gradient(
+      90deg,
+      rgba(245, 158, 11, 0.78) 0%,
+      rgba(251, 191, 36, 0.92) var(--anti-fill, 25%),
+      rgba(15, 23, 42, 0.92) var(--anti-fill, 25%)
+    );
+    pointer-events: none;
+    transition: border-color 0.12s ease;
+  }}
+
+  .antinode-slider-shell.out-of-range::before {{
+    border-color: rgba(251, 191, 36, 0.82);
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(245, 158, 11, 0.62) 0px,
+      rgba(245, 158, 11, 0.62) 3px,
+      rgba(15, 23, 42, 0.96) 3px,
+      rgba(15, 23, 42, 0.96) 6px
+    );
+  }}
+
+  .antinode-slider-shell.disabled-shell {{
+    opacity: 0.45;
+  }}
+
+  #slider-antinode-pct {{
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    height: 12px;
+    margin: 0;
+    background: transparent;
+    -webkit-appearance: none;
+    appearance: none;
+    cursor: ew-resize;
+    touch-action: none;
+  }}
+
+  #slider-antinode-pct::-webkit-slider-runnable-track {{
+    height: 6px;
+    background: transparent;
+    border: none;
+  }}
+
+  #slider-antinode-pct::-moz-range-track {{
+    height: 6px;
+    background: transparent;
+    border: none;
+  }}
+
+  #slider-antinode-pct::-webkit-slider-thumb {{
+    -webkit-appearance: none;
+    appearance: none;
+    width: 10px;
+    height: 10px;
+    margin-top: -2px;
+    border-radius: 50%;
+    background: #fbbf24;
+    border: 1.5px solid #0f172a;
+    box-shadow: 0 0 4px rgba(245, 158, 11, 0.65);
+    cursor: ew-resize;
+  }}
+
+  #slider-antinode-pct::-moz-range-thumb {{
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #fbbf24;
+    border: 1.5px solid #0f172a;
+    box-shadow: 0 0 4px rgba(245, 158, 11, 0.65);
+    cursor: ew-resize;
+  }}
+
+  .nodal-pct-readout {{
+    font-family: var(--font-display);
+    font-size: 0.53rem;
+    color: var(--text-dim);
+    width: 42px;
+    padding: 0 2px;
+    margin: 0;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    cursor: text;
+  }}
+
+  .nodal-pct-readout:hover:not(:disabled) {{
+    border-color: rgba(245, 158, 11, 0.42);
+    background: rgba(15, 23, 42, 0.72);
+  }}
+
+  .nodal-pct-readout:focus {{
+    outline: none;
+    border-color: #fbbf24;
+    background: rgba(15, 23, 42, 0.96);
+    color: #fef3c7;
+  }}
+
+  .nodal-pct-readout.active-pct {{
+    color: #fbbf24;
+    font-weight: 700;
+  }}
+
+  .nodal-pct-readout.out-of-range {{
+    border-bottom: 1px dashed rgba(251, 191, 36, 0.78);
+  }}
+
+  .stereo-nodal-bar button.nodal-ref-active {{
+    border-color: #c084fc;
+    color: #e9d5ff;
+    background: rgba(192, 132, 252, 0.16);
+    max-width: 96px;
     overflow: hidden;
     text-overflow: ellipsis;
   }}
 
-  .stereo-inset.expanded #sel-wulff-color {{
-    flex: 0 0 96px;
-    width: 96px;
-    max-width: 96px;
+  .stereo-nodal-bar button.nodal-ref-loading {{
+    border-color: rgba(148, 163, 184, 0.5);
+    color: #94a3b8;
+    background: rgba(51, 65, 85, 0.42);
+    max-width: 108px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.88;
+  }}
+
+  .mtz-status-badge {{
+    display: inline-flex;
+    align-items: center;
+    font-size: calc(0.60rem * var(--bottom-bar-scale, 1));
+    font-family: var(--font-display);
+    padding: 2px calc(6px * var(--bottom-bar-scale, 1));
+    border-radius: 4px;
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    background: rgba(14, 116, 144, 0.18);
+    color: var(--accent-cyan);
+    max-width: calc(140px * var(--bottom-bar-scale, 1));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+
+  .mtz-status-badge.loading {{
+    border-color: rgba(148, 163, 184, 0.48);
+    background: rgba(51, 65, 85, 0.42);
+    color: #94a3b8;
+    opacity: 0.9;
+  }}
+
+  .mtz-status-badge.hidden {{
+    display: none !important;
+  }}
+
+  .stereo-nodal-bar .hidden {{
+    display: none !important;
   }}
 
   .stereo-merge-bar {{
@@ -10579,7 +12644,18 @@ def render_rainbow_html(
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
     font-size: 0.66rem;
+  }}
+
+  #sel-spot-color {{
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 158px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }}
 
   input[type="range"] {{
@@ -11316,7 +13392,7 @@ def render_rainbow_html(
     box-shadow: 0 0 6px rgba(0, 229, 255, 0.32);
   }}
 
-  /* Photoshop-checkerboard + live active-colorscale gradient slider with crossover knob */
+  /* Photoshop-checkerboard + live active-colorscale gradient slider (0–100th percentile / inverse CDF) */
   #slider-color-emphasis {{
     -webkit-appearance: none;
     appearance: none;
@@ -11326,10 +13402,11 @@ def render_rainbow_html(
     border: 1px solid rgba(148, 163, 184, 0.48);
     background-color: #cbd5e1;
     background-image:
-      var(--cs-gradient, linear-gradient(90deg, rgba(20, 184, 166, 0.90) 0%, rgba(162, 220, 178, 0.85) 36%, rgba(254, 232, 170, 0.90) 50%, rgba(251, 140, 36, 0.98) 78%, rgba(232, 56, 24, 1) 100%)),
+      var(--cs-gradient, linear-gradient(90deg, rgba(20, 184, 166, 0.90) 0%, rgba(162, 220, 178, 0.85) 25%, rgba(254, 232, 170, 0.90) 50%, rgba(251, 140, 36, 0.98) 78%, rgba(232, 56, 24, 1) 100%)),
       repeating-conic-gradient(#64748b 0% 25%, #cbd5e1 0% 50%);
     background-size: 100% 100%, 8px 8px;
     background-position: 0 0, 0 0;
+    background-repeat: no-repeat, repeat;
     box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.38);
     cursor: ew-resize;
     outline: none;
@@ -11358,7 +13435,13 @@ def render_rainbow_html(
     cursor: ew-resize;
   }}
 
-  /* Dual-bracket [ and ] wavelength interval slider */
+  .controls-section-divider {{
+    height: 1px;
+    margin: 4px 0 3px 0;
+    background: rgba(38, 49, 79, 0.85);
+  }}
+
+  /* Dual-bracket [ and ] wavelength interval slider (monochrome/sky-blue physical parameter rail) */
   .wl-interval-slider {{
     position: relative;
     height: 18px;
@@ -11383,27 +13466,48 @@ def render_rainbow_html(
     position: absolute;
     left: 0;
     right: 0;
-    height: 6px;
-    border-radius: 3px;
-    background: rgba(15, 23, 42, 0.88);
+    height: 10px;
+    border-radius: 4px;
+    background: #0b1120;
     border: 1px solid rgba(148, 163, 184, 0.36);
-    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.52);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.58);
+    overflow: hidden;
+    pointer-events: none;
+  }}
+
+  .wl-carpet-canvas {{
+    display: block;
+    width: 100%;
+    height: 100%;
     pointer-events: none;
   }}
 
   .wl-track-fill {{
     position: absolute;
-    height: 6px;
-    border-radius: 2px;
+    height: 10px;
+    border-radius: 3px;
     background: linear-gradient(
       90deg,
-      hsla(265, 92%, 62%, 0.88) 0%,
-      hsla(195, 95%, 56%, 0.88) 34%,
-      hsla(120, 82%, 52%, 0.88) 68%,
-      hsla(12, 92%, 58%, 0.90) 100%
+      rgba(56, 189, 248, 0.34) 0%,
+      rgba(14, 165, 233, 0.48) 100%
     );
-    box-shadow: 0 0 6px rgba(56, 189, 248, 0.25);
+    border-top: 1px solid rgba(125, 211, 252, 0.55);
+    border-bottom: 1px solid rgba(125, 211, 252, 0.55);
+    box-shadow: 0 0 5px rgba(56, 189, 248, 0.18);
     pointer-events: none;
+  }}
+
+  .wl-track-fill.has-carpet {{
+    background: rgba(148, 163, 184, 0.10);
+    border-top: 1px solid rgba(226, 232, 240, 0.68);
+    border-bottom: 1px solid rgba(226, 232, 240, 0.68);
+    box-shadow: 0 0 5px rgba(56, 189, 248, 0.22);
+  }}
+
+  .wl-bracket-knob.snapped-band-edge {{
+    border-color: #38bdf8;
+    color: #7dd3fc;
+    box-shadow: 0 0 6px rgba(56, 189, 248, 0.72);
   }}
 
   .wl-bracket-knob {{
@@ -11591,9 +13695,15 @@ def render_rainbow_html(
         <span class="hud-label">ZONES</span>
         <span class="hud-value" id="val-zones">0</span>
       </div>
-      <div class="hud-pill" id="hud-gonio-pill" title="GONIO: Goniometer motor angles for the active frame">
+      <div class="hud-pill" id="hud-gonio-pill" title="GONIO: Goniometer axis angles — each axis has its own lock (locked by default); unlock individual axes to sweep or edit">
         <span class="hud-label">GONIO</span>
         <span class="hud-value" id="val-gonio">—</span>
+        <button id="btn-gonio-reset" class="gonio-reset-btn" type="button" style="display:none;" title="Reset virtual goniometer angles back to the active frame's true setting">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.2 7.8a5 5 0 1 0 1.4-3.5L3 6"></path>
+            <polyline points="3 2.6 3 6 6.4 6"></polyline>
+          </svg>
+        </button>
       </div>
       <div class="hud-pill" id="hud-frame-ctrl" style="gap:3px;padding:1px 5px;" title="FRAME: Select active goniometer frame / run orientation">
         <span class="hud-label">FRAME</span>
@@ -11642,7 +13752,7 @@ def render_rainbow_html(
       <button id="btn-stereo-toggle" title="Show/Hide 3D Crystal Stereogram Inset">
         Wulff
       </button>
-      <button id="btn-reset-view" title="Reset Zoom, Pan, and Parallax">
+      <button id="btn-reset-view" title="Reset Detector, Wulff, and 3D Reciprocal Space Zoom, Pan &amp; Parallax">
         Reset
       </button>
       <button id="btn-new-tab" style="border-color:var(--accent-gold);color:var(--accent-gold);" title="Open this view in its own full-screen browser tab">
@@ -11691,26 +13801,40 @@ def render_rainbow_html(
           </div>
         </div>
 
-        <!-- Interactive Stereogram Wulff Net (Corner Inset or Side-by-Side Split View) -->
+        <!-- Interactive Stereogram Wulff Net / 3D Reciprocal Space (Corner Inset or Side-by-Side Split View) -->
         <div class="stereo-inset hidden" id="stereo-inset">
           <div class="stereo-inset-header">
             <span id="stereo-title" style="color:var(--accent-cyan);font-weight:700;">WULFF NET</span>
             <div class="stereo-toolbar">
-              <button id="btn-wulff-scope" type="button" title="Toggle between Single Frame (1-Frame) and All Runs Aggregated (All-Runs)">1-Frame</button>
+              <div class="stereo-mode-switch" role="group" aria-label="Switch between Wulff Net and 3D Reciprocal Space">
+                <button id="btn-view-wulff" type="button" class="active-btn" title="Wulff Stereogram (projected plane normals Ĝ)">Wulff</button>
+                <button id="btn-view-recip3d" type="button" title="3D Reciprocal Space (Bragg lattice G, Ewald detector horns &amp; Laue planes)">3D</button>
+              </div>
+              <button id="btn-wulff-scope" type="button" title="Cycle scope: Single Frame (1-Frame) → All Runs Aggregated (All-Runs) → All Reciprocal-Space Peaks with d ≥ d_min &amp; λ_min &lt; λ &lt; λ_max (All-Peaks)">1-Frame</button>
               <button id="btn-wulff-friedel" type="button" class="active-btn" title="Show antipodal Friedel mates (-h,-k,-l) on the Wulff sphere (fills the θ vs 2θ hemisphere; violet symmetry links vs gold proper rotations)">±Friedel</button>
-              <select id="sel-wulff-color" title="Color reflections on Wulff Net &amp; Detector by Wavelength, ASU Symmetry Orbit, Divergent Quantile I/σ, .mtz I/σ, or Careless Merge Residual">
-                <option value="wavelength">Color: λ/Zone</option>
-                <option value="orbit">Color: ASU Orbit</option>
-                <option value="isigi">Color: I/σ</option>
-                <option value="mtz_isigi">Color: .mtz I/σ</option>
-                <option value="residual">Color: ΔI/σ Residual</option>
-                <option value="scale">Color: Scale</option>
-              </select>
             </div>
             <div class="stereo-win-controls">
               <button id="btn-wulff-expand" type="button" data-caret="up" aria-label="Magnify Wulff Net to side-by-side Split View" title="Magnify Wulff Net to side-by-side Split View"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 10.5 8 6 12.5 10.5"/></svg></button>
               <button id="btn-wulff-close" type="button" aria-label="Hide Wulff Net" title="Hide Wulff Net">X</button>
             </div>
+          </div>
+          <div class="stereo-nodal-bar hidden" id="stereo-nodal-bar">
+            <button id="btn-nodal-peaks" type="button" class="active-btn nodal-peaks-pill" title="Toggle Bragg peaks visibility (when off, only Antinode-highlighted peaks are shown)">Peaks</button>
+            <button id="btn-nodal-antinodes" type="button" class="nodal-antinode-pill" title="Highlight top-percentile DNP-sensitive Bragg peaks across 3D, Wulff &amp; Detector (+Re yellow, −Re purple)">Antinodes</button>
+            <span class="antinode-slider-shell" id="antinode-slider-shell">
+              <input type="range" id="slider-antinode-pct" min="0" max="1000" step="1" value="138" title="Global Antinode top-percentile cutoff (99.9% → 99.999% → 100%; drag past left stop for 0–99.9%)" />
+            </span>
+            <input type="text" id="lbl-antinode-pct" class="nodal-pct-readout" value="99.95%" spellcheck="false" autocomplete="off" aria-label="Antinode percentile or log-tail q cutoff" title="Global Antinode cutoff — enter percentile (e.g. 99.95, 99.99%) or tail q (e.g. 5e-4, 1e-4), or drag past left stop" />
+            <button id="btn-load-ref-mtz" type="button" title="Load heterodyne reference F₀ .mtz (with phase, e.g. unpolarized / heavy-atom reference) for spin-flip Re(F₀*·ΔF) antinode ranking &amp; ΔI contrast">Ref F₀</button>
+            <button id="btn-clear-ref-mtz" type="button" class="hidden" title="Clear heterodyne reference F₀ .mtz">×</button>
+            <select id="sel-heterodyne-mode" class="hidden" title="Heterodyne interference or difference term with Reference F₀">
+              <option value="delta">F₀*·(F−F₀)</option>
+              <option value="diff">ΔF = F−F₀</option>
+              <option value="product">F₀*·F</option>
+              <option value="single">Single F</option>
+            </select>
+            <button id="btn-nodal-reset" type="button" class="nodal-reset-icon-btn" aria-label="Reset 3D Origin" title="Reset 3D center to reciprocal-space Origin (0,0,0) while preserving zoom (or double-click 3D view)"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><line x1="8" y1="1.2" x2="8" y2="4.2"/><line x1="8" y1="11.8" x2="8" y2="14.8"/><line x1="1.2" y1="8" x2="4.2" y2="8"/><line x1="11.8" y1="8" x2="14.8" y2="8"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/></svg></button>
+            <input type="file" id="inp-ref-mtz-file" accept=".mtz" style="display:none;" />
           </div>
           <canvas id="canvas-stereo" style="flex:1;width:100%;min-height:0;cursor:grab;"></canvas>
           <div class="stereo-merge-bar" id="wulff-merge-bar"></div>
@@ -11731,11 +13855,28 @@ def render_rainbow_html(
           </div>
           <input type="range" id="slider-det-alpha" min="0.0" max="1.0" step="0.05" value="0.85" />
 
-          <div class="slider-row">
-            <span>Colorscale Crossover</span>
+          <div class="slider-row" style="margin-top:2px;">
+            <span>Spot Color</span>
+            <select id="sel-spot-color" title="Color reflections on Detector &amp; Wulff Net by Wavelength, ASU Orbit, I/σ, post-merge |F_obs|², normalized .mtz |F_calc|², ΔI (F−F₀) contrast, post-merge I_pred/σ, or Careless Merge Residual/Scale" style="background:var(--bg-card);color:var(--accent-cyan);border:1px solid var(--border-color);border-radius:4px;padding:1px 5px;font-size:0.64rem;font-family:var(--font-display);">
+              <option value="wavelength">Color: λ/Zone</option>
+              <option value="orbit">Color: ASU Orbit</option>
+              <option value="isigi">Color: I/σ</option>
+              <option value="fobs">Color: |F_obs|²</option>
+              <option value="mtz_fcalc">Color: |F_calc|²</option>
+              <option value="mtz_delta_i">Color: ΔI (F−F₀)</option>
+              <option value="ipred_isigi">Color: I_pred/σ</option>
+              <option value="residual">Color: ΔI/σ Residual</option>
+              <option value="scale">Color: Scale</option>
+            </select>
+          </div>
+
+          <div class="slider-row" id="colorscale-slider-row">
+            <span id="lbl-colorscale-title">Colorscale</span>
             <span id="lbl-color-emphasis" style="white-space:nowrap;">-3.0 · 3.0 · 20.0</span>
           </div>
-          <input type="range" id="slider-color-emphasis" min="0.05" max="0.95" step="0.01" value="0.38" title="Drag knob to tune colorscale contrast / midpoint crossover (checkerboard = transparent alpha=0); double-click to reset" />
+          <input type="range" id="slider-color-emphasis" min="0.00" max="1.00" step="0.01" value="0.50" title="Drag across 0–100th percentile to map linear color values onto percentiles / inverse CDF (double-click to reset)" />
+
+          <div class="controls-section-divider" role="separator" aria-hidden="true"></div>
 
           <div class="slider-row">
             <span>Wavelength λ [Å]</span>
@@ -11744,7 +13885,9 @@ def render_rainbow_html(
           <div class="wl-interval-slider" id="wl-interval-slider" title="Active wavelength interval [λ_min, λ_max] in Å — drag [ and ] brackets (double-click to reset)">
             <input type="range" id="slider-wl-min" class="sr-only-range" min="{init_wl_dom_min:.2f}" max="{init_wl_dom_max:.2f}" step="0.05" value="{init_wl_min:.2f}" aria-label="Minimum wavelength λ_min [Å]" />
             <input type="range" id="slider-wl-max" class="sr-only-range" min="{init_wl_dom_min:.2f}" max="{init_wl_dom_max:.2f}" step="0.05" value="{init_wl_max:.2f}" aria-label="Maximum wavelength λ_max [Å]" />
-            <div class="wl-track-rail"></div>
+            <div class="wl-track-rail">
+              <canvas id="canvas-wl-carpet" class="wl-carpet-canvas" aria-hidden="true"></canvas>
+            </div>
             <div class="wl-track-fill" id="wl-track-fill" style="left:{init_wl_pct_lo:.2f}%;width:{init_wl_pct_w:.2f}%;"></div>
             <button type="button" class="wl-bracket-knob wl-knob-min" id="wl-knob-min" style="left:{init_wl_pct_lo:.2f}%;" title="Minimum wavelength λ_min [Å] (drag or Left/Right arrows)">[</button>
             <button type="button" class="wl-bracket-knob wl-knob-max" id="wl-knob-max" style="left:{init_wl_pct_hi:.2f}%;" title="Maximum wavelength λ_max [Å] (drag or Left/Right arrows)">]</button>
@@ -11755,18 +13898,6 @@ def render_rainbow_html(
             <span id="lbl-dmin-val" class="editable-slider-val" tabindex="0" role="button" title="Click to enter exact resolution cutoff d_min [Å]">{init_dmin:.2f} Å</span>
           </div>
           <input type="range" id="slider-dmin" min="0.50" max="5.00" step="0.05" value="{init_dmin:.2f}" title="High-resolution cutoff d_min [Å] (0.05 Å slider steps; click value for 0.01 Å input)" />
-
-          <div class="slider-row" style="margin-top:2px;">
-            <span>Spot Color</span>
-            <select id="sel-spot-color" title="Color reflections on Detector & Wulff Net by Wavelength, ASU Orbit, Divergent Quantile I/σ, .mtz I/σ, or Careless Merge Residual/Scale" style="background:var(--bg-card);color:var(--accent-cyan);border:1px solid var(--border-color);border-radius:4px;padding:1px 5px;font-size:0.64rem;font-family:var(--font-display);">
-              <option value="wavelength">Color: λ/Zone</option>
-              <option value="orbit">Color: ASU Orbit</option>
-              <option value="isigi">Color: I/σ</option>
-              <option value="mtz_isigi">Color: .mtz I/σ</option>
-              <option value="residual">Color: ΔI/σ Residual</option>
-              <option value="scale">Color: Scale</option>
-            </select>
-          </div>
           <div id="mask-legend-row" class="slider-row" style="display:none;margin-top:3px;padding-top:3px;border-top:1px solid rgba(38,49,79,0.75);font-size:0.61rem;gap:6px;flex-wrap:wrap;">
             <span style="display:inline-flex;align-items:center;gap:4px;" title="Dead detector banks and cryostat/panel shadows ignored during solve, prediction &amp; integration">
               <span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:rgba(56,189,248,0.62);border:1px solid #38bdf8;"></span>
@@ -11776,7 +13907,7 @@ def render_rainbow_html(
               <span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:rgba(180,255,20,0.88);border:1px solid #b4ff14;"></span>
               <span id="lbl-mask-bright">Bright 0.00%</span>
             </span>
-            <span style="display:inline-flex;align-items:center;gap:4px;" title="Detector panel perimeter border exclusion width (adjust 'border' in Unit cell / Params)">
+            <span style="display:inline-flex;align-items:center;gap:4px;" title="Detector panel perimeter border exclusion width (adjust 'border' in Unit Cell...)">
               <span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:rgba(251,146,60,0.52);border:1px solid #fb923c;"></span>
               <span id="lbl-mask-edge">Edge {init_border * 100.0:.1f}%</span>
             </span>
@@ -11857,11 +13988,12 @@ def render_rainbow_html(
         <span id="lbl-execute" style="font-size:calc(0.62rem * var(--bottom-bar-scale, 1));color:var(--text-dim);font-family:var(--font-display);">EXECUTE:</span>
         <div id="pipeline-stages" style="display:flex;align-items:center;gap:calc(4px * var(--bottom-bar-scale, 1));"></div>
         <button id="btn-params-toggle" title="Configure unit cell, space group, panel border exclusion, and solve binning">
-          Unit cell / Params
+          Unit Cell...
         </button>
         <button id="btn-files-toggle" title="Download NDIP / workflow artifacts for the current step (switch steps with &lt; &gt; arrows)">
           Files
         </button>
+        <span id="mtz-status-badge" class="mtz-status-badge hidden" title="Loaded structure-factor .mtz file"></span>
         <span id="galaxy-status-badge" style="font-size:calc(0.62rem * var(--bottom-bar-scale, 1));font-family:var(--font-display);padding:2px calc(6px * var(--bottom-bar-scale, 1));border-radius:4px;border:1px solid #334155;color:var(--text-dim);white-space:nowrap;" title="Execution backend status (LOCAL or NDIP Galaxy/Pulsar)">
           LOCAL
         </span>
@@ -12313,6 +14445,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         if (dst.sigma == null && typeof src.sigma === "number") dst.sigma = src.sigma;
         if (dst.merged_i == null && typeof src.merged_i === "number") dst.merged_i = src.merged_i;
         if (dst.merged_sigi == null && typeof src.merged_sigi === "number") dst.merged_sigi = src.merged_sigi;
+        if (dst.merged_f == null && typeof src.merged_f === "number") dst.merged_f = src.merged_f;
+        if (dst.merged_sigf == null && typeof src.merged_sigf === "number") dst.merged_sigf = src.merged_sigf;
+        if (dst.merged_fsigf == null && typeof src.merged_fsigf === "number") dst.merged_fsigf = src.merged_fsigf;
         if (dst.careless_scale == null && typeof src.careless_scale === "number") dst.careless_scale = src.careless_scale;
         if (dst.careless_residual == null && typeof src.careless_residual === "number") dst.careless_residual = src.careless_residual;
       }};
@@ -12346,8 +14481,19 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           const psmp = predSample[i];
           if (!psmp || !Array.isArray(psmp.hkl)) continue;
           const hk = psmp.hkl.join(",");
-          const match = sampByRunHkl.get(`${{psmp.run_index ?? 0}}|${{hk}}`) || sampByHkl.get(hk);
-          if (match) copyMeasFields(psmp, match);
+          const exactRunMatch = sampByRunHkl.get(`${{psmp.run_index ?? 0}}|${{hk}}`);
+          if (exactRunMatch) {{
+            copyMeasFields(psmp, exactRunMatch);
+          }} else {{
+            const hklMatch = sampByHkl.get(hk);
+            if (hklMatch) {{
+              if (psmp.merged_i == null && typeof hklMatch.merged_i === "number") psmp.merged_i = hklMatch.merged_i;
+              if (psmp.merged_sigi == null && typeof hklMatch.merged_sigi === "number") psmp.merged_sigi = hklMatch.merged_sigi;
+              if (psmp.merged_f == null && typeof hklMatch.merged_f === "number") psmp.merged_f = hklMatch.merged_f;
+              if (psmp.merged_sigf == null && typeof hklMatch.merged_sigf === "number") psmp.merged_sigf = hklMatch.merged_sigf;
+              if (psmp.merged_fsigf == null && typeof hklMatch.merged_fsigf === "number") psmp.merged_fsigf = hklMatch.merged_fsigf;
+            }}
+          }}
         }}
       }}
     }}
@@ -12392,6 +14538,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     byOrbit: new Map(),
     mtzAsuLookup: null,
     mtzExactLookup: null,
+    mtzFAsuLookup: null,
+    mtzFExactLookup: null,
+    refMtzIAsuLookup: null,
+    refMtzIExactLookup: null,
+    carelessIAsuLookup: null,
+    carelessFAsuLookup: null,
     minIntegD: Infinity,
   }};
   const _detBvhCache = {{
@@ -12422,8 +14574,16 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   const _MEAS_KEYS = [
     "intensity", "sigma", "merged_i", "merged_sigi",
+    "merged_f", "merged_sigf", "merged_fsigf",
     "careless_residual", "careless_scale",
     "mtz_i", "mtz_sigi", "mtz_isigi", "mtz_col_val",
+    "mtz_f", "mtz_sigf", "mtz_fsigf", "mtz_i_norm", "mtz_inst_i", "mtz_ipred_isigi",
+  ];
+  const _HKL_INVARIANT_MEAS_KEYS = [
+    "merged_i", "merged_sigi",
+    "merged_f", "merged_sigf", "merged_fsigf",
+    "mtz_i", "mtz_sigi", "mtz_isigi", "mtz_col_val",
+    "mtz_f", "mtz_sigf", "mtz_fsigf", "mtz_i_norm",
   ];
   const _FRAME_ERR_KEYS = ["angular_error_deg", "has_angular_error"];
   const _SHAPE_KEYS = [
@@ -12474,6 +14634,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const isFrameOnly = Boolean(payloadObj && payloadObj.frame_only);
     const prevAsu = (preserveExistingMtz || isFrameOnly) ? _baselineMeasCache.mtzAsuLookup : null;
     const prevEx = (preserveExistingMtz || isFrameOnly) ? _baselineMeasCache.mtzExactLookup : null;
+    const prevFAsu = (preserveExistingMtz || isFrameOnly) ? _baselineMeasCache.mtzFAsuLookup : null;
+    const prevFEx = (preserveExistingMtz || isFrameOnly) ? _baselineMeasCache.mtzFExactLookup : null;
+    const prevRefIAsu = (preserveExistingMtz || isFrameOnly) ? _baselineMeasCache.refMtzIAsuLookup : null;
+    const prevRefIEx = (preserveExistingMtz || isFrameOnly) ? _baselineMeasCache.refMtzIExactLookup : null;
+    const prevCiAsu = isFrameOnly ? _baselineMeasCache.carelessIAsuLookup : null;
+    const prevCfAsu = isFrameOnly ? _baselineMeasCache.carelessFAsuLookup : null;
     _baselineMeasCache.byBankHkl.clear();
     if (!isFrameOnly) {{
       _baselineMeasCache.byRunHkl.clear();
@@ -12483,6 +14649,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
     _baselineMeasCache.mtzAsuLookup = (payloadObj && payloadObj.mtz_asu_lookup) || prevAsu || null;
     _baselineMeasCache.mtzExactLookup = (payloadObj && payloadObj.mtz_exact_lookup) || prevEx || null;
+    _baselineMeasCache.mtzFAsuLookup = (payloadObj && payloadObj.mtz_f_asu_lookup) || prevFAsu || null;
+    _baselineMeasCache.mtzFExactLookup = (payloadObj && payloadObj.mtz_f_exact_lookup) || prevFEx || null;
+    _baselineMeasCache.refMtzIAsuLookup = (payloadObj && payloadObj.ref_mtz_i_asu_lookup) || prevRefIAsu || null;
+    _baselineMeasCache.refMtzIExactLookup = (payloadObj && payloadObj.ref_mtz_i_exact_lookup) || prevRefIEx || null;
+    _baselineMeasCache.carelessIAsuLookup = (payloadObj && payloadObj.careless_i_asu_lookup) || prevCiAsu || null;
+    _baselineMeasCache.carelessFAsuLookup = (payloadObj && payloadObj.careless_f_asu_lookup) || prevCfAsu || null;
 
     const wlArr = payloadObj && Array.isArray(payloadObj.wavelength_range) ? payloadObj.wavelength_range : DATA.wavelength_range;
     if (Array.isArray(wlArr) && wlArr.length >= 2) {{
@@ -12521,15 +14693,33 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         }}
         const noShape = _extractMeasSnapshot(p, false, false);
         if (noShape) {{
-          _baselineMeasCache.byHkl.set(hk, _mergeMeasSnapshot(_baselineMeasCache.byHkl.get(hk), noShape));
-          if (p.asu_orbit_id && (typeof noShape.mtz_i === "number" || typeof noShape.merged_i === "number")) {{
+          const hklSnap = {{}};
+          let hasHklSnap = false;
+          for (let m = 0; m < _HKL_INVARIANT_MEAS_KEYS.length; m++) {{
+            const hkKeyName = _HKL_INVARIANT_MEAS_KEYS[m];
+            if (typeof noShape[hkKeyName] === "number") {{
+              hklSnap[hkKeyName] = noShape[hkKeyName];
+              hasHklSnap = true;
+            }}
+          }}
+          if (hasHklSnap) {{
+            _baselineMeasCache.byHkl.set(hk, _mergeMeasSnapshot(_baselineMeasCache.byHkl.get(hk), hklSnap));
+          }}
+          if (p.asu_orbit_id && (typeof noShape.mtz_i === "number" || typeof noShape.mtz_f === "number" || typeof noShape.merged_i === "number" || typeof noShape.merged_f === "number")) {{
             const orbSnap = {{}};
             if (typeof noShape.mtz_i === "number") orbSnap.mtz_i = noShape.mtz_i;
             if (typeof noShape.mtz_sigi === "number") orbSnap.mtz_sigi = noShape.mtz_sigi;
             if (typeof noShape.mtz_isigi === "number") orbSnap.mtz_isigi = noShape.mtz_isigi;
             if (typeof noShape.mtz_col_val === "number") orbSnap.mtz_col_val = noShape.mtz_col_val;
+            if (typeof noShape.mtz_f === "number") orbSnap.mtz_f = noShape.mtz_f;
+            if (typeof noShape.mtz_sigf === "number") orbSnap.mtz_sigf = noShape.mtz_sigf;
+            if (typeof noShape.mtz_fsigf === "number") orbSnap.mtz_fsigf = noShape.mtz_fsigf;
+            if (typeof noShape.mtz_i_norm === "number") orbSnap.mtz_i_norm = noShape.mtz_i_norm;
             if (typeof noShape.merged_i === "number") orbSnap.merged_i = noShape.merged_i;
             if (typeof noShape.merged_sigi === "number") orbSnap.merged_sigi = noShape.merged_sigi;
+            if (typeof noShape.merged_f === "number") orbSnap.merged_f = noShape.merged_f;
+            if (typeof noShape.merged_sigf === "number") orbSnap.merged_sigf = noShape.merged_sigf;
+            if (typeof noShape.merged_fsigf === "number") orbSnap.merged_fsigf = noShape.merged_fsigf;
             _baselineMeasCache.byOrbit.set(p.asu_orbit_id, _mergeMeasSnapshot(_baselineMeasCache.byOrbit.get(p.asu_orbit_id), orbSnap));
           }}
         }}
@@ -12579,7 +14769,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function getFullSpherePoolDminFloor() {{
     const ub = getActiveUbMatrix();
-    const vol = computeUnitCellVolumeAng3(DATA.cell, ub);
+    const vol = computeUnitCellVolumeAng3(DATA.unit_cell || DATA.cell, ub);
     const mLat = getLatticeCenteringMult();
     const rawFloor = Math.cbrt((4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * MAX_DYNAMIC_LATTICE_POINTS));
     const rounded = Math.ceil(rawFloor * 100.0 - 1e-9) / 100.0;
@@ -13409,6 +15599,35 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           pk[k] = snap[k];
         }}
       }}
+      if (pk.merged_i === undefined || pk.merged_i === null) {{
+        const ciHit = _baselineMeasCache.carelessIAsuLookup && _baselineMeasCache.carelessIAsuLookup[orbitId];
+        if (Array.isArray(ciHit) && ciHit.length >= 2) {{
+          pk.merged_i = Number(ciHit[0]);
+          pk.merged_sigi = Number(ciHit[1]);
+        }}
+      }}
+      if (pk.merged_f === undefined || pk.merged_f === null) {{
+        const cfHit = _baselineMeasCache.carelessFAsuLookup && _baselineMeasCache.carelessFAsuLookup[orbitId];
+        if (Array.isArray(cfHit) && cfHit.length >= 2) {{
+          const mfC = Number(cfHit[0]), msfC = Math.max(Number(cfHit[1]) || 0, 1e-6);
+          pk.merged_f = mfC;
+          pk.merged_sigf = msfC;
+          pk.merged_fsigf = Number((mfC / msfC).toFixed(3));
+        }}
+      }}
+      if (pk.mtz_f === undefined || pk.mtz_f === null) {{
+        const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
+                     (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
+                     null;
+        if (Array.isArray(fHit) && fHit.length >= 4) {{
+          pk.mtz_f = Number(fHit[0]);
+          if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
+            pk.mtz_sigf = Number(fHit[1]);
+          }}
+          pk.mtz_fsigf = Number(fHit[2]);
+          pk.mtz_i_norm = Number(fHit[3]);
+        }}
+      }}
       if (pk.mtz_i === undefined || pk.mtz_i === null) {{
         const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
                        (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
@@ -13417,11 +15636,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
           pk.mtz_i = ivM;
           pk.mtz_sigi = Number(mtzHit[1]);
-          pk.mtz_isigi = Number((ivM / svM).toFixed(3));
-          if (pk.merged_i === undefined || pk.merged_i === null) {{
-            pk.merged_i = ivM;
-            pk.merged_sigi = Number(mtzHit[1]);
-          }}
+          pk.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pk.mtz_fsigf === "number")
+            ? pk.mtz_fsigf
+            : Number((ivM / svM).toFixed(3));
         }}
       }}
 
@@ -13435,7 +15652,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   // Steps directly in lab reciprocal space (RUB = R_run * U * B) with exact unit-vector Householder rays
   // kf_hat = ki_hat + lam * g_lab and a 32x32x2 hemisphere directional panel LUT, scanning 10M+ Ewald-shell
   // lattice points in ~100 ms without materializing 40M+ full-sphere lattice points.
-  function raycastRunDirectEwaldShell(ub, sgHelper, Rrun, sLab, panelsGeom, wlMin, wlMax, dMinEff, runIdx, isActiveFrame, maxOutPeaks, frustumFilter = null) {{
+  function raycastRunDirectEwaldShell(ub, sgHelper, Rrun, sLab, panelsGeom, wlMin, wlMax, dMinEff, runIdx, isActiveFrame, maxOutPeaks, frustumFilter = null, explicitHkls = null) {{
     if (!ub || !sgHelper || panelsGeom.length === 0) return [];
     let usePanels = panelsGeom;
     if (frustumFilter && Array.isArray(PANELS) && PANELS.length > 0) {{
@@ -13602,218 +15819,234 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const dMinCut = Math.max(0.15, dMinEff) - 1e-5;
     const qCut2 = Math.min(qMax2 * 1.000002, 1.0 / (dMinCut * dMinCut));
 
-    rodScan:
-    for (let hi = 0; hi < hOrder.length; hi++) {{
-      const h = hOrder[hi];
-      const hbx = h * b1x, hby = h * b1y, hbz = h * b1z;
-      for (let k = kMin; k <= kMax; k++) {{
-        const px = hbx + k * b2x;
-        const py = hby + k * b2y;
-        const pz = hbz + k * b2z;
+    function evalSingleLabHkl(h, k, l, glx, gly, glz, gDotKi) {{
+      if (gDotKi >= -1e-6) return;
+      const g2 = glx * glx + gly * gly + glz * glz;
+      if (g2 <= 1e-12 || g2 > qCut2) return;
+      if (gDotKi * gDotKi <= 1e-10 * g2) return;
+      const lam = (-2.0 * gDotKi) / g2;
+      if (lam < wlMin || lam > wlMax) return;
 
-        const pDotB3 = px * b3x + py * b3y + pz * b3z;
-        const p2 = px * px + py * py + pz * pz;
-        const discRes = pDotB3 * pDotB3 - cStar2 * (p2 - qMax2);
-        if (discRes < 0.0) continue;
+      const kfy = kiy + lam * gly;
+      if (kfy < globalMinKfy || kfy > globalMaxKfy) return;
+      const kfx = kix + lam * glx;
+      const kfz = kiz + lam * glz;
 
-        const pox = px - cOutX, poy = py - cOutY, poz = pz - cOutZ;
-        const poDotB3 = pox * b3x + poy * b3y + poz * b3z;
-        const po2 = pox * pox + poy * poy + poz * poz;
-        const discOut = poDotB3 * poDotB3 - cStar2 * (po2 - rOut2);
-        if (discOut < 0.0) continue;
+      if (flatBucketStart !== null) {{
+        const bx = Math.max(0, Math.min(31, ((kfx + 1.0) * 16.0) | 0));
+        const by = Math.max(0, Math.min(31, ((kfy + 1.0) * 16.0) | 0));
+        const cell = (kfz < 0.0 ? 1024 : 0) | (by << 5) | bx;
+        const bStart = flatBucketStart[cell];
+        const bEnd = flatBucketEnd[cell];
+        if (bStart === bEnd) return;
+        if (sgHelper.isAbsent(h, k, l)) return;
+        for (let bi = bStart; bi < bEnd; bi++) {{
+          const pIdx = flatBucketPanels[bi];
+          const det = panelsGeom[pIdx];
+          const cDot = kfx * det.midRay[0] + kfy * det.midRay[1] + kfz * det.midRay[2];
+          if (cDot < det.cosCone) continue;
+          const denom = kfx * det.norm[0] + kfy * det.norm[1] + kfz * det.norm[2];
+          if (Math.abs(denom) <= 1e-8) continue;
+          const tRay = det.csDotN / denom;
+          if (tRay <= 0.0) continue;
+          const ptX = sx0 + tRay * kfx;
+          const ptY = sy0 + tRay * kfy;
+          const ptZ = sz0 + tRay * kfz;
+          const rx = ptX - det.center[0], ry = ptY - det.center[1], rz = ptZ - det.center[2];
+          const rowF = (rx * det.vhat[0] + ry * det.vhat[1] + rz * det.vhat[2]) / det.dh;
+          if (rowF < det.minRow || rowF >= det.maxRow) continue;
+          const colF = (rx * det.uhat[0] + ry * det.uhat[1] + rz * det.uhat[2]) / det.dw;
+          if (colF < det.minCol || colF >= det.maxCol) continue;
+          if (det.validMask !== null && !isDetectorPixelValid(det.validMask, rowF, colF)) continue;
 
-        const sqRes = Math.sqrt(discRes);
-        const sqOut = Math.sqrt(discOut);
-        const lLo = Math.max(
-          -4096,
-          Math.ceil((-pDotB3 - sqRes) / cStar2 - 1e-7),
-          Math.ceil((-poDotB3 - sqOut) / cStar2 - 1e-7)
-        );
-        const lHi = Math.min(
-          4096,
-          Math.floor((-pDotB3 + sqRes) / cStar2 + 1e-7),
-          Math.floor((-poDotB3 + sqOut) / cStar2 + 1e-7)
-        );
-        if (lLo > lHi) continue;
+          if (frustumFilter) {{
+            const [azF, dyF, elF] = labToCyl([ptX, ptY, ptZ]);
+            const pyF = frustumFilter.isSph ? elF : dyF;
+            if (pyF < frustumFilter.dyMin || pyF > frustumFilter.dyMax) break;
+            if (!frustumFilter.fullAzVisible) {{
+              const inAzF = (azF >= frustumFilter.dxMin && azF <= frustumFilter.dxMax) ||
+                            (azF - 360.0 >= frustumFilter.dxMin && azF - 360.0 <= frustumFilter.dxMax) ||
+                            (azF + 360.0 >= frustumFilter.dxMin && azF + 360.0 <= frustumFilter.dxMax);
+              if (!inAzF) break;
+            }}
+          }}
 
-        // Inner Ewald sphere hole (wl > wlMax)
-        const pix = px - cInX, piy = py - cInY, piz = pz - cInZ;
-        const piDotB3 = pix * b3x + piy * b3y + piz * b3z;
-        const pi2 = pix * pix + piy * piy + piz * piz;
-        const discIn = piDotB3 * piDotB3 - cStar2 * (pi2 - rIn2);
-        let segCount = 1;
-        let s0Lo = lLo, s0Hi = lHi, s1Lo = 1, s1Hi = 0;
-        if (discIn > 0.0) {{
-          const sqIn = Math.sqrt(discIn);
-          const exclLo = Math.ceil((-piDotB3 - sqIn) / cStar2 + 1e-5);
-          const exclHi = Math.floor((-piDotB3 + sqIn) / cStar2 - 1e-5);
-          if (exclLo <= exclHi) {{
-            s0Lo = lLo;
-            s0Hi = Math.min(lHi, exclLo - 1);
-            s1Lo = Math.max(lLo, exclHi + 1);
-            s1Hi = lHi;
-            segCount = 2;
+          const qn = Math.sqrt(g2);
+          const dVal = 1.0 / qn;
+          const gx = Rrun[0][0] * glx + Rrun[1][0] * gly + Rrun[2][0] * glz;
+          const gy = Rrun[0][1] * glx + Rrun[1][1] * gly + Rrun[2][1] * glz;
+          const gz = Rrun[0][2] * glx + Rrun[1][2] * gly + Rrun[2][2] * glz;
+          hitH.push(h); hitK.push(k); hitL.push(l); hitPIdx.push(pIdx);
+          hitRow.push(rowF); hitCol.push(colF);
+          hitPtX.push(ptX); hitPtY.push(ptY); hitPtZ.push(ptZ);
+          hitGx.push(gx); hitGy.push(gy); hitGz.push(gz);
+          hitGlx.push(glx); hitGly.push(gly); hitGlz.push(glz);
+          hitQn.push(qn); hitD.push(dVal); hitLam.push(lam);
+          break;
+        }}
+        return;
+      }}
+
+      if (sgHelper.isAbsent(h, k, l)) return;
+      for (let pIdx = 0; pIdx < nPanels; pIdx++) {{
+        const det = panelsGeom[pIdx];
+        let tRay = -1.0, rowF = -1.0, colF = -1.0, ptX = 0.0, ptY = 0.0, ptZ = 0.0;
+        if (!det.isCurved) {{
+          const cDot = kfx * det.midRay[0] + kfy * det.midRay[1] + kfz * det.midRay[2];
+          if (cDot < det.cosCone) continue;
+          const denom = kfx * det.norm[0] + kfy * det.norm[1] + kfz * det.norm[2];
+          if (Math.abs(denom) <= 1e-8) continue;
+          tRay = det.csDotN / denom;
+          if (tRay <= 0.0) continue;
+          ptX = sx0 + tRay * kfx;
+          ptY = sy0 + tRay * kfy;
+          ptZ = sz0 + tRay * kfz;
+          const rx = ptX - det.center[0], ry = ptY - det.center[1], rz = ptZ - det.center[2];
+          rowF = (rx * det.vhat[0] + ry * det.vhat[1] + rz * det.vhat[2]) / det.dh;
+          if (rowF < det.minRow || rowF >= det.maxRow) continue;
+          colF = (rx * det.uhat[0] + ry * det.uhat[1] + rz * det.uhat[2]) / det.dw;
+          if (colF < det.minCol || colF >= det.maxCol) continue;
+        }} else {{
+          const vx = det.vhat[0], vy = det.vhat[1], vz = det.vhat[2];
+          const dx = kfy * vz - kfz * vy;
+          const dy = kfz * vx - kfx * vz;
+          const dz = kfx * vy - kfy * vx;
+          const qa = dx * dx + dy * dy + dz * dz;
+          if (qa <= 1e-12) continue;
+          const qb = 2.0 * (det.bVec[0] * dx + det.bVec[1] * dy + det.bVec[2] * dz);
+          const delta = qb * qb - 4.0 * qa * det.qc;
+          if (delta < 0.0) continue;
+          const sq = Math.sqrt(delta);
+          const t2 = (-qb - sq) / (2.0 * qa);
+          const t1 = (-qb + sq) / (2.0 * qa);
+          tRay = t2 > 0.0 ? t2 : t1;
+          if (tRay <= 0.0) continue;
+          ptX = sx0 + tRay * kfx;
+          ptY = sy0 + tRay * kfy;
+          ptZ = sz0 + tRay * kfz;
+          const rx = ptX - det.center[0], ry = ptY - det.center[1], rz = ptZ - det.center[2];
+          const dotV = rx * vx + ry * vy + rz * vz;
+          rowF = dotV / det.dh;
+          if (rowF < det.minRow || rowF >= det.maxRow) continue;
+          const dpx = rx - dotV * vx, dpy = ry - dotV * vy, dpz = rz - dotV * vz;
+          const dotR = dpx * det.rhat[0] + dpy * det.rhat[1] + dpz * det.rhat[2];
+          const dotW = dpx * det.what[0] + dpy * det.what[1] + dpz * det.what[2];
+          if (Math.abs(dotW) <= 1e-12) continue;
+          let dt = 2.0 * Math.atan(-dotR / dotW);
+          const twoPi = 2.0 * Math.PI;
+          dt = ((dt % twoPi) + twoPi) % twoPi;
+          colF = dt * (det.radius / det.dw);
+          if (colF < det.minCol || colF >= det.maxCol) continue;
+        }}
+        if (det.validMask !== null && !isDetectorPixelValid(det.validMask, rowF, colF)) continue;
+
+        if (frustumFilter) {{
+          const [azF, dyF, elF] = labToCyl([ptX, ptY, ptZ]);
+          const pyF = frustumFilter.isSph ? elF : dyF;
+          if (pyF < frustumFilter.dyMin || pyF > frustumFilter.dyMax) break;
+          if (!frustumFilter.fullAzVisible) {{
+            const inAzF = (azF >= frustumFilter.dxMin && azF <= frustumFilter.dxMax) ||
+                          (azF - 360.0 >= frustumFilter.dxMin && azF - 360.0 <= frustumFilter.dxMax) ||
+                          (azF + 360.0 >= frustumFilter.dxMin && azF + 360.0 <= frustumFilter.dxMax);
+            if (!inAzF) break;
           }}
         }}
 
-        const pDotKi = px * kix + py * kiy + pz * kiz;
-        for (let seg = 0; seg < segCount; seg++) {{
-          const curLo = seg === 0 ? s0Lo : s1Lo;
-          const curHi = seg === 0 ? s0Hi : s1Hi;
-          if (curLo > curHi) continue;
-          let glx = px + curLo * b3x;
-          let gly = py + curLo * b3y;
-          let glz = pz + curLo * b3z;
-          let gDotKi = pDotKi + curLo * b3DotKi;
-          for (let l = curLo; l <= curHi; l++, glx += b3x, gly += b3y, glz += b3z, gDotKi += b3DotKi) {{
-            if (h === 0 && k === 0 && l === 0) continue;
-            if (++nEvals > MAX_EWALD_SHELL_EVALS) break rodScan;
-            if (gDotKi >= -1e-6) continue;
-            const g2 = glx * glx + gly * gly + glz * glz;
-            if (g2 <= 1e-12 || g2 > qCut2) continue;
-            // qn > 1e-8 && sth = -gDotKi / qn > 1e-5 => gDotKi^2 > 1e-10 * g2
-            if (gDotKi * gDotKi <= 1e-10 * g2) continue;
-            const lam = (-2.0 * gDotKi) / g2;
-            if (lam < wlMin || lam > wlMax) continue;
+        const qn = Math.sqrt(g2);
+        const dVal = 1.0 / qn;
+        const gx = Rrun[0][0] * glx + Rrun[1][0] * gly + Rrun[2][0] * glz;
+        const gy = Rrun[0][1] * glx + Rrun[1][1] * gly + Rrun[2][1] * glz;
+        const gz = Rrun[0][2] * glx + Rrun[1][2] * gly + Rrun[2][2] * glz;
+        hitH.push(h); hitK.push(k); hitL.push(l); hitPIdx.push(pIdx);
+        hitRow.push(rowF); hitCol.push(colF);
+        hitPtX.push(ptX); hitPtY.push(ptY); hitPtZ.push(ptZ);
+        hitGx.push(gx); hitGy.push(gy); hitGz.push(gz);
+        hitGlx.push(glx); hitGly.push(gly); hitGlz.push(glz);
+        hitQn.push(qn); hitD.push(dVal); hitLam.push(lam);
+        break;
+      }}
+    }}
 
-            // Householder reflection of unit ki across g_lab: |kf| === 1 identically!
-            const kfy = kiy + lam * gly;
-            if (kfy < globalMinKfy || kfy > globalMaxKfy) continue;
-            const kfx = kix + lam * glx;
-            const kfz = kiz + lam * glz;
+    if (Array.isArray(explicitHkls)) {{
+      for (let ei = 0; ei < explicitHkls.length; ei++) {{
+        const hkl = explicitHkls[ei];
+        if (!Array.isArray(hkl) || hkl.length !== 3) continue;
+        const h = hkl[0] | 0, k = hkl[1] | 0, l = hkl[2] | 0;
+        if (h === 0 && k === 0 && l === 0) continue;
+        const glx = h * b1x + k * b2x + l * b3x;
+        const gly = h * b1y + k * b2y + l * b3y;
+        const glz = h * b1z + k * b2z + l * b3z;
+        const gDotKi = glx * kix + gly * kiy + glz * kiz;
+        evalSingleLabHkl(h, k, l, glx, gly, glz, gDotKi);
+      }}
+    }} else {{
+      rodScan:
+      for (let hi = 0; hi < hOrder.length; hi++) {{
+        const h = hOrder[hi];
+        const hbx = h * b1x, hby = h * b1y, hbz = h * b1z;
+        for (let k = kMin; k <= kMax; k++) {{
+          const px = hbx + k * b2x;
+          const py = hby + k * b2y;
+          const pz = hbz + k * b2z;
 
-            if (flatBucketStart !== null) {{
-              const bx = Math.max(0, Math.min(31, ((kfx + 1.0) * 16.0) | 0));
-              const by = Math.max(0, Math.min(31, ((kfy + 1.0) * 16.0) | 0));
-              const cell = (kfz < 0.0 ? 1024 : 0) | (by << 5) | bx;
-              const bStart = flatBucketStart[cell];
-              const bEnd = flatBucketEnd[cell];
-              if (bStart === bEnd) continue;
-              if (sgHelper.isAbsent(h, k, l)) continue;
-              for (let bi = bStart; bi < bEnd; bi++) {{
-                const pIdx = flatBucketPanels[bi];
-                const det = panelsGeom[pIdx];
-                const cDot = kfx * det.midRay[0] + kfy * det.midRay[1] + kfz * det.midRay[2];
-                if (cDot < det.cosCone) continue;
-                const denom = kfx * det.norm[0] + kfy * det.norm[1] + kfz * det.norm[2];
-                if (Math.abs(denom) <= 1e-8) continue;
-                const tRay = det.csDotN / denom;
-                if (tRay <= 0.0) continue;
-                const ptX = sx0 + tRay * kfx;
-                const ptY = sy0 + tRay * kfy;
-                const ptZ = sz0 + tRay * kfz;
-                const rx = ptX - det.center[0], ry = ptY - det.center[1], rz = ptZ - det.center[2];
-                const rowF = (rx * det.vhat[0] + ry * det.vhat[1] + rz * det.vhat[2]) / det.dh;
-                if (rowF < det.minRow || rowF >= det.maxRow) continue;
-                const colF = (rx * det.uhat[0] + ry * det.uhat[1] + rz * det.uhat[2]) / det.dw;
-                if (colF < det.minCol || colF >= det.maxCol) continue;
-                if (det.validMask !== null && !isDetectorPixelValid(det.validMask, rowF, colF)) continue;
+          const pDotB3 = px * b3x + py * b3y + pz * b3z;
+          const p2 = px * px + py * py + pz * pz;
+          const discRes = pDotB3 * pDotB3 - cStar2 * (p2 - qMax2);
+          if (discRes < 0.0) continue;
 
-                if (frustumFilter) {{
-                  const [azF, dyF, elF] = labToCyl([ptX, ptY, ptZ]);
-                  const pyF = frustumFilter.isSph ? elF : dyF;
-                  if (pyF < frustumFilter.dyMin || pyF > frustumFilter.dyMax) break;
-                  if (!frustumFilter.fullAzVisible) {{
-                    const inAzF = (azF >= frustumFilter.dxMin && azF <= frustumFilter.dxMax) ||
-                                  (azF - 360.0 >= frustumFilter.dxMin && azF - 360.0 <= frustumFilter.dxMax) ||
-                                  (azF + 360.0 >= frustumFilter.dxMin && azF + 360.0 <= frustumFilter.dxMax);
-                    if (!inAzF) break;
-                  }}
-                }}
+          const pox = px - cOutX, poy = py - cOutY, poz = pz - cOutZ;
+          const poDotB3 = pox * b3x + poy * b3y + poz * b3z;
+          const po2 = pox * pox + poy * poy + poz * poz;
+          const discOut = poDotB3 * poDotB3 - cStar2 * (po2 - rOut2);
+          if (discOut < 0.0) continue;
 
-                const qn = Math.sqrt(g2);
-                const dVal = 1.0 / qn;
-                const gx = Rrun[0][0] * glx + Rrun[1][0] * gly + Rrun[2][0] * glz;
-                const gy = Rrun[0][1] * glx + Rrun[1][1] * gly + Rrun[2][1] * glz;
-                const gz = Rrun[0][2] * glx + Rrun[1][2] * gly + Rrun[2][2] * glz;
-                hitH.push(h); hitK.push(k); hitL.push(l); hitPIdx.push(pIdx);
-                hitRow.push(rowF); hitCol.push(colF);
-                hitPtX.push(ptX); hitPtY.push(ptY); hitPtZ.push(ptZ);
-                hitGx.push(gx); hitGy.push(gy); hitGz.push(gz);
-                hitGlx.push(glx); hitGly.push(gly); hitGlz.push(glz);
-                hitQn.push(qn); hitD.push(dVal); hitLam.push(lam);
-                break;
-              }}
-              continue;
+          const sqRes = Math.sqrt(discRes);
+          const sqOut = Math.sqrt(discOut);
+          const lLo = Math.max(
+            -4096,
+            Math.ceil((-pDotB3 - sqRes) / cStar2 - 1e-7),
+            Math.ceil((-poDotB3 - sqOut) / cStar2 - 1e-7)
+          );
+          const lHi = Math.min(
+            4096,
+            Math.floor((-pDotB3 + sqRes) / cStar2 + 1e-7),
+            Math.floor((-poDotB3 + sqOut) / cStar2 + 1e-7)
+          );
+          if (lLo > lHi) continue;
+
+          // Inner Ewald sphere hole (wl > wlMax)
+          const pix = px - cInX, piy = py - cInY, piz = pz - cInZ;
+          const piDotB3 = pix * b3x + piy * b3y + piz * b3z;
+          const pi2 = pix * pix + piy * piy + piz * piz;
+          const discIn = piDotB3 * piDotB3 - cStar2 * (pi2 - rIn2);
+          let segCount = 1;
+          let s0Lo = lLo, s0Hi = lHi, s1Lo = 1, s1Hi = 0;
+          if (discIn > 0.0) {{
+            const sqIn = Math.sqrt(discIn);
+            const exclLo = Math.ceil((-piDotB3 - sqIn) / cStar2 + 1e-5);
+            const exclHi = Math.floor((-piDotB3 + sqIn) / cStar2 - 1e-5);
+            if (exclLo <= exclHi) {{
+              s0Lo = lLo;
+              s0Hi = Math.min(lHi, exclLo - 1);
+              s1Lo = Math.max(lLo, exclHi + 1);
+              s1Hi = lHi;
+              segCount = 2;
             }}
+          }}
 
-            if (sgHelper.isAbsent(h, k, l)) continue;
-            for (let pIdx = 0; pIdx < nPanels; pIdx++) {{
-              const det = panelsGeom[pIdx];
-              let tRay = -1.0, rowF = -1.0, colF = -1.0, ptX = 0.0, ptY = 0.0, ptZ = 0.0;
-              if (!det.isCurved) {{
-                const cDot = kfx * det.midRay[0] + kfy * det.midRay[1] + kfz * det.midRay[2];
-                if (cDot < det.cosCone) continue;
-                const denom = kfx * det.norm[0] + kfy * det.norm[1] + kfz * det.norm[2];
-                if (Math.abs(denom) <= 1e-8) continue;
-                tRay = det.csDotN / denom;
-                if (tRay <= 0.0) continue;
-                ptX = sx0 + tRay * kfx;
-                ptY = sy0 + tRay * kfy;
-                ptZ = sz0 + tRay * kfz;
-                const rx = ptX - det.center[0], ry = ptY - det.center[1], rz = ptZ - det.center[2];
-                rowF = (rx * det.vhat[0] + ry * det.vhat[1] + rz * det.vhat[2]) / det.dh;
-                if (rowF < det.minRow || rowF >= det.maxRow) continue;
-                colF = (rx * det.uhat[0] + ry * det.uhat[1] + rz * det.uhat[2]) / det.dw;
-                if (colF < det.minCol || colF >= det.maxCol) continue;
-              }} else {{
-                const vx = det.vhat[0], vy = det.vhat[1], vz = det.vhat[2];
-                const dx = kfy * vz - kfz * vy;
-                const dy = kfz * vx - kfx * vz;
-                const dz = kfx * vy - kfy * vx;
-                const qa = dx * dx + dy * dy + dz * dz;
-                if (qa <= 1e-12) continue;
-                const qb = 2.0 * (det.bVec[0] * dx + det.bVec[1] * dy + det.bVec[2] * dz);
-                const delta = qb * qb - 4.0 * qa * det.qc;
-                if (delta < 0.0) continue;
-                const sq = Math.sqrt(delta);
-                const t2 = (-qb - sq) / (2.0 * qa);
-                const t1 = (-qb + sq) / (2.0 * qa);
-                tRay = t2 > 0.0 ? t2 : t1;
-                if (tRay <= 0.0) continue;
-                ptX = sx0 + tRay * kfx;
-                ptY = sy0 + tRay * kfy;
-                ptZ = sz0 + tRay * kfz;
-                const rx = ptX - det.center[0], ry = ptY - det.center[1], rz = ptZ - det.center[2];
-                const dotV = rx * vx + ry * vy + rz * vz;
-                rowF = dotV / det.dh;
-                if (rowF < det.minRow || rowF >= det.maxRow) continue;
-                const dpx = rx - dotV * vx, dpy = ry - dotV * vy, dpz = rz - dotV * vz;
-                const dotR = dpx * det.rhat[0] + dpy * det.rhat[1] + dpz * det.rhat[2];
-                const dotW = dpx * det.what[0] + dpy * det.what[1] + dpz * det.what[2];
-                if (Math.abs(dotW) <= 1e-12) continue;
-                let dt = 2.0 * Math.atan(-dotR / dotW);
-                const twoPi = 2.0 * Math.PI;
-                dt = ((dt % twoPi) + twoPi) % twoPi;
-                colF = dt * (det.radius / det.dw);
-                if (colF < det.minCol || colF >= det.maxCol) continue;
-              }}
-              if (det.validMask !== null && !isDetectorPixelValid(det.validMask, rowF, colF)) continue;
-
-              if (frustumFilter) {{
-                const [azF, dyF, elF] = labToCyl([ptX, ptY, ptZ]);
-                const pyF = frustumFilter.isSph ? elF : dyF;
-                if (pyF < frustumFilter.dyMin || pyF > frustumFilter.dyMax) break;
-                if (!frustumFilter.fullAzVisible) {{
-                  const inAzF = (azF >= frustumFilter.dxMin && azF <= frustumFilter.dxMax) ||
-                                (azF - 360.0 >= frustumFilter.dxMin && azF - 360.0 <= frustumFilter.dxMax) ||
-                                (azF + 360.0 >= frustumFilter.dxMin && azF + 360.0 <= frustumFilter.dxMax);
-                  if (!inAzF) break;
-                }}
-              }}
-
-              const qn = Math.sqrt(g2);
-              const dVal = 1.0 / qn;
-              const gx = Rrun[0][0] * glx + Rrun[1][0] * gly + Rrun[2][0] * glz;
-              const gy = Rrun[0][1] * glx + Rrun[1][1] * gly + Rrun[2][1] * glz;
-              const gz = Rrun[0][2] * glx + Rrun[1][2] * gly + Rrun[2][2] * glz;
-              hitH.push(h); hitK.push(k); hitL.push(l); hitPIdx.push(pIdx);
-              hitRow.push(rowF); hitCol.push(colF);
-              hitPtX.push(ptX); hitPtY.push(ptY); hitPtZ.push(ptZ);
-              hitGx.push(gx); hitGy.push(gy); hitGz.push(gz);
-              hitGlx.push(glx); hitGly.push(gly); hitGlz.push(glz);
-              hitQn.push(qn); hitD.push(dVal); hitLam.push(lam);
-              break;
+          const pDotKi = px * kix + py * kiy + pz * kiz;
+          for (let seg = 0; seg < segCount; seg++) {{
+            const curLo = seg === 0 ? s0Lo : s1Lo;
+            const curHi = seg === 0 ? s0Hi : s1Hi;
+            if (curLo > curHi) continue;
+            let glx = px + curLo * b3x;
+            let gly = py + curLo * b3y;
+            let glz = pz + curLo * b3z;
+            let gDotKi = pDotKi + curLo * b3DotKi;
+            for (let l = curLo; l <= curHi; l++, glx += b3x, gly += b3y, glz += b3z, gDotKi += b3DotKi) {{
+              if (h === 0 && k === 0 && l === 0) continue;
+              if (++nEvals > MAX_EWALD_SHELL_EVALS) break rodScan;
+              evalSingleLabHkl(h, k, l, glx, gly, glz, gDotKi);
             }}
           }}
         }}
@@ -13962,6 +16195,35 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           pk[k] = snap[k];
         }}
       }}
+      if (pk.merged_i === undefined || pk.merged_i === null) {{
+        const ciHit = _baselineMeasCache.carelessIAsuLookup && _baselineMeasCache.carelessIAsuLookup[orbitId];
+        if (Array.isArray(ciHit) && ciHit.length >= 2) {{
+          pk.merged_i = Number(ciHit[0]);
+          pk.merged_sigi = Number(ciHit[1]);
+        }}
+      }}
+      if (pk.merged_f === undefined || pk.merged_f === null) {{
+        const cfHit = _baselineMeasCache.carelessFAsuLookup && _baselineMeasCache.carelessFAsuLookup[orbitId];
+        if (Array.isArray(cfHit) && cfHit.length >= 2) {{
+          const mfC = Number(cfHit[0]), msfC = Math.max(Number(cfHit[1]) || 0, 1e-6);
+          pk.merged_f = mfC;
+          pk.merged_sigf = msfC;
+          pk.merged_fsigf = Number((mfC / msfC).toFixed(3));
+        }}
+      }}
+      if (pk.mtz_f === undefined || pk.mtz_f === null) {{
+        const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
+                     (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
+                     null;
+        if (Array.isArray(fHit) && fHit.length >= 4) {{
+          pk.mtz_f = Number(fHit[0]);
+          if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
+            pk.mtz_sigf = Number(fHit[1]);
+          }}
+          pk.mtz_fsigf = Number(fHit[2]);
+          pk.mtz_i_norm = Number(fHit[3]);
+        }}
+      }}
       if (pk.mtz_i === undefined || pk.mtz_i === null) {{
         const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
                        (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
@@ -13970,11 +16232,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
           pk.mtz_i = ivM;
           pk.mtz_sigi = Number(mtzHit[1]);
-          pk.mtz_isigi = Number((ivM / svM).toFixed(3));
-          if (pk.merged_i === undefined || pk.merged_i === null) {{
-            pk.merged_i = ivM;
-            pk.merged_sigi = Number(mtzHit[1]);
-          }}
+          pk.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pk.mtz_fsigf === "number")
+            ? pk.mtz_fsigf
+            : Number((ivM / svM).toFixed(3));
         }}
       }}
       peaks.push(pk);
@@ -14071,6 +16331,1581 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
   }}
 
+  const INSTRUMENT_GONIOMETERS = {instrument_goniometers_json};
+
+  let _virtGonioKinCache = null;
+  let _virtGonioKinSig = "";
+  let _virtGonioResidualR = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  let _virtGonioSyncedRunKey = "";
+  let _virtGonioLocksSchemaKey = "";
+  let _ewaldHornsCacheSig = "";
+  let _ewaldHornsCacheVal = null;
+  let _planningPoolCacheSig = "";
+  let _planningPoolCacheArr = [];
+  let _planningMergedSig = "";
+  let _planningMergedArr = [];
+  let _allPeaksPoolCacheSig = "";
+  let _allPeaksPoolCacheArr = [];
+  let _allPeaksMergedSig = "";
+  let _allPeaksMergedArr = [];
+  let _sharedBaseRecip3DLod = null;
+  let _dynZolzCacheSig = "";
+  let _dynZolzCacheMap = new Map();
+
+  function rodriguesMat3(axisUnit, angleRad) {{
+    const ux = axisUnit[0], uy = axisUnit[1], uz = axisUnit[2];
+    const c = Math.cos(angleRad), s = Math.sin(angleRad), t = 1.0 - c;
+    return [
+      [c + ux * ux * t, ux * uy * t - uz * s, ux * uz * t + uy * s],
+      [uy * ux * t + uz * s, c + uy * uy * t, uy * uz * t - ux * s],
+      [uz * ux * t - uy * s, uz * uy * t + ux * s, c + uz * uz * t],
+    ];
+  }}
+
+  function so3ExpVec(w) {{
+    const th = Math.hypot(w[0], w[1], w[2]);
+    if (th < 1e-12) {{
+      return [
+        [1.0, -w[2], w[1]],
+        [w[2], 1.0, -w[0]],
+        [-w[1], w[0], 1.0],
+      ];
+    }}
+    return rodriguesMat3([w[0] / th, w[1] / th, w[2] / th], th);
+  }}
+
+  function so3LogVec(R) {{
+    const tr = R[0][0] + R[1][1] + R[2][2];
+    const cosTh = Math.max(-1.0, Math.min(1.0, 0.5 * (tr - 1.0)));
+    const th = Math.acos(cosTh);
+    const vx = R[2][1] - R[1][2];
+    const vy = R[0][2] - R[2][0];
+    const vz = R[1][0] - R[0][1];
+    if (th < 1e-7) return [0.5 * vx, 0.5 * vy, 0.5 * vz];
+    const sinTh = Math.sin(th);
+    if (Math.abs(sinTh) > 1e-5) {{
+      const s = th / (2.0 * sinTh);
+      return [s * vx, s * vy, s * vz];
+    }}
+    const d0 = Math.max(0.0, 0.5 * (R[0][0] + 1.0));
+    const d1 = Math.max(0.0, 0.5 * (R[1][1] + 1.0));
+    const d2 = Math.max(0.0, 0.5 * (R[2][2] + 1.0));
+    let ux = Math.sqrt(d0), uy = Math.sqrt(d1), uz = Math.sqrt(d2);
+    if (ux >= uy && ux >= uz) {{
+      if (R[0][1] + R[1][0] < 0) uy = -uy;
+      if (R[0][2] + R[2][0] < 0) uz = -uz;
+    }} else if (uy >= ux && uy >= uz) {{
+      if (R[0][1] + R[1][0] < 0) ux = -ux;
+      if (R[1][2] + R[2][1] < 0) uz = -uz;
+    }} else {{
+      if (R[0][2] + R[2][0] < 0) ux = -ux;
+      if (R[1][2] + R[2][1] < 0) uy = -uy;
+    }}
+    const un = Math.hypot(ux, uy, uz) || 1.0;
+    ux /= un; uy /= un; uz /= un;
+    if (ux * vx + uy * vy + uz * vz < 0) {{
+      ux = -ux; uy = -uy; uz = -uz;
+    }}
+    return [th * ux, th * uy, th * uz];
+  }}
+
+  function mat3FrobDiff(A, B) {{
+    let s = 0.0;
+    for (let r = 0; r < 3; r++) {{
+      for (let c = 0; c < 3; c++) {{
+        const d = (A[r][c] || 0.0) - (B[r][c] || 0.0);
+        s += d * d;
+      }}
+    }}
+    return Math.sqrt(s);
+  }}
+
+  function wrapAngleDeg180(deg) {{
+    const x = Number(deg) || 0.0;
+    return (((x + 180.0) % 360.0) + 360.0) % 360.0 - 180.0;
+  }}
+
+  function getFrameTrueGoniometerR() {{
+    if (
+      typeof state !== "undefined" &&
+      typeof state.selectedFrameIndex === "number" &&
+      DATA.goniometer_R_per_run &&
+      typeof DATA.goniometer_R_per_run === "object"
+    ) {{
+      const Rrun = DATA.goniometer_R_per_run[String(state.selectedFrameIndex)];
+      if (Array.isArray(Rrun) && Rrun.length === 3 && Array.isArray(Rrun[0]) && Rrun[0].length === 3) {{
+        return Rrun;
+      }}
+    }}
+    const R = DATA.goniometer_R;
+    if (Array.isArray(R) && R.length === 3 && Array.isArray(R[0]) && R.length === 3) {{
+      return R;
+    }}
+    return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  }}
+
+  function evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, anglesDeg, dofsSpec = null, axisLocks = null) {{
+    let R = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const stageJac = new Array(axesSpec.length);
+    for (let m = 0; m < axesSpec.length; m++) {{
+      const ax = axesSpec[m];
+      const u = vecUnit(ax.axis || [0, 1, 0]);
+      const sense = Number(ax.sense) < 0 ? -1.0 : 1.0;
+      const zOff = Array.isArray(zeroOffsetsDeg) && Number.isFinite(Number(zeroOffsetsDeg[m]))
+        ? Number(zeroOffsetsDeg[m])
+        : 0.0;
+      const angDeg = Number.isFinite(Number(anglesDeg && anglesDeg[m]))
+        ? Number(anglesDeg[m])
+        : (Number.isFinite(Number(ax.default_angle_deg)) ? Number(ax.default_angle_deg) : 0.0);
+      const Ru = mat3Vec(R, u);
+      stageJac[m] = [sense * Ru[0], sense * Ru[1], sense * Ru[2]];
+      const rad = sense * (angDeg + zOff) * Math.PI / 180.0;
+      R = mat3Mul(R, rodriguesMat3(u, rad));
+    }}
+    const jacCols = [];
+    const unlockedDofs = [];
+    if (Array.isArray(dofsSpec) && dofsSpec.length > 0) {{
+      for (let d = 0; d < dofsSpec.length; d++) {{
+        const isLocked = Array.isArray(axisLocks) ? Boolean(axisLocks[d]) : false;
+        if (isLocked) continue;
+        const dof = dofsSpec[d];
+        const sIdxs = Array.isArray(dof.stage_indices) ? dof.stage_indices : [d];
+        let jx = 0.0, jy = 0.0, jz = 0.0;
+        for (let q = 0; q < sIdxs.length; q++) {{
+          const sj = stageJac[sIdxs[q]];
+          if (sj) {{
+            jx += sj[0];
+            jy += sj[1];
+            jz += sj[2];
+          }}
+        }}
+        jacCols.push([jx, jy, jz]);
+        unlockedDofs.push(dof);
+      }}
+    }} else {{
+      for (let m = 0; m < axesSpec.length; m++) {{
+        if (axesSpec[m].decomp_fixed === true) continue;
+        jacCols.push(stageJac[m]);
+        unlockedDofs.push({{ dofIndex: m, stage_indices: [m] }});
+      }}
+    }}
+    return {{ R, jacCols, unlockedDofs }};
+  }}
+
+  function solveSmallDampedLS(Jcols, rhs, lambdaDamp) {{
+    const k = Jcols.length;
+    if (k === 0) return [];
+    const lam2 = lambdaDamp * lambdaDamp;
+    if (k === 1) {{
+      const j0 = Jcols[0];
+      const a00 = vecDot(j0, j0) + lam2;
+      return [a00 > 1e-14 ? vecDot(j0, rhs) / a00 : 0.0];
+    }}
+    const A = new Array(k);
+    const b = new Array(k);
+    for (let r = 0; r < k; r++) {{
+      A[r] = new Array(k);
+      b[r] = vecDot(Jcols[r], rhs);
+      for (let c = 0; c < k; c++) {{
+        A[r][c] = vecDot(Jcols[r], Jcols[c]) + (r === c ? lam2 : 0.0);
+      }}
+    }}
+    // Gaussian elimination with partial pivoting on small k x k system (k <= 6)
+    for (let i = 0; i < k; i++) {{
+      let piv = i;
+      let maxAbs = Math.abs(A[i][i]);
+      for (let r = i + 1; r < k; r++) {{
+        if (Math.abs(A[r][i]) > maxAbs) {{
+          maxAbs = Math.abs(A[r][i]);
+          piv = r;
+        }}
+      }}
+      if (piv !== i) {{
+        const tmpRow = A[i]; A[i] = A[piv]; A[piv] = tmpRow;
+        const tmpB = b[i]; b[i] = b[piv]; b[piv] = tmpB;
+      }}
+      const diag = A[i][i];
+      if (Math.abs(diag) < 1e-14) continue;
+      for (let r = i + 1; r < k; r++) {{
+        const f = A[r][i] / diag;
+        for (let c = i; c < k; c++) A[r][c] -= f * A[i][c];
+        b[r] -= f * b[i];
+      }}
+    }}
+    const x = new Array(k).fill(0.0);
+    for (let i = k - 1; i >= 0; i--) {{
+      let s = b[i];
+      for (let c = i + 1; c < k; c++) s -= A[i][c] * x[c];
+      x[i] = Math.abs(A[i][i]) > 1e-14 ? s / A[i][i] : 0.0;
+    }}
+    return x;
+  }}
+
+  function decomposeGoniometerAnglesJS(Rtarget, axesSpec, zeroOffsetsDeg, dofsSpec = null) {{
+    const base = axesSpec.map(ax => (
+      Number.isFinite(Number(ax.default_angle_deg)) ? Number(ax.default_angle_deg) : 0.0
+    ));
+    const freeDofs = Array.isArray(dofsSpec) && dofsSpec.length > 0
+      ? dofsSpec.filter(d => d.stage_indices.length === 1 && !axesSpec[d.stage_indices[0]].coupled_tag)
+      : axesSpec.map((_, m) => ({{ dofIndex: m, stage_indices: [m] }}));
+    if (freeDofs.length === 0) return base;
+    const decompLocks = Array.isArray(dofsSpec) && dofsSpec.length > 0
+      ? dofsSpec.map(d => !(d.stage_indices.length === 1 && !axesSpec[d.stage_indices[0]].coupled_tag))
+      : null;
+    const seeds = [base.slice()];
+    if (freeDofs.length >= 2) {{
+      const midStage = freeDofs[Math.min(1, freeDofs.length - 1)].stage_indices[0];
+      [35.0, -35.0, 90.0, -90.0, 145.0].forEach(v => {{
+        const s = base.slice();
+        s[midStage] = v;
+        seeds.push(s);
+      }});
+    }} else {{
+      const firstStage = freeDofs[0].stage_indices[0];
+      [90.0, -90.0, 180.0].forEach(v => {{
+        const s = base.slice();
+        s[firstStage] = v;
+        seeds.push(s);
+      }});
+    }}
+    let bestAngles = base.slice();
+    let bestErr = Infinity;
+    for (let si = 0; si < seeds.length; si++) {{
+      const cur = seeds[si].slice();
+      for (let it = 0; it < 28; it++) {{
+        const {{ R, jacCols, unlockedDofs }} = evalGonioChainAndJacobian(
+          axesSpec, zeroOffsetsDeg, cur, dofsSpec, decompLocks
+        );
+        const wErr = so3LogVec(mat3Mul(Rtarget, mat3T(R)));
+        const errNorm = vecNorm(wErr);
+        if (errNorm < 1e-9) break;
+        const dRad = solveSmallDampedLS(jacCols, wErr, 1e-3);
+        let stepMax = 0.0;
+        for (let k = 0; k < unlockedDofs.length; k++) {{
+          const stepDeg = Math.max(-35.0, Math.min(35.0, (dRad[k] || 0.0) * 180.0 / Math.PI));
+          for (const mIdx of unlockedDofs[k].stage_indices) {{
+            cur[mIdx] += stepDeg;
+          }}
+          if (Math.abs(stepDeg) > stepMax) stepMax = Math.abs(stepDeg);
+        }}
+        if (stepMax < 1e-7) break;
+      }}
+      for (let k = 0; k < freeDofs.length; k++) {{
+        const m0 = freeDofs[k].stage_indices[0];
+        const w = wrapAngleDeg180(cur[m0]);
+        for (const mIdx of freeDofs[k].stage_indices) cur[mIdx] = w;
+      }}
+      const {{ R: Rf }} = evalGonioChainAndJacobian(axesSpec, zeroOffsetsDeg, cur);
+      const eF = vecNorm(so3LogVec(mat3Mul(Rtarget, mat3T(Rf))));
+      if (eF < bestErr - 1e-7) {{
+        bestErr = eF;
+        bestAngles = cur;
+        if (bestErr < 1e-7) break;
+      }}
+    }}
+    return bestAngles;
+  }}
+
+  const _JS_GONIO_SYMBOL_MAP = {{
+    omega: "ω",
+    chi: "χ",
+    phi: "φ",
+    kappa: "κ",
+    alpha: "α",
+    theta: "θ",
+    twotheta: "2θ",
+  }};
+
+  function normalizeGonioSpecDoc(doc) {{
+    if (!doc || !Array.isArray(doc.axes) || doc.axes.length === 0) return null;
+    const names = Array.isArray(doc.names) ? doc.names : [];
+    const symbols = Array.isArray(doc.symbols) ? doc.symbols : [];
+    const shortNames = Array.isArray(doc.short_names) ? doc.short_names : [];
+    const baseAngles = Array.isArray(doc.base_angles_deg)
+      ? doc.base_angles_deg
+      : (Array.isArray(doc.angles_deg) ? doc.angles_deg : (Array.isArray(doc.default_angles_deg) ? doc.default_angles_deg : []));
+    return doc.axes.map((ax, i) => {{
+      if (ax && !Array.isArray(ax) && typeof ax === "object") {{
+        const rawNm = String(ax.name || names[i] || `axis_${{i}}`);
+        const tailNm = rawNm.split(":").pop().trim() || `ax${{i + 1}}`;
+        const baseNm = tailNm.split("#")[0].trim() || `ax${{i + 1}}`;
+        const sym = String(ax.short_label || symbols[i] || shortNames[i] || _JS_GONIO_SYMBOL_MAP[baseNm.toLowerCase()] || baseNm);
+        const defAng = ax.fixed_angle_deg !== null && ax.fixed_angle_deg !== undefined && Number.isFinite(Number(ax.fixed_angle_deg))
+          ? Number(ax.fixed_angle_deg)
+          : (baseAngles.length > i && Number.isFinite(Number(baseAngles[i]))
+            ? Number(baseAngles[i])
+            : (baseNm.toLowerCase() === "alpha" ? 45.0 : 0.0));
+        return {{
+          index: i,
+          name: rawNm,
+          base_name: baseNm,
+          short_label: sym,
+          axis: vecUnit(Array.isArray(ax.axis) && ax.axis.length >= 3 ? ax.axis.slice(0, 3).map(Number) : [0, 1, 0]),
+          sense: Number(ax.sense) < 0 ? -1 : 1,
+          coupled_tag: rawNm.includes("#"),
+          default_angle_deg: defAng,
+        }};
+      }}
+      const row = Array.isArray(ax) ? ax : [0, 1, 0, 1];
+      const rawNm = String(names[i] || `axis_${{i}}`);
+      const tailNm = rawNm.split(":").pop().trim() || `ax${{i + 1}}`;
+      const baseNm = String(shortNames[i] || tailNm.split("#")[0].trim() || `ax${{i + 1}}`);
+      const sh = String(symbols[i] || _JS_GONIO_SYMBOL_MAP[baseNm.toLowerCase()] || baseNm);
+      const defAng = baseAngles.length > i && Number.isFinite(Number(baseAngles[i]))
+        ? Number(baseAngles[i])
+        : (baseNm.toLowerCase() === "alpha" ? 45.0 : 0.0);
+      return {{
+        index: i,
+        name: rawNm,
+        base_name: baseNm,
+        short_label: sh,
+        axis: vecUnit([Number(row[0]) || 0.0, Number(row[1]) || 0.0, Number(row[2]) || 0.0]),
+        sense: row.length >= 4 && Number(row[3]) < 0 ? -1 : 1,
+        coupled_tag: rawNm.includes("#"),
+        default_angle_deg: defAng,
+      }};
+    }});
+  }}
+
+  function buildGonioDofsJS(axes, rawDoc) {{
+    if (rawDoc && Array.isArray(rawDoc.dofs) && rawDoc.dofs.length > 0) {{
+      return rawDoc.dofs.map((d, dIdx) => {{
+        const sIdxs = Array.isArray(d.stage_indices) && d.stage_indices.length > 0
+          ? d.stage_indices.map(v => Number(v) | 0).filter(v => v >= 0 && v < axes.length)
+          : [Math.min(dIdx, axes.length - 1)];
+        const ax0 = axes[sIdxs[0]] || axes[0];
+        const baseNm = String(d.name || ax0.base_name || ax0.name || `ax${{dIdx + 1}}`);
+        return {{
+          dofIndex: dIdx,
+          key: String(d.key || baseNm.toLowerCase()),
+          name: baseNm,
+          short_label: String(d.short_label || ax0.short_label || baseNm),
+          stage_indices: sIdxs,
+        }};
+      }});
+    }}
+    const dofs = [];
+    const byKey = Object.create(null);
+    for (let i = 0; i < axes.length; i++) {{
+      const ax = axes[i];
+      const baseNm = String(ax.base_name || ax.name || `ax${{i + 1}}`);
+      const keyNorm = baseNm.trim().toLowerCase() || `ax${{i + 1}}`;
+      const existing = byKey[keyNorm];
+      let canCouple = false;
+      if (existing) {{
+        const i0 = existing.stage_indices[0];
+        if (ax.coupled_tag || axes[i0].coupled_tag) {{
+          canCouple = true;
+        }} else {{
+          canCouple = Math.abs((Number(ax.default_angle_deg) || 0.0) - (Number(axes[i0].default_angle_deg) || 0.0)) <= 1e-2;
+        }}
+      }}
+      if (existing && canCouple) {{
+        existing.stage_indices.push(i);
+      }} else {{
+        const uKey = byKey[keyNorm] ? `${{keyNorm}}_${{i}}` : keyNorm;
+        const entry = {{
+          dofIndex: dofs.length,
+          key: uKey,
+          name: baseNm,
+          short_label: String(ax.short_label || baseNm),
+          stage_indices: [i],
+        }};
+        byKey[uKey] = entry;
+        dofs.push(entry);
+      }}
+    }}
+    return dofs;
+  }}
+
+  function getGoniometerKinematics() {{
+    const instKey = String(DATA.instrument || "").trim();
+    const rawKin = DATA.goniometer_kinematics && typeof DATA.goniometer_kinematics === "object"
+      ? DATA.goniometer_kinematics
+      : null;
+    const sig = `${{instKey}}|${{rawKin ? (rawKin.axes || []).length : 0}}|${{DATA.frame_index ?? 0}}`;
+    if (_virtGonioKinCache && _virtGonioKinSig === sig && _virtGonioKinCache._rawRef === rawKin) {{
+      return _virtGonioKinCache;
+    }}
+    let axes = normalizeGonioSpecDoc(rawKin);
+    let sourceDoc = rawKin;
+    let zeroOffsetsDeg = [];
+    if (axes) {{
+      zeroOffsetsDeg = Array.isArray(rawKin.zero_offsets_deg)
+        ? rawKin.zero_offsets_deg.map(v => Number(v) || 0.0)
+        : new Array(axes.length).fill(0.0);
+    }} else {{
+      const upperMap = Object.create(null);
+      if (INSTRUMENT_GONIOMETERS && typeof INSTRUMENT_GONIOMETERS === "object") {{
+        Object.keys(INSTRUMENT_GONIOMETERS).forEach(k => {{ upperMap[k.toUpperCase()] = INSTRUMENT_GONIOMETERS[k]; }});
+      }}
+      const instDoc = (INSTRUMENT_GONIOMETERS && INSTRUMENT_GONIOMETERS[instKey]) || upperMap[instKey.toUpperCase()] || null;
+      sourceDoc = instDoc;
+      axes = normalizeGonioSpecDoc(instDoc);
+      if (!axes) {{
+        axes = [
+          {{ index: 0, name: "omega", base_name: "omega", short_label: "ω", axis: [0, 1, 0], sense: 1, coupled_tag: false, default_angle_deg: 0.0 }},
+          {{ index: 1, name: "chi", base_name: "chi", short_label: "χ", axis: [0, 0, 1], sense: 1, coupled_tag: false, default_angle_deg: 0.0 }},
+          {{ index: 2, name: "phi", base_name: "phi", short_label: "φ", axis: [0, 1, 0], sense: 1, coupled_tag: false, default_angle_deg: 0.0 }},
+        ];
+      }}
+      zeroOffsetsDeg = new Array(axes.length).fill(0.0);
+    }}
+    while (zeroOffsetsDeg.length < axes.length) zeroOffsetsDeg.push(0.0);
+    const dofs = buildGonioDofsJS(axes, sourceDoc);
+    const rawBaseAngles = rawKin && (Array.isArray(rawKin.base_angles_deg) ? rawKin.base_angles_deg : rawKin.angles_deg);
+    const anglesPerRun = (rawKin && rawKin.angles_per_run && typeof rawKin.angles_per_run === "object")
+      ? rawKin.angles_per_run
+      : {{}};
+    _virtGonioKinCache = {{
+      _rawRef: rawKin,
+      instrument: instKey,
+      axes,
+      dofs,
+      zero_offsets_deg: zeroOffsetsDeg,
+      angles_deg: (Array.isArray(rawBaseAngles) && rawBaseAngles.length === axes.length)
+        ? rawBaseAngles.map(Number)
+        : null,
+      angles_per_run: anglesPerRun,
+    }};
+    _virtGonioKinSig = sig;
+    return _virtGonioKinCache;
+  }}
+
+  function getGonioAxisLocks() {{
+    const kin = getGoniometerKinematics();
+    const nDofs = kin.dofs.length;
+    const schemaKey = `${{kin.instrument}}|${{kin.dofs.map(d => d.key).join(",")}}`;
+    if (typeof state === "undefined") return new Array(nDofs).fill(true);
+    if (
+      !Array.isArray(state.gonioAxisLocks) ||
+      state.gonioAxisLocks.length !== nDofs ||
+      _virtGonioLocksSchemaKey !== schemaKey
+    ) {{
+      _virtGonioLocksSchemaKey = schemaKey;
+      state.gonioAxisLocks = new Array(nDofs).fill(true);
+    }}
+    state.goniometerLocked = state.gonioAxisLocks.every(Boolean);
+    return state.gonioAxisLocks;
+  }}
+
+  function setGonioAxisLocked(dofIndex, locked) {{
+    const kin = getGoniometerKinematics();
+    const locks = getGonioAxisLocks();
+    if (dofIndex < 0 || dofIndex >= locks.length) return false;
+    syncVirtualGonioFromFrame(false);
+    locks[dofIndex] = Boolean(locked);
+    state.goniometerLocked = locks.every(Boolean);
+    repredictPeaksDynamic({{ virtualGonioDrag: false }});
+    _wulffPoolCache.sig = "";
+    _wulffLodCache.sig = "";
+    _lastWulffRenderSig = "";
+    _lastDetRenderSig = "";
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.invalidate3D === "function") {{
+      nodalCtrl.invalidate3D();
+    }}
+    updateHUD();
+    renderZoneList();
+    renderDetector();
+    renderStereoInset(true);
+    const unlockedNames = kin.dofs.filter((_, idx) => !locks[idx]).map(d => d.short_label);
+    const lockedNames = kin.dofs.filter((_, idx) => locks[idx]).map(d => d.short_label);
+    if (unlockedNames.length > 0) {{
+      const lockedNote = lockedNames.length > 0 ? ` (locked: ${{lockedNames.join(", ")}})` : "";
+      setStatusLine(
+        `[GONIO UNLOCKED: ${{unlockedNames.join(", ")}}]`,
+        `Sweeping along <strong>${{unlockedNames.join(", ")}}</strong>${{lockedNote}} • Drag 3D / Wulff or edit unlocked angles (<strong>Alt+Drag</strong> orbits camera)`
+      );
+    }} else {{
+      setStatusLine(
+        "[GONIO ALL LOCKED]",
+        isVirtualGonioMatrixOffset()
+          ? `All axes locked at planned orientation <strong>${{formatVirtualGonioSummary()}}</strong> (click reset to restore frame)`
+          : `All goniometer axes locked to frame orientation <strong>${{formatVirtualGonioSummary()}}</strong>`
+      );
+    }}
+    return true;
+  }}
+
+  function toggleGonioAxisLock(dofIndex) {{
+    const locks = getGonioAxisLocks();
+    if (dofIndex < 0 || dofIndex >= locks.length) return false;
+    return setGonioAxisLocked(dofIndex, !locks[dofIndex]);
+  }}
+
+  function getFrameGoniometerAnglesDeg() {{
+    const kin = getGoniometerKinematics();
+    const runIdx = (typeof state !== "undefined" && typeof state.selectedFrameIndex === "number")
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const perRun = kin.angles_per_run && kin.angles_per_run[String(runIdx)];
+    if (Array.isArray(perRun) && perRun.length === kin.axes.length) {{
+      return perRun.map(v => Number(v) || 0.0);
+    }}
+    if (
+      Array.isArray(kin.angles_deg) &&
+      kin.angles_deg.length === kin.axes.length &&
+      runIdx === (typeof DATA.frame_index === "number" ? DATA.frame_index : 0)
+    ) {{
+      return kin.angles_deg.map(v => Number(v) || 0.0);
+    }}
+    const Rframe = getFrameTrueGoniometerR();
+    const decomposed = decomposeGoniometerAnglesJS(Rframe, kin.axes, kin.zero_offsets_deg, kin.dofs);
+    if (kin.angles_per_run) kin.angles_per_run[String(runIdx)] = decomposed.slice();
+    return decomposed;
+  }}
+
+  function syncVirtualGonioFromFrame(forceReset = false) {{
+    const kin = getGoniometerKinematics();
+    getGonioAxisLocks();
+    const runIdx = (typeof state !== "undefined" && typeof state.selectedFrameIndex === "number")
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const Rframe = getFrameTrueGoniometerR();
+    const runKey = `${{kin.instrument}}|${{runIdx}}|${{Rframe[0][0].toFixed(6)}},${{Rframe[0][1].toFixed(6)}},${{Rframe[1][2].toFixed(6)}},${{Rframe[2][2].toFixed(6)}}`;
+    const frameAngles = getFrameGoniometerAnglesDeg();
+    const {{ R: RkinFrame }} = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, frameAngles);
+    _virtGonioResidualR = mat3Mul(mat3T(RkinFrame), Rframe);
+    if (
+      forceReset ||
+      typeof state === "undefined" ||
+      !Array.isArray(state.gonioAnglesDeg) ||
+      state.gonioAnglesDeg.length !== kin.axes.length ||
+      _virtGonioSyncedRunKey !== runKey
+    ) {{
+      _virtGonioSyncedRunKey = runKey;
+      if (typeof state !== "undefined") {{
+        state.gonioAnglesDeg = frameAngles.slice();
+      }}
+    }}
+    return typeof state !== "undefined" && Array.isArray(state.gonioAnglesDeg)
+      ? state.gonioAnglesDeg
+      : frameAngles;
+  }}
+
+  function evalVirtualGoniometerR(anglesDeg) {{
+    const kin = getGoniometerKinematics();
+    syncVirtualGonioFromFrame(false);
+    const angs = Array.isArray(anglesDeg) && anglesDeg.length === kin.axes.length
+      ? anglesDeg
+      : (state.gonioAnglesDeg || getFrameGoniometerAnglesDeg());
+    const {{ R: Rkin }} = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, angs);
+    return mat3Mul(Rkin, _virtGonioResidualR);
+  }}
+
+  function isVirtualGonioMatrixOffset() {{
+    if (typeof state === "undefined" || !Array.isArray(state.gonioAnglesDeg)) return false;
+    const kin = getGoniometerKinematics();
+    if (state.gonioAnglesDeg.length !== kin.axes.length) return false;
+    const Rframe = getFrameTrueGoniometerR();
+    const Rvirt = evalVirtualGoniometerR(state.gonioAnglesDeg);
+    return mat3FrobDiff(Rvirt, Rframe) > 1e-4;
+  }}
+
+  function isVirtualGonioPlanningActive() {{
+    if (typeof state === "undefined") return false;
+    const locks = getGonioAxisLocks();
+    return locks.some(b => !b) || isVirtualGonioMatrixOffset();
+  }}
+
+  function formatVirtualGonioSummary(anglesDeg) {{
+    const kin = getGoniometerKinematics();
+    const angs = Array.isArray(anglesDeg) && anglesDeg.length === kin.axes.length
+      ? anglesDeg
+      : syncVirtualGonioFromFrame(false);
+    const parts = [];
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      const dof = kin.dofs[d];
+      const s0 = dof.stage_indices[0];
+      parts.push(`${{dof.short_label}}=${{(Number(angs[s0]) || 0.0).toFixed(1)}}°`);
+    }}
+    return parts.length > 0 ? parts.join(" ") : "—";
+  }}
+
+  // Continuous Lie-bracket gimbal-lock-breaking differential IK step in Lab space:
+  // Projects an arbitrary Lab-frame incremental rotation vector dPsiLab strictly onto the currently
+  // UNLOCKED goniometer degrees of freedom while keeping all locked axes invariant and smoothly
+  // opening singular configurations (e.g. chi=0° or kappa=0°) when outer/middle/inner axes are unlocked.
+  function stepVirtualGoniometerByLabRotVec(dPsiLab, opts = null) {{
+    const kin = getGoniometerKinematics();
+    const locks = getGonioAxisLocks();
+    const curAngles = syncVirtualGonioFromFrame(false).slice();
+    const initChain = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, curAngles, kin.dofs, locks);
+    const uDofs = initChain.unlockedDofs;
+    if (uDofs.length === 0) return false;
+    const psiNorm = vecNorm(dPsiLab);
+    if (!(psiNorm > 1e-9)) return false;
+
+    const Rcur = mat3Mul(initChain.R, _virtGonioResidualR);
+    const Rdes = mat3Mul(so3ExpVec(dPsiLab), Rcur);
+    const work = curAngles.slice();
+
+    // Universal Lie-bracket continuous gimbal-lock escape predictor when >= 3 DOFs are unlocked:
+    // Whenever outer j_outer and inner j_inner approach collinearity (s_gl = ||j_outer x j_inner|| < 0.22)
+    // while an intermediate unlocked DOF j_mid is non-collinear (||j_outer x j_mid|| > 0.15),
+    // counter-rotating (outer, inner) in the nullspace while nudging mid generates exact second-order
+    // rotation along unit(j_outer x j_mid) without touching any locked axis!
+    if (uDofs.length >= 3) {{
+      const iOut = 0;
+      const iIn = uDofs.length - 1;
+      const j0 = initChain.jacCols[iOut];
+      const j2 = initChain.jacCols[iIn];
+      let iMid = -1;
+      let bestN01 = 0.0;
+      let bestC01 = null;
+      for (let m = 1; m < iIn; m++) {{
+        const cand = vecCross(j0, initChain.jacCols[m]);
+        const cn = vecNorm(cand);
+        if (cn > bestN01) {{
+          bestN01 = cn;
+          bestC01 = cand;
+          iMid = m;
+        }}
+      }}
+      const sGl = vecNorm(vecCross(j0, j2));
+      const sThresh = 0.22;
+      if (iMid > 0 && bestN01 > 0.15 && sGl < sThresh && vecNorm(j0) > 0.4 && vecNorm(j2) > 0.4) {{
+        const e2 = [bestC01[0] / bestN01, bestC01[1] / bestN01, bestC01[2] / bestN01];
+        const psi2 = vecDot(dPsiLab, e2);
+        if (Math.abs(psi2) > 1e-6) {{
+          const ratio = sGl / sThresh;
+          const wGl = (1.0 - ratio * ratio) * (1.0 - ratio * ratio);
+          const epsDeg = 0.25;
+          const pPlus = work.slice();
+          for (const si of uDofs[iMid].stage_indices) pPlus[si] += epsDeg;
+          const pMinus = work.slice();
+          for (const si of uDofs[iMid].stage_indices) pMinus[si] -= epsDeg;
+          const chPlus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pPlus, kin.dofs, locks);
+          const chMinus = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, pMinus, kin.dofs, locks);
+          const sPlus = vecNorm(vecCross(chPlus.jacCols[iOut], chPlus.jacCols[iIn]));
+          const sMinus = vecNorm(vecCross(chMinus.jacCols[iOut], chMinus.jacCols[iIn]));
+          const sOpen = sPlus >= sMinus - 1e-9 ? 1.0 : -1.0;
+          const align02 = vecDot(j0, j2) >= 0.0 ? 1.0 : -1.0;
+          const psiSign = psi2 >= 0.0 ? 1.0 : -1.0;
+          const dThetaMidDeg = (sOpen * wGl * Math.abs(psi2)) * 180.0 / Math.PI;
+          const dGammaDeg = (sOpen * psiSign * wGl * Math.min(0.085, 2.8 * Math.abs(psi2) + 0.018)) * 180.0 / Math.PI;
+          for (const si of uDofs[iOut].stage_indices) work[si] += dGammaDeg;
+          for (const si of uDofs[iMid].stage_indices) work[si] += dThetaMidDeg;
+          for (const si of uDofs[iIn].stage_indices) work[si] -= align02 * dGammaDeg;
+        }}
+      }}
+    }}
+
+    // Trust-region damped Gauss-Newton / Levenberg-Marquardt refinement strictly over unlocked DOFs
+    const maxStepRad = 0.095;
+    for (let it = 0; it < 4; it++) {{
+      const ch = evalGonioChainAndJacobian(kin.axes, kin.zero_offsets_deg, work, kin.dofs, locks);
+      const Rk = mat3Mul(ch.R, _virtGonioResidualR);
+      const wErr = so3LogVec(mat3Mul(Rdes, mat3T(Rk)));
+      if (vecNorm(wErr) < 1e-8) break;
+      let sSing = 1.0;
+      if (ch.jacCols.length >= 3) {{
+        sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[ch.jacCols.length - 1]));
+      }} else if (ch.jacCols.length === 2) {{
+        sSing = vecNorm(vecCross(ch.jacCols[0], ch.jacCols[1]));
+      }}
+      const damp = sSing < 0.18 ? 0.035 * (1.0 - sSing / 0.18) + 1e-3 : 1e-3;
+      const dRad = solveSmallDampedLS(ch.jacCols, wErr, damp);
+      let maxAbs = 0.0;
+      for (let k = 0; k < dRad.length; k++) {{
+        if (Math.abs(dRad[k]) > maxAbs) maxAbs = Math.abs(dRad[k]);
+      }}
+      const scale = maxAbs > maxStepRad ? (maxStepRad / maxAbs) : 1.0;
+      for (let k = 0; k < uDofs.length; k++) {{
+        const stepDeg = (dRad[k] || 0.0) * scale * 180.0 / Math.PI;
+        for (const si of uDofs[k].stage_indices) {{
+          work[si] += stepDeg;
+        }}
+      }}
+      if (maxAbs * scale < 1e-7) break;
+    }}
+
+    return applyGoniometerAngleChange(work, opts);
+  }}
+
+  function holroydArcballVec(px, py, rectW, rectH) {{
+    const rBall = 0.44 * Math.max(40.0, Math.min(rectW, rectH));
+    const x = (px - 0.5 * rectW) / rBall;
+    const y = (0.5 * rectH - py) / rBall;
+    const d2 = x * x + y * y;
+    // Smooth Holroyd sphere-plus-hyperbolic sheet (C^1 across r = 1/sqrt(2))
+    const z = d2 <= 0.5 ? Math.sqrt(1.0 - d2) : 0.5 / Math.sqrt(d2);
+    return vecUnit([x, y, z]);
+  }}
+
+  function holroydArcballDeltaLab(x0, y0, x1, y1, rectW, rectH) {{
+    const v0 = holroydArcballVec(x0, y0, rectW, rectH);
+    const v1 = holroydArcballVec(x1, y1, rectW, rectH);
+    const axisCam = vecCross(v0, v1);
+    const sinA = vecNorm(axisCam);
+    if (sinA < 1e-8) return [0.0, 0.0, 0.0];
+    const cosA = Math.max(-1.0, Math.min(1.0, vecDot(v0, v1)));
+    const ang = Math.atan2(sinA, cosA) * 1.15;
+    const wCam = [
+      (axisCam[0] / sinA) * ang,
+      (axisCam[1] / sinA) * ang,
+      (axisCam[2] / sinA) * ang,
+    ];
+    const yawRad = (state.wulffYawDeg || 0.0) * Math.PI / 180.0;
+    const pitchRad = (state.wulffPitchDeg || 0.0) * Math.PI / 180.0;
+    const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
+    const cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
+    const Rc = [
+      [cy, 0.0, -sy],
+      [-sp * sy, cp, -sp * cy],
+      [cp * sy, sp, cp * cy],
+    ];
+    return mat3Vec(mat3T(Rc), wCam);
+  }}
+
+  function applyGoniometerAngleChange(nextAnglesDeg, opts = null) {{
+    const kin = getGoniometerKinematics();
+    syncVirtualGonioFromFrame(false);
+    const RgOld = getActiveGoniometerR();
+    const cleaned = kin.axes.map((_, i) => {{
+      const v = Number(nextAnglesDeg && nextAnglesDeg[i]);
+      return Number.isFinite(v) ? v : (Number(state.gonioAnglesDeg && state.gonioAnglesDeg[i]) || 0.0);
+    }});
+    // Enforce coupled stage equality within any multi-stage DOF (e.g. alpha tilt/antitilt)
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      const sIdxs = kin.dofs[d].stage_indices;
+      if (sIdxs.length > 1) {{
+        const primary = cleaned[sIdxs[0]];
+        for (let q = 1; q < sIdxs.length; q++) cleaned[sIdxs[q]] = primary;
+      }}
+    }}
+    state.gonioAnglesDeg = cleaned;
+    const RgNew = getActiveGoniometerR();
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.rebindLabFixedCenter === "function") {{
+      nodalCtrl.rebindLabFixedCenter(RgOld, RgNew);
+    }}
+    const isDragging = Boolean(opts && opts.dragging);
+    repredictPeaksDynamic({{ virtualGonioDrag: isDragging }});
+    _nodalPointsCacheSig = "";
+    _holzCacheSig = "";
+    _dynZolzCacheSig = "";
+    _zoneHolzCountsCacheSig = "";
+    _detLayerCacheKey = "";
+    _wulffPoolCache.sig = "";
+    _wulffLodCache.sig = "";
+    _lastDetRenderSig = "";
+    _lastWulffRenderSig = "";
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.invalidate3D === "function") {{
+      nodalCtrl.invalidate3D();
+    }}
+    updateHUD();
+    renderZoneList();
+    renderDetector();
+    renderStereoInset(true);
+    return true;
+  }}
+
+  function resetVirtualGoniometerToFrame() {{
+    const frameAngles = getFrameGoniometerAnglesDeg();
+    return applyGoniometerAngleChange(frameAngles, {{ dragging: false }});
+  }}
+
+  function sphDegToLabUnit(azDeg, elDeg) {{
+    const az = (Number(azDeg) || 0.0) * Math.PI / 180.0;
+    const el = (Number(elDeg) || 0.0) * Math.PI / 180.0;
+    const cel = Math.cos(el);
+    return [cel * Math.sin(az), Math.sin(el), cel * Math.cos(az)];
+  }}
+
+  // Build stationary Lab-frame polychromatic Ewald "horns" for every physical detector bank
+  function getLabEwaldHorns() {{
+    const ki = getActiveIncidentBeam();
+    const wlMin = Math.max(0.05, Number(state.lamMin) || 0.5);
+    const wlMax = Math.max(wlMin + 0.02, Number(state.lamMax) || 4.5);
+    const dMin = Math.max(0.25, Number(state.dMin) || 1.5);
+    const invDmin = 1.0 / dMin;
+    const detCfgSig = computeDetectorConfigsSignature(DATA.detector_configs);
+    const sig = [
+      PANELS.length,
+      detCfgSig,
+      ki[0].toFixed(5), ki[1].toFixed(5), ki[2].toFixed(5),
+      wlMin.toFixed(4), wlMax.toFixed(4), dMin.toFixed(4),
+    ].join("|");
+    if (_ewaldHornsCacheVal && _ewaldHornsCacheSig === sig) return _ewaldHornsCacheVal;
+
+    const rawLoops = [];
+    if (Array.isArray(PANELS) && PANELS.length > 0) {{
+      for (let pi = 0; pi < PANELS.length; pi++) {{
+        const p = PANELS[pi];
+        if (Array.isArray(p.outline_sph) && p.outline_sph.length >= 4) {{
+          const pts = p.outline_sph;
+          const n = pts.length > 4 && Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1]) < 1e-4
+            ? pts.length - 1
+            : pts.length;
+          const kfLoop = [];
+          for (let k = 0; k < n; k++) kfLoop.push(sphDegToLabUnit(pts[k][0], pts[k][1]));
+          const stepC = Math.max(1, Math.round(n / 4));
+          rawLoops.push({{ bank: p.bank, kfLoop, cornerIdx: [0, stepC % n, (2 * stepC) % n, (3 * stepC) % n] }});
+        }} else if (
+          Number.isFinite(p.az_min) && Number.isFinite(p.az_max) &&
+          Number.isFinite(p.el_min) && Number.isFinite(p.el_max)
+        ) {{
+          const kfLoop = [];
+          const cornerIdx = [];
+          const segSteps = 6;
+          const edges = [
+            [p.az_min, p.el_min, p.az_max, p.el_min],
+            [p.az_max, p.el_min, p.az_max, p.el_max],
+            [p.az_max, p.el_max, p.az_min, p.el_max],
+            [p.az_min, p.el_max, p.az_min, p.el_min],
+          ];
+          for (let ei = 0; ei < 4; ei++) {{
+            cornerIdx.push(kfLoop.length);
+            const [a0, e0, a1, e1] = edges[ei];
+            for (let s = 0; s < segSteps; s++) {{
+              const t = s / segSteps;
+              kfLoop.push(sphDegToLabUnit(a0 + (a1 - a0) * t, e0 + (e1 - e0) * t));
+            }}
+          }}
+          rawLoops.push({{ bank: p.bank, kfLoop, cornerIdx }});
+        }}
+      }}
+    }}
+    if (rawLoops.length === 0) {{
+      const sLab = getActiveSampleOffsetLab();
+      const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
+      for (let pi = 0; pi < fullPanels.length; pi++) {{
+        const fp = fullPanels[pi];
+        const segSteps = 6;
+        const uvEdges = [
+          [0, 0, fp.widthM, 0],
+          [fp.widthM, 0, fp.widthM, fp.heightM],
+          [fp.widthM, fp.heightM, 0, fp.heightM],
+          [0, fp.heightM, 0, 0],
+        ];
+        const kfLoop = [];
+        const cornerIdx = [];
+        for (let ei = 0; ei < 4; ei++) {{
+          cornerIdx.push(kfLoop.length);
+          const [u0, v0, u1, v1] = uvEdges[ei];
+          for (let s = 0; s < segSteps; s++) {{
+            const t = s / segSteps;
+            const u = u0 + (u1 - u0) * t;
+            const v = v0 + (v1 - v0) * t;
+            const dx = fp.oRelX + u * fp.pdx + v * fp.sdx;
+            const dy = fp.oRelY + u * fp.pdy + v * fp.sdy;
+            const dz = fp.oRelZ + u * fp.pdz + v * fp.sdz;
+            kfLoop.push(vecUnit([dx, dy, dz]));
+          }}
+        }}
+        rawLoops.push({{ bank: fp.bid, kfLoop, cornerIdx }});
+      }}
+    }}
+
+    const banks = [];
+    for (let bi = 0; bi < rawLoops.length; bi++) {{
+      const rl = rawLoops[bi];
+      const sHatLoop = [];
+      const innerLoopLab = [];
+      const outerLoopLab = [];
+      let anyValid = false;
+      for (let k = 0; k < rl.kfLoop.length; k++) {{
+        const kf = rl.kfLoop[k];
+        const sx = kf[0] - ki[0];
+        const sy = kf[1] - ki[1];
+        const sz = kf[2] - ki[2];
+        const sNorm = Math.hypot(sx, sy, sz);
+        if (sNorm < 1e-4) continue;
+        const ux = sx / sNorm, uy = sy / sNorm, uz = sz / sNorm;
+        const gMin = sNorm / wlMax;
+        const gMaxRaw = Math.min(sNorm / wlMin, invDmin);
+        if (gMin <= invDmin * 1.001) anyValid = true;
+        const gIn = Math.min(gMin, invDmin);
+        const gOut = Math.max(gIn, gMaxRaw);
+        sHatLoop.push([ux, uy, uz]);
+        innerLoopLab.push([ux * gIn, uy * gIn, uz * gIn]);
+        outerLoopLab.push([ux * gOut, uy * gOut, uz * gOut]);
+      }}
+      if (anyValid && sHatLoop.length >= 4) {{
+        banks.push({{
+          bank: rl.bank,
+          sHatLoop,
+          innerLoopLab,
+          outerLoopLab,
+          cornerIdx: rl.cornerIdx.filter(idx => idx < sHatLoop.length),
+        }});
+      }}
+    }}
+    _ewaldHornsCacheSig = sig;
+    _ewaldHornsCacheVal = {{ banks, kiLab: ki.slice() }};
+    return _ewaldHornsCacheVal;
+  }}
+
+  function _decorateSyntheticRecipPeak(pObj, hkStr, orbitId) {{
+    if (!_baselineMeasCache) return pObj;
+    const measSnap = _baselineMeasCache.byHkl.get(hkStr) || _baselineMeasCache.byOrbit.get(orbitId) || null;
+    if (measSnap) {{
+      Object.assign(pObj, measSnap);
+    }}
+    const fHit = (_baselineMeasCache.mtzFExactLookup && _baselineMeasCache.mtzFExactLookup[hkStr]) ||
+                 (_baselineMeasCache.mtzFAsuLookup && _baselineMeasCache.mtzFAsuLookup[orbitId]) ||
+                 null;
+    if (Array.isArray(fHit) && fHit.length >= 4) {{
+      pObj.mtz_f = Number(fHit[0]);
+      if (fHit[1] !== null && fHit[1] !== undefined && Number.isFinite(Number(fHit[1]))) {{
+        pObj.mtz_sigf = Number(fHit[1]);
+      }}
+      pObj.mtz_fsigf = Number(fHit[2]);
+      pObj.mtz_i_norm = Number(fHit[3]);
+    }}
+    const mtzHit = (_baselineMeasCache.mtzExactLookup && _baselineMeasCache.mtzExactLookup[hkStr]) ||
+                   (_baselineMeasCache.mtzAsuLookup && _baselineMeasCache.mtzAsuLookup[orbitId]) ||
+                   null;
+    if (Array.isArray(mtzHit) && mtzHit.length >= 2) {{
+      const ivM = Number(mtzHit[0]), svM = Math.max(Number(mtzHit[1]) || 0, 1e-6);
+      pObj.mtz_i = ivM;
+      pObj.mtz_sigi = Number(mtzHit[1]);
+      pObj.mtz_isigi = (DATA.mtz_has_f_column && !DATA.mtz_has_i_column && typeof pObj.mtz_fsigf === "number")
+        ? pObj.mtz_fsigf
+        : Number((ivM / svM).toFixed(3));
+    }}
+    const refHit = (_baselineMeasCache.refMtzIExactLookup && _baselineMeasCache.refMtzIExactLookup[hkStr]) ||
+                   (_baselineMeasCache.refMtzIAsuLookup && _baselineMeasCache.refMtzIAsuLookup[orbitId]) ||
+                   null;
+    if (refHit !== null && refHit !== undefined) {{
+      const rv = Array.isArray(refHit) ? Number(refHit[0]) : Number(refHit);
+      if (Number.isFinite(rv)) pObj.ref_mtz_i = rv;
+    }}
+    return pObj;
+  }}
+
+  // Build a nested hierarchy of isotropic integer-dyadic sublattices L_e = (2^e Z)^3 (coarsest -> finest),
+  // restricting each tier to h ≡ 0 (mod S), k ≡ 0 (mod S), l ≡ 0 (mod S) with S = 2^e.
+  // Stepping by powers of 2 preserves exact point-group symmetry across all crystal systems and maps
+  // physically to shrinking the real-space unit cell by 1 / S(z) (coherence window L_coh(z) = 2π / Δq(z)).
+  function buildReciprocalSublatticeChain(_ub, maxH, maxK, maxL) {{
+    const maxIdx = Math.max(
+      1,
+      Math.min(16384, Math.max(Math.abs(maxH | 0), Math.abs(maxK | 0), Math.abs(maxL | 0)))
+    );
+    const maxExp = Math.min(14, 31 - Math.clz32(maxIdx));
+    const rules = [];
+    for (let e = maxExp; e >= 0; e--) {{
+      const stride = 1 << e;
+      const mask = stride - 1;
+      rules.push({{
+        exp: e,
+        stride,
+        eh: e,
+        ek: e,
+        el: e,
+        mH: mask,
+        mK: mask,
+        mL: mask,
+        kind: 0,
+        a0: 0,
+        a1: 1,
+        density: 1.0 / Math.pow(8.0, e),
+      }});
+    }}
+    return rules;
+  }}
+
+  function hklDyadicExponent(h, k, l) {{
+    const m = Math.abs(h | 0) | Math.abs(k | 0) | Math.abs(l | 0);
+    if (m <= 0) return 14;
+    const lowbit = m & -m;
+    return Math.min(14, 31 - Math.clz32(lowbit));
+  }}
+
+  function testHklInSublatticeRule(h, k, l, r) {{
+    return ((h & r.mH) === 0) && ((k & r.mK) === 0) && ((l & r.mL) === 0);
+  }}
+
+  // O(1) bitwise classification into coarsest containing integer-dyadic sublattice tier [0 .. maxExp]
+  function classifyHklSublatticeTier(h, k, l, rules) {{
+    const last = rules.length - 1;
+    if (last <= 0) return 0;
+    const maxExp = rules[0].exp;
+    const exp = Math.min(maxExp, hklDyadicExponent(h, k, l));
+    return maxExp - exp;
+  }}
+
+  function selectPoolIndicesBySublattice(pool, nActive, lamMin, maxCount, ub, keepAntinodes) {{
+    const {{ hArr, kArr, lArr, dArr }} = pool;
+    const hasAnti = Boolean(
+      keepAntinodes &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      typeof nodalCtrl.hasTopBraggAntinode === "function" &&
+      nodalCtrl.hasPhases()
+    );
+    let maxH = 1, maxK = 1, maxL = 1;
+    for (let i = 0; i < nActive; i++) {{
+      const ah = Math.abs(hArr[i]), ak = Math.abs(kArr[i]), al = Math.abs(lArr[i]);
+      if (ah > maxH) maxH = ah;
+      if (ak > maxK) maxK = ak;
+      if (al > maxL) maxL = al;
+    }}
+    const rules = buildReciprocalSublatticeChain(ub, maxH, maxK, maxL);
+    const numTiers = rules.length;
+    const tierBuckets = new Array(numTiers);
+    for (let t = 0; t < numTiers; t++) tierBuckets[t] = [];
+
+    const selected = [];
+    const used = new Uint8Array(nActive);
+    if (hasAnti) {{
+      for (let idx = 0; idx < nActive; idx++) {{
+        if (2.0 * dArr[idx] <= lamMin + 1e-6) continue;
+        if (nodalCtrl.hasTopBraggAntinode(`${{hArr[idx]}},${{kArr[idx]}},${{lArr[idx]}}`)) {{
+          used[idx] = 1;
+          selected.push(idx);
+        }}
+      }}
+    }}
+    for (let idx = 0; idx < nActive; idx++) {{
+      if (used[idx] || 2.0 * dArr[idx] <= lamMin + 1e-6) continue;
+      const t = classifyHklSublatticeTier(hArr[idx], kArr[idx], lArr[idx], rules);
+      tierBuckets[t].push(idx);
+    }}
+    for (let t = 0; t < numTiers && selected.length < maxCount; t++) {{
+      const b = tierBuckets[t];
+      const take = Math.min(b.length, maxCount - selected.length);
+      for (let m = 0; m < take; m++) selected.push(b[m]);
+    }}
+    return selected;
+  }}
+
+  // Direct Bravais-sublattice full-sphere sampler when N_sphere > MAX_DYNAMIC_LATTICE_POINTS (dCutEff < poolFloor):
+  // populates a clean reciprocal superlattice across the ENTIRE 1/d_min sphere plus an inner primitive ball near (0,0,0)!
+  function _sampleDirectReciprocalSphere(ub, dCutEff, lamMin, lamMax, maxCount) {{
+    if (!ub) return [];
+    const qMax = 1.0 / Math.max(dCutEff, 0.25);
+    const qMax2 = qMax * qMax;
+    const invUb = mat3Inv(ub);
+    if (!invUb) return [];
+    const vol = computeUnitCellVolumeAng3(DATA.unit_cell || DATA.cell, ub);
+    const mLat = getLatticeCenteringMult();
+    const nEst = (4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * Math.pow(Math.max(dCutEff, 0.25), 3));
+
+    const aLen = Math.max(1.0, Math.hypot(invUb[0][0], invUb[0][1], invUb[0][2]));
+    const bLen = Math.max(1.0, Math.hypot(invUb[1][0], invUb[1][1], invUb[1][2]));
+    const cLen = Math.max(1.0, Math.hypot(invUb[2][0], invUb[2][1], invUb[2][2]));
+    const b1x = ub[0][0], b1y = ub[1][0], b1z = ub[2][0];
+    const b2x = ub[0][1], b2y = ub[1][1], b2z = ub[2][1];
+    const b3x = ub[0][2], b3y = ub[1][2], b3z = ub[2][2];
+    const cStar2 = Math.max(1e-10, b3x * b3x + b3y * b3y + b3z * b3z);
+    const hLim = Math.min(2048, Math.ceil(aLen * qMax));
+    const kLim = Math.min(2048, Math.ceil(bLen * qMax));
+    const lLim = Math.min(4096, Math.ceil(cLen * qMax));
+    const rules = buildReciprocalSublatticeChain(ub, hLim, kLim, lLim);
+    // Choose finest Bravais sublattice rule whose full-sphere count fits ~78% of maxCount
+    let chosenRule = rules[0];
+    for (let t = rules.length - 1; t >= 0; t--) {{
+      if (nEst * rules[t].density <= maxCount * 0.80) {{
+        chosenRule = rules[t];
+        break;
+      }}
+    }}
+
+    const sgHelper = buildClientSpaceGroupHelper();
+    const hasAntiLookup = Boolean(
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      typeof nodalCtrl.hasTopBraggAntinode === "function" &&
+      nodalCtrl.hasPhases()
+    );
+
+    const arr = [];
+    const seen = new Set();
+    const pushHkl = (h, k, l) => {{
+      const gx = h * b1x + k * b2x + l * b3x;
+      const gy = h * b1y + k * b2y + l * b3y;
+      const gz = h * b1z + k * b2z + l * b3z;
+      const g2 = gx * gx + gy * gy + gz * gz;
+      if (g2 <= 1e-12 || g2 > qMax2 * 1.000002) return;
+      const gn = Math.sqrt(g2);
+      const dVal = 1.0 / gn;
+      if (2.0 * dVal <= lamMin + 1e-6) return;
+      if (sgHelper.isAbsent(h, k, l)) return;
+      const hkStr = `${{h}},${{k}},${{l}}`;
+      if (seen.has(hkStr)) return;
+      seen.add(hkStr);
+      const [ah, ak, al, asuFr, asuBij, orbCol] = sgHelper.toAsu(h, k, l);
+      const orbitId = `${{ah}},${{ak}},${{al}}`;
+      const lamUpper = Math.min(lamMax, 2.0 * dVal);
+      const repWl = 0.5 * (lamMin + Math.max(lamMin, lamUpper));
+      const pObj = {{
+        id: -(arr.length + 1),
+        hkl: [h, k, l],
+        _hklKey: hkStr,
+        _friedelKey: `${{-h}},${{-k}},${{-l}}`,
+        asu_hkl: [ah, ak, al],
+        asu_orbit_id: orbitId,
+        asu_friedel: Boolean(asuFr),
+        asu_bijvoet_parity: Number(asuBij),
+        orbit_color_idx: Number(orbCol),
+        harmonic_order: gcd3Int(Math.abs(h), Math.abs(k), Math.abs(l)),
+        d_spacing: Number(dVal.toFixed(4)),
+        wavelength: Number(repWl.toFixed(4)),
+        intensity: 1.0,
+        sigma: 1.0,
+        indexed: true,
+        peak_source: "predicted",
+        q_hat: [gx / gn, gy / gn, gz / gn],
+        shape_kind: "circle",
+      }};
+      arr.push(_decorateSyntheticRecipPeak(pObj, hkStr, orbitId));
+    }};
+
+    // Always retain top Bragg antinode reflections within limits first
+    if (hasAntiLookup && typeof nodalCtrl.getTopBraggAntinodeHkls === "function") {{
+      const aHkls = nodalCtrl.getTopBraggAntinodeHkls() || [];
+      for (let i = 0; i < aHkls.length; i++) {{
+        const ah = aHkls[i];
+        if (Array.isArray(ah) && ah.length === 3) {{
+          pushHkl(ah[0] | 0, ah[1] | 0, ah[2] | 0);
+        }}
+      }}
+    }}
+
+    const sweepSublatticeSphere = (rule, qBound, limitCount) => {{
+      const qB2 = qBound * qBound;
+      const sh = 1 << rule.eh, sk = 1 << rule.ek, sl = 1 << rule.el;
+      const hMaxS = Math.min(2048, Math.ceil(aLen * qBound));
+      const kMaxS = Math.min(2048, Math.ceil(bLen * qBound));
+      const hStart = -Math.floor(hMaxS / sh) * sh;
+      const kStart = -Math.floor(kMaxS / sk) * sk;
+      for (let h = hStart; h <= hMaxS; h += sh) {{
+        const hbx = h * b1x, hby = h * b1y, hbz = h * b1z;
+        for (let k = kStart; k <= kMaxS; k += sk) {{
+          const px = hbx + k * b2x;
+          const py = hby + k * b2y;
+          const pz = hbz + k * b2z;
+          const pDotB3 = px * b3x + py * b3y + pz * b3z;
+          const p2 = px * px + py * py + pz * pz;
+          const disc = pDotB3 * pDotB3 - cStar2 * (p2 - qB2);
+          if (disc < 0) continue;
+          const sq = Math.sqrt(disc);
+          let lLo = Math.max(-4096, Math.ceil((-pDotB3 - sq) / cStar2 - 1e-7));
+          const lHi = Math.min(4096, Math.floor((-pDotB3 + sq) / cStar2 + 1e-7));
+          if (sl > 1) {{
+            const rem = ((lLo % sl) + sl) % sl;
+            if (rem !== 0) lLo += (sl - rem);
+          }}
+          for (let l = lLo; l <= lHi; l += sl) {{
+            if (h === 0 && k === 0 && l === 0) continue;
+            if (rule.kind !== 0 && !testHklInSublatticeRule(h, k, l, rule)) continue;
+            pushHkl(h, k, l);
+            if (arr.length >= limitCount) return;
+          }}
+        }}
+      }}
+    }};
+
+    // 1. Exact Bravais superlattice across 100% of the accessible 1/d_min sphere!
+    sweepSublatticeSphere(chosenRule, qMax, maxCount);
+
+    // 2. Fill remaining budget with inner low-|g| primitive lattice ball so 2D Wulff also has all odd-index rays
+    const remBudget = maxCount - arr.length;
+    if (remBudget >= 400 && chosenRule.density < 0.999) {{
+      const dInner = Math.max(
+        dCutEff,
+        Math.cbrt((4.0 * Math.PI * Math.max(vol, 1.0)) / (3.0 * mLat * remBudget))
+      );
+      sweepSublatticeSphere(rules[rules.length - 1], 1.0 / dInner, maxCount);
+    }}
+
+    arr.sort((a, b) => b.d_spacing - a.d_spacing);
+    return arr;
+  }}
+
+  // Build full-sphere crystal lattice reflection pool during Virtual Goniometer planning so
+  // reflections outside the stationary Ewald horns visibly rotate into and through the horns!
+  function getPlanningCrystalPool() {{
+    const ub = getActiveUbMatrix();
+    if (!ub) return null;
+    const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
+    const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
+    if (lamMin >= lamMax - 1e-6) return [];
+    const dFloor = getDynamicDminFloor();
+    const dMinReq = Math.max(dFloor, Number(state.dMin) || dFloor);
+    const dMinEff = Math.max(dMinReq, 0.5 * lamMin + 1e-5);
+    const pool = ensureDynamicHklPool(dMinEff);
+    const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
+    const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}`;
+    const maxPoolSpots = 60000;
+    let baseSig = "";
+    if (!pool) {{
+      baseSig = `direct|${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{mtzSig}}`;
+      if (_planningPoolCacheSig !== baseSig) {{
+        _planningPoolCacheSig = baseSig;
+        _planningPoolCacheArr = _sampleDirectReciprocalSphere(ub, dMinEff, lamMin, lamMax, maxPoolSpots);
+        _planningMergedSig = "";
+      }}
+    }} else {{
+      const nActive = countPoolPrefixForDMin(pool, dMinEff);
+      if (nActive <= 0) return null;
+      baseSig = `${{ubSig}}|${{dMinEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}`;
+      if (_planningPoolCacheSig !== baseSig) {{
+        const arr = [];
+        const {{
+          hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
+          asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
+        }} = pool;
+        let selIndices = null;
+        if (nActive > maxPoolSpots) {{
+          selIndices = selectPoolIndicesBySublattice(pool, nActive, lamMin, maxPoolSpots, ub, true);
+        }}
+        const loopLen = selIndices ? selIndices.length : nActive;
+        for (let k = 0; k < loopLen; k++) {{
+          const idx = selIndices ? selIndices[k] : k;
+          const dVal = dArr[idx];
+          if (2.0 * dVal <= lamMin + 1e-6) continue;
+          const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
+          const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
+          const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
+          const qHat = [g0 / gn, g1 / gn, g2 / gn];
+          const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
+          const orbitId = `${{ah}},${{ak}},${{al}}`;
+          const hkStr = `${{h}},${{kk}},${{l}}`;
+          const pObj = {{
+            id: -(idx + 1),
+            hkl: [h, kk, l],
+            _hklKey: hkStr,
+            _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
+            asu_hkl: [ah, ak, al],
+            asu_orbit_id: orbitId,
+            asu_friedel: Boolean(asuFrArr[idx]),
+            asu_bijvoet_parity: Number(asuBijArr[idx]),
+            orbit_color_idx: Number(orbColArr[idx]),
+            harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
+            d_spacing: Number(dVal.toFixed(4)),
+            wavelength: 0.5 * (lamMin + Math.max(lamMin, Math.min(lamMax, 2.0 * dVal))),
+            intensity: 1.0,
+            sigma: 1.0,
+            indexed: true,
+            peak_source: "predicted",
+            q_hat: qHat,
+            shape_kind: "circle",
+            _inEwaldHorn: false,
+          }};
+          arr.push(_decorateSyntheticRecipPeak(pObj, hkStr, orbitId));
+        }}
+        _planningPoolCacheSig = baseSig;
+        _planningPoolCacheArr = arr;
+        _planningMergedSig = "";
+      }}
+    }}
+
+    const firstPkId = PEAKS.length > 0 && PEAKS[0] ? PEAKS[0].id : "";
+    const lastPkId = PEAKS.length > 0 && PEAKS[PEAKS.length - 1] ? PEAKS[PEAKS.length - 1].id : "";
+    const mergeSig = `${{baseSig}}|${{typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0}}|${{PEAKS.length}}|${{firstPkId}}|${{lastPkId}}|${{state.peakSource}}|${{state.showUncertainPeaks ? 1 : 0}}`;
+    if (_planningMergedSig === mergeSig && _planningMergedArr.length > 0) {{
+      return _planningMergedArr;
+    }}
+
+    // Overlay live in-horn PEAKS in-place at matching base-lattice indices so sublattice LOD order is rotation-invariant!
+    const inHornByHkl = new Map();
+    for (let i = 0; i < PEAKS.length; i++) {{
+      const p = PEAKS[i];
+      if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      const hk = p._hklKey || `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+      p._hklKey = hk;
+      p._friedelKey = p._friedelKey || `${{-p.hkl[0]}},${{-p.hkl[1]}},${{-p.hkl[2]}}`;
+      p._inEwaldHorn = true;
+      inHornByHkl.set(hk, p);
+    }}
+    const baseLen = _planningPoolCacheArr.length;
+    const merged = new Array(baseLen);
+    let matchedInHorn = 0;
+    for (let i = 0; i < baseLen; i++) {{
+      const gp = _planningPoolCacheArr[i];
+      const hk = gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
+      const hp = inHornByHkl.get(hk);
+      if (hp) {{
+        merged[i] = hp;
+        matchedInHorn++;
+      }} else {{
+        gp._inEwaldHorn = false;
+        merged[i] = gp;
+      }}
+    }}
+    if (matchedInHorn < inHornByHkl.size) {{
+      const baseSet = new Set();
+      for (let i = 0; i < baseLen; i++) {{
+        const gp = _planningPoolCacheArr[i];
+        baseSet.add(gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`);
+      }}
+      inHornByHkl.forEach((hp, hk) => {{
+        if (!baseSet.has(hk)) merged.push(hp);
+      }});
+    }}
+    merged._sameHklLayoutAs = merged.length === baseLen ? _planningPoolCacheArr : null;
+    _planningMergedSig = mergeSig;
+    _planningMergedArr = merged;
+    return merged;
+  }}
+
+  // Build orientation- and detector-independent reciprocal-space reflection pool ("All-Peaks"):
+  // includes all allowed reflections (h,k,l) != (0,0,0) with d >= d_min that can satisfy Bragg's law
+  // λ = 2 d sin(θ) ∈ (λ_min, λ_max) for some crystal orientation (i.e. 2 d > λ_min, λ_min < λ_max).
+  function getAllReciprocalPeaksPool() {{
+    const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
+    const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
+    if (lamMin >= lamMax - 1e-6) return [];
+
+    const dMinReq = Math.max(0.1, Number(state.dMin) || 0.8);
+    const dLamFloor = 0.5 * lamMin + 1e-5;
+    const dCutReq = Math.max(dMinReq, dLamFloor);
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+
+    const ub = getActiveUbMatrix();
+    if (!ub) {{
+      // Fallback when UB is unavailable (e.g. minimal payloads): deduplicate SAMPLE_PEAKS + PEAKS
+      const fbMap = new Map();
+      const ingestFb = (arr, isInHorn) => {{
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {{
+          const p = arr[i];
+          if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+          const dv = Number(p.d_spacing) || 0.0;
+          if (dv < dCutReq - 1e-5 || 2.0 * dv <= lamMin + 1e-6) continue;
+          const hk = `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+          if (!fbMap.has(hk) || isInHorn) {{
+            p._inEwaldHorn = planningActive ? Boolean(isInHorn) : undefined;
+            fbMap.set(hk, p);
+          }}
+        }}
+      }};
+      ingestFb(SAMPLE_PEAKS, false);
+      ingestFb(PEAKS.filter(isPeakVisible), true);
+      return Array.from(fbMap.values());
+    }}
+
+    const dFloor = getDynamicDminFloor();
+    const dCutEff = Math.max(dFloor, dCutReq);
+    const pool = ensureDynamicHklPool(dCutEff);
+    const ubSig = `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}},${{ub[0][2].toFixed(6)}}`;
+    const mtzSig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}|${{DATA.mtz_is_signed_i ? 1 : 0}}`;
+    const nodalSeq = (typeof nodalCtrl !== "undefined" && nodalCtrl && typeof nodalCtrl.getDataSeq === "function")
+      ? nodalCtrl.getDataSeq()
+      : 0;
+    const maxAllPeaks = 60000;
+
+    let baseSig = "";
+    if (!pool) {{
+      // Large unit cell / high-resolution sphere (> 2M lattice points): sample uniformly across the ENTIRE 1/dCutEff sphere!
+      baseSig = `direct|${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{mtzSig}}|${{nodalSeq}}`;
+      if (_allPeaksPoolCacheSig !== baseSig) {{
+        _allPeaksPoolCacheSig = baseSig;
+        _allPeaksPoolCacheArr = _sampleDirectReciprocalSphere(ub, dCutEff, lamMin, lamMax, maxAllPeaks);
+        _allPeaksMergedSig = "";
+      }}
+    }} else {{
+      const nActive = countPoolPrefixForDMin(pool, dCutEff);
+      if (nActive <= 0) return [];
+      baseSig = `${{ubSig}}|${{dCutEff.toFixed(4)}}|${{lamMin.toFixed(4)}}|${{lamMax.toFixed(4)}}|${{nActive}}|${{mtzSig}}|${{nodalSeq}}`;
+      if (_allPeaksPoolCacheSig !== baseSig) {{
+        const {{
+          hArr, kArr, lArr, gxArr, gyArr, gzArr, qnArr, dArr,
+          asuHArr, asuKArr, asuLArr, asuFrArr, asuBijArr, orbColArr, harmOrdArr,
+        }} = pool;
+
+        let selectedIndices;
+        if (nActive <= maxAllPeaks) {{
+          selectedIndices = [];
+          for (let idx = 0; idx < nActive; idx++) {{
+            if (2.0 * dArr[idx] > lamMin + 1e-6) selectedIndices.push(idx);
+          }}
+        }} else {{
+          selectedIndices = selectPoolIndicesBySublattice(pool, nActive, lamMin, maxAllPeaks, ub, true);
+        }}
+
+        const arr = [];
+        for (let m = 0; m < selectedIndices.length; m++) {{
+          const idx = selectedIndices[m];
+          const h = hArr[idx], kk = kArr[idx], l = lArr[idx];
+          const dVal = dArr[idx];
+          const g0 = gxArr[idx], g1 = gyArr[idx], g2 = gzArr[idx];
+          const gn = qnArr[idx] || Math.hypot(g0, g1, g2) || 1.0;
+          const qHat = [g0 / gn, g1 / gn, g2 / gn];
+          const ah = asuHArr[idx], ak = asuKArr[idx], al = asuLArr[idx];
+          const orbitId = `${{ah}},${{ak}},${{al}}`;
+          const hkStr = `${{h}},${{kk}},${{l}}`;
+          const lamUpper = Math.min(lamMax, 2.0 * dVal);
+          const repWl = 0.5 * (lamMin + Math.max(lamMin, lamUpper));
+          const pObj = {{
+            id: -(idx + 1),
+            hkl: [h, kk, l],
+            _hklKey: hkStr,
+            _friedelKey: `${{-h}},${{-kk}},${{-l}}`,
+            asu_hkl: [ah, ak, al],
+            asu_orbit_id: orbitId,
+            asu_friedel: Boolean(asuFrArr[idx]),
+            asu_bijvoet_parity: Number(asuBijArr[idx]),
+            orbit_color_idx: Number(orbColArr[idx]),
+            harmonic_order: harmOrdArr ? (harmOrdArr[idx] || 1) : 1,
+            d_spacing: Number(dVal.toFixed(4)),
+            wavelength: Number(repWl.toFixed(4)),
+            intensity: 1.0,
+            sigma: 1.0,
+            indexed: true,
+            peak_source: "predicted",
+            q_hat: qHat,
+            shape_kind: "circle",
+          }};
+          arr.push(_decorateSyntheticRecipPeak(pObj, hkStr, orbitId));
+        }}
+        _allPeaksPoolCacheSig = baseSig;
+        _allPeaksPoolCacheArr = arr;
+        _allPeaksMergedSig = "";
+      }}
+    }}
+
+    const firstPkId = PEAKS.length > 0 && PEAKS[0] ? PEAKS[0].id : "";
+    const lastPkId = PEAKS.length > 0 && PEAKS[PEAKS.length - 1] ? PEAKS[PEAKS.length - 1].id : "";
+    const mergeSig = `${{baseSig}}|${{planningActive ? 1 : 0}}|${{typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0}}|${{PEAKS.length}}|${{firstPkId}}|${{lastPkId}}|${{state.peakSource}}|${{state.showUncertainPeaks ? 1 : 0}}`;
+    if (_allPeaksMergedSig === mergeSig && _allPeaksMergedArr.length > 0) {{
+      return _allPeaksMergedArr;
+    }}
+
+    const inHornByHkl = new Map();
+    for (let i = 0; i < PEAKS.length; i++) {{
+      const p = PEAKS[i];
+      if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      const hk = p._hklKey || `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+      p._hklKey = hk;
+      p._friedelKey = p._friedelKey || `${{-p.hkl[0]}},${{-p.hkl[1]}},${{-p.hkl[2]}}`;
+      p._inEwaldHorn = planningActive ? true : undefined;
+      inHornByHkl.set(hk, p);
+    }}
+    const baseLen = _allPeaksPoolCacheArr.length;
+    const merged = new Array(baseLen);
+    let matchedInHorn = 0;
+    for (let i = 0; i < baseLen; i++) {{
+      const gp = _allPeaksPoolCacheArr[i];
+      const hk = gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`;
+      const hp = inHornByHkl.get(hk);
+      if (hp) {{
+        merged[i] = hp;
+        matchedInHorn++;
+      }} else {{
+        gp._inEwaldHorn = planningActive ? false : undefined;
+        merged[i] = gp;
+      }}
+    }}
+    if (matchedInHorn < inHornByHkl.size) {{
+      const baseSet = new Set();
+      for (let i = 0; i < baseLen; i++) {{
+        const gp = _allPeaksPoolCacheArr[i];
+        baseSet.add(gp._hklKey || `${{gp.hkl[0]}},${{gp.hkl[1]}},${{gp.hkl[2]}}`);
+      }}
+      inHornByHkl.forEach((hp, hk) => {{
+        if (!baseSet.has(hk)) merged.push(hp);
+      }});
+    }}
+    merged._sameHklLayoutAs = merged.length === baseLen ? _allPeaksPoolCacheArr : null;
+    _allPeaksMergedSig = mergeSig;
+    _allPeaksMergedArr = merged;
+    return merged;
+  }}
+
+  // Dynamically raycast ZOLZ (n = 0) zone conics onto stationary detector banks when R_virt != R_frame
+  function getDynamicZolzSegmentsForZone(zone, isSph) {{
+    const ub = getActiveUbMatrix();
+    const invUb = ub ? mat3Inv(ub) : null;
+    if (!invUb || !zone || !Array.isArray(zone.uvw) || zone.uvw.length !== 3) return [];
+    const Rg = getActiveGoniometerR();
+    const ki = getActiveIncidentBeam();
+    const sLab = getActiveSampleOffsetLab();
+    const wlMax = Math.max(0.05, Number(state.lamMax) || 4.5);
+    const dMin = Math.max(0.1, Number(state.dMin) || 0.8);
+    const sig = [
+      Rg[0][0].toFixed(5), Rg[0][1].toFixed(5), Rg[0][2].toFixed(5),
+      Rg[1][0].toFixed(5), Rg[1][1].toFixed(5), Rg[1][2].toFixed(5),
+      wlMax.toFixed(4), dMin.toFixed(4), PANELS.length,
+    ].join("|");
+    if (_dynZolzCacheSig !== sig) {{
+      _dynZolzCacheSig = sig;
+      _dynZolzCacheMap = new Map();
+    }}
+    const zKey = `${{zone.zone_id}}|${{isSph ? 1 : 0}}`;
+    if (_dynZolzCacheMap.has(zKey)) return _dynZolzCacheMap.get(zKey);
+
+    const u = zone.uvw[0], v = zone.uvw[1], w = zone.uvw[2];
+    const tc = [
+      invUb[0][0] * u + invUb[1][0] * v + invUb[2][0] * w,
+      invUb[0][1] * u + invUb[1][1] * v + invUb[2][1] * w,
+      invUb[0][2] * u + invUb[1][2] * v + invUb[2][2] * w,
+    ];
+    if (vecNorm(tc) < 1e-6) return [];
+    const tLab = vecUnit(mat3Vec(Rg, tc));
+    const cVal = vecDot(ki, tLab);
+    if (Math.abs(cVal) >= 0.9996) return [];
+    const sVal = Math.sqrt(Math.max(0.0, 1.0 - cVal * cVal));
+    const ref = Math.abs(tLab[0]) < 0.9 ? [1.0, 0.0, 0.0] : [0.0, 1.0, 0.0];
+    const e1 = vecUnit(vecCross(tLab, ref));
+    const e2 = vecUnit(vecCross(tLab, e1));
+    const cos2ThetaMin = 1.0 - (wlMax * wlMax) / (2.0 * dMin * dMin);
+
+    const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
+    const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
+    const rFallback = estimateDetectorRadiusM(fullPanels);
+    const hasPanels = Array.isArray(PANELS) && PANELS.length > 0;
+    const cylSegs = [], sphSegs = [];
+    let curCyl = [], curSph = [];
+    let prevBid = null, prevAz = null;
+    const flushSeg = () => {{
+      if (curCyl.length >= 2) {{
+        cylSegs.push(curCyl);
+        sphSegs.push(curSph);
+      }}
+      curCyl = []; curSph = []; prevBid = null; prevAz = null;
+    }};
+    const nSamples = 240;
+    for (let step = 0; step <= nSamples; step++) {{
+      const ang = (step / nSamples) * Math.PI * 2.0;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const kfx = cVal * tLab[0] + sVal * (ca * e1[0] + sa * e2[0]);
+      const kfy = cVal * tLab[1] + sVal * (ca * e1[1] + sa * e2[1]);
+      const kfz = cVal * tLab[2] + sVal * (ca * e1[2] + sa * e2[2]);
+      const cos2Theta = kfx * ki[0] + kfy * ki[1] + kfz * ki[2];
+      if (cos2Theta > 0.9995 || cos2Theta < cos2ThetaMin) {{
+        flushSeg();
+        continue;
+      }}
+      let azDeg = 0.0, yM = 0.0, elDeg = 0.0, bid = 0;
+      if (fullPanels.length > 0) {{
+        const hit = raycastSingleDirToFullPanels(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels);
+        if (!hit) {{ flushSeg(); continue; }}
+        [azDeg, yM, elDeg] = labToCyl(hit.pt);
+        bid = hit.bid;
+      }} else {{
+        const horiz = Math.hypot(kfx, kfz);
+        if (horiz < 0.08) {{ flushSeg(); continue; }}
+        const tCyl = rFallback / horiz;
+        [azDeg, yM, elDeg] = labToCyl([sx0 + tCyl * kfx, sy0 + tCyl * kfy, sz0 + tCyl * kfz]);
+        if (hasPanels) {{
+          let matchBank = null;
+          for (let pi = 0; pi < PANELS.length; pi++) {{
+            const p = PANELS[pi];
+            if (azDeg >= p.az_min && azDeg <= p.az_max && yM >= p.y_min && yM <= p.y_max) {{
+              matchBank = p.id || (pi + 1);
+              break;
+            }}
+          }}
+          if (matchBank === null) {{ flushSeg(); continue; }}
+          bid = matchBank;
+        }}
+      }}
+      if (prevBid !== null && (bid !== prevBid || Math.abs(azDeg - prevAz) > 90.0)) flushSeg();
+      curCyl.push([azDeg, yM]);
+      curSph.push([azDeg, elDeg]);
+      prevBid = bid;
+      prevAz = azDeg;
+    }}
+    flushSeg();
+    _dynZolzCacheMap.set(`${{zone.zone_id}}|0`, cylSegs);
+    _dynZolzCacheMap.set(`${{zone.zone_id}}|1`, sphSegs);
+    return isSph ? sphSegs : cylSegs;
+  }}
+
   function repredictPeaksDynamic(opts = null) {{
     if (!canRepredictDynamic()) return false;
     const dFloor = getDynamicDminFloor();
@@ -14126,7 +17961,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     PREDICTED_PEAKS = framePeaks;
 
     // Refresh zone peak counts and live per-zone RMS for whichever peak source is active
-    const zoneStatsPeaks = state.peakSource === "integrated"
+    const virtGonioActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    const isVirtDrag = Boolean(opts && opts.virtualGonioDrag);
+    const zoneStatsPeaks = (state.peakSource === "integrated" && !virtGonioActive)
       ? INTEGRATED_PEAKS.filter(isPeakVisible)
       : framePeaks;
     refreshZonesAngularStatsJS(zoneStatsPeaks);
@@ -14146,9 +17983,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       PREDICTED_SAMPLE_PEAKS.length > 0 &&
       PREDICTED_SAMPLE_PEAKS !== PREDICTED_PEAKS
     ) ? PREDICTED_SAMPLE_PEAKS : null;
-    if (nRuns <= 1 || (pool && nActive * nRuns <= 600000 && (state.wulffScope === "all_runs" || state.peakSource === "predicted"))) {{
+    if (isVirtDrag) {{
+      if (!prevMultiRunSample) PREDICTED_SAMPLE_PEAKS = framePeaks;
+    }} else if (nRuns <= 1 || (pool && nActive * nRuns <= 600000 && (state.wulffScope === "all_runs" || state.peakSource === "predicted" || virtGonioActive))) {{
       repredictMultiRunSamplePeaks(pool, nActive, wlMin, wlMax, dMinEff, activeRunIdx, framePeaks);
-    }} else if (state.peakSource === "integrated" || state.wulffScope !== "all_runs") {{
+    }} else if ((state.peakSource === "integrated" && !virtGonioActive) || state.wulffScope !== "all_runs") {{
       // Defer multi-run predicted raycast while viewing Integrated peaks or 1-Frame scope;
       // flush on demand as soon as the user switches to Predicted + All-Runs.
       if (!prevMultiRunSample) PREDICTED_SAMPLE_PEAKS = framePeaks;
@@ -14178,9 +18017,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _dynPredEpoch++;
     // Never auto-switch peakSource when changing d_min or wavelength:
     // - In Integrated ("integrated") mode, filter existing integrated peaks (1-Frame and All-Runs)
-    //   via isPeakVisible without inventing unintegrated peaks.
-    // - In Predicted ("predicted") mode, update PEAKS and SAMPLE_PEAKS across runs.
-    if (state.peakSource === "predicted") {{
+    //   via isPeakVisible without inventing unintegrated peaks — EXCEPT while Virtual Goniometer
+    //   planning is active (unlocked or offset from R_frame), where virtual predicted reflections
+    //   must be displayed on the virtual detector!
+    if (state.peakSource === "predicted" || virtGonioActive) {{
       if (
         opts && opts.userAdjusted &&
         (
@@ -14194,7 +18034,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           state.wulffColorMode === "scale"
         )
       ) {{
-        state.wulffColorMode = hasMtzIsigi() ? "mtz_isigi" : "wavelength";
+        state.wulffColorMode = hasIpredIsigi()
+          ? "ipred_isigi"
+          : (hasMtzFcalcSq() ? "mtz_fcalc" : (hasFobsSq() ? "fobs" : "wavelength"));
       }}
       PEAKS.length = 0;
       for (let i = 0; i < PREDICTED_PEAKS.length; i++) PEAKS.push(PREDICTED_PEAKS[i]);
@@ -14400,10 +18242,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   const isMergedInit = String(DATA.artifact_kind || "").toLowerCase() === "merged_careless" &&
     Array.isArray(PEAKS) &&
     PEAKS.some(p => p && typeof p.careless_residual === "number" && Number.isFinite(p.careless_residual));
-  const hasInitMtz = Array.isArray(PEAKS) && PEAKS.some(p => p && typeof p.mtz_isigi === "number" && Number.isFinite(p.mtz_isigi));
-  const initColorMode = (DATA.default_color_mode === "mtz_isigi" && hasInitMtz)
-    ? "mtz_isigi"
-    : (isMergedInit ? "residual" : "wavelength");
+  const hasInitExternalMtz = Boolean(
+    (DATA.mtz_is_external || (DATA.mtz_overlay_name && DATA.mtz_overlay_name !== "merged.mtz") || DATA.mtz_scale_basis) &&
+    Array.isArray(PEAKS) &&
+    PEAKS.some(p => p && (
+      (typeof p.mtz_i_norm === "number" && Number.isFinite(p.mtz_i_norm)) ||
+      (typeof p.mtz_f === "number" && Number.isFinite(p.mtz_f)) ||
+      (typeof p.mtz_i === "number" && Number.isFinite(p.mtz_i))
+    ))
+  );
+  const initColorMode = (DATA.default_color_mode === "mtz_fcalc" && hasInitExternalMtz)
+    ? "mtz_fcalc"
+    : ((DATA.default_color_mode === "ipred_isigi" && isMergedInit && hasInitExternalMtz)
+      ? "ipred_isigi"
+      : (isMergedInit ? "residual" : "wavelength"));
   const initBlindInfo = (DATA.blind_info && typeof DATA.blind_info === "object")
     ? DATA.blind_info
     : {{}};
@@ -14428,15 +18280,27 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     detAlpha: 0.85,
     showStereo: isMergedInit,
     wulffExpanded: isMergedInit,
-    wulffScope: isMergedInit ? "all_runs" : "single_frame", // "single_frame" (1-Frame) | "all_runs" (All-Runs)
+    wulffScope: isMergedInit ? "all_runs" : "single_frame", // "single_frame" (1-Frame) | "all_runs" (All-Runs) | "all_peaks" (All-Peaks)
     showWulffFriedel: true,       // plot antipodal Friedel mates (-h,-k,-l) on Wulff sphere with distinct link color
     wulffFrame: "sample",         // always project in Sample frame (coupled via goniometer R)
     wulffCoupled: true,           // 360° periodic detector pan <-> Wulff yaw always coupled
-    wulffColorMode: initColorMode, // "wavelength" | "orbit" | "isigi" | "mtz_isigi" | "residual" | "scale"
-    colorCrossover: 0.38,         // 0.05 (boost all/weak peaks) .. 0.38 (default log crossover) .. 0.95 (strong peaks only)
+    wulffColorMode: initColorMode, // "wavelength" | "orbit" | "isigi" | "fobs" | "mtz_fcalc" | "mtz_delta_i" | "ipred_isigi" | "residual" | "scale"
+    colorPercentile: 0.50,        // 0.00 (0th percentile) .. 0.50 (50th percentile / median) .. 1.00 (100th percentile)
+    colorCrossover: 0.38,         // 0.06 .. 0.38 (default) .. 0.94 for non-percentile modes (wavelength / scale / orbit)
     wulffYawDeg: 0.0,
     wulffPitchDeg: 0.0,
     wulffZoom: 1.0,
+    recip3dZoom: 1.0,
+    goniometerLocked: true,        // True when all goniometer axes are locked; false when >= 1 axis is unlocked
+    gonioAxisLocks: null,          // Per-DOF boolean lock state (all true = locked by default)
+    gonioAnglesDeg: null,          // Active virtual goniometer motor angles [deg] per kinematic stage
+    stereoViewMode: "wulff",       // "wulff" | "recip3d"
+    showBraggPeaks: true,          // Bragg peaks visibility (when false, only Antinode-highlighted peaks are shown)
+    showAntinodes: false,          // Highlight top-percentile discrete Bragg antinode peaks (+Re yellow, -Re purple)
+    antinodePercentile: 0.9995,    // 0.00 .. 1.00 global top-percentile cutoff τ(p) (default 99.95% inside 0.999–1.0)
+    heterodyneMode: (DATA && DATA.nodal_data && DATA.nodal_data.heterodyne_mode)
+      ? String(DATA.nodal_data.heterodyne_mode)
+      : "product",                 // "product" [F0*F] | "delta" [F0*(F-F0)] | "diff" [F-F0] | "single" [F]
     histMetric: "cc_half",        // "cc_half" | "completeness" | "isigi"
     hoveredHistBin: null,         // 0..nBins-1 when hovering #canvas-hist resolution bar
     lamMin: Number(wlRange[0]),
@@ -14477,6 +18341,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }};
 
   const DEFAULT_COLOR_CROSSOVER = 0.38;
+  const DEFAULT_COLOR_PERCENTILE = 0.50;
   const ORBIT_PALETTE = [
     "#ff38b4", "#00e5ff", "#fbbf24", "#10b981", "#a855f7", "#f97316",
     "#38bdf8", "#84cc16", "#f43f5e", "#14b8a6", "#eab308", "#6366f1"
@@ -15129,15 +18994,459 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   const wlKnobMax = document.getElementById("wl-knob-max");
   const MIN_WL_SPAN = 0.05;
 
+  const _lambdaSnrCarpetCache = {{ sig: "", bins: [], hasSnr: false, domLo: 0, domHi: 0, peakSignal: 0 }};
+
+  function _getIntegratedCarpetPeakPool() {{
+    const samp = (typeof INTEGRATED_SAMPLE_PEAKS !== "undefined" && Array.isArray(INTEGRATED_SAMPLE_PEAKS))
+      ? INTEGRATED_SAMPLE_PEAKS
+      : [];
+    const frm = (typeof INTEGRATED_PEAKS !== "undefined" && Array.isArray(INTEGRATED_PEAKS))
+      ? INTEGRATED_PEAKS
+      : [];
+    if (samp.length > 0 && frm.length >= 20 && typeof peakUnscaledIsigi === "function") {{
+      // `INTEGRATED_SAMPLE_PEAKS` (`all_runs_data`) is pre-filtered to I/σ >= 2.5 for Wulff payload compactness;
+      // if no backend `wavelength_bandpass_profile` is present, prefer unfiltered `INTEGRATED_PEAKS` when available.
+      let sampHasSub2 = false;
+      for (let i = 0; i < Math.min(samp.length, 200); i++) {{
+        const v = peakUnscaledIsigi(samp[i]);
+        if (Number.isFinite(v) && v < 2.0) {{ sampHasSub2 = true; break; }}
+      }}
+      if (!sampHasSub2) {{
+        let frmHasSub2 = false;
+        for (let i = 0; i < Math.min(frm.length, 200); i++) {{
+          const v = peakUnscaledIsigi(frm[i]);
+          if (Number.isFinite(v) && v < 2.0) {{ frmHasSub2 = true; break; }}
+        }}
+        if (frmHasSub2) return frm;
+      }}
+    }}
+    if (samp.length > 0) return samp;
+    if (frm.length > 0) return frm;
+    return [];
+  }}
+
   function getWavelengthSliderBounds() {{
     const defWl = getDefaultWavelengthForInstrument(DATA.instrument);
     const baseLo = Number(_payloadBaseParams.lamMin) || defWl[0] || 2.0;
     const baseHi = Number(_payloadBaseParams.lamMax) || defWl[1] || 4.5;
     const curLo = (Number.isFinite(state.lamMin) && state.lamMin > 0) ? state.lamMin : baseLo;
     const curHi = (Number.isFinite(state.lamMax) && state.lamMax > curLo) ? state.lamMax : Math.max(curLo + MIN_WL_SPAN, baseHi);
-    const domMin = Math.min(0.20, Math.max(0.05, Math.floor(Math.min(defWl[0] || 0.20, baseLo, curLo) * 20) / 20));
-    const domMax = Math.max(6.0, Math.ceil(Math.max((defWl[1] || 4.5) * 1.35, baseHi * 1.15, curHi) * 2) / 2);
+    let minPool = curLo;
+    let maxPool = curHi;
+    const prof = (typeof DATA !== "undefined" && DATA && DATA.wavelength_bandpass_profile && typeof DATA.wavelength_bandpass_profile === "object")
+      ? DATA.wavelength_bandpass_profile
+      : null;
+    if (prof && Array.isArray(prof.n) && prof.n.length > 0 && Number.isFinite(Number(prof.bin_lo)) && Number.isFinite(Number(prof.bin_step))) {{
+      const pLo = Number(prof.bin_lo);
+      const pHi = pLo + prof.n.length * Number(prof.bin_step);
+      if (pLo > 0.05 && pLo < minPool) minPool = pLo;
+      if (pHi > maxPool) maxPool = pHi;
+    }} else {{
+      const pool = typeof _getIntegratedCarpetPeakPool === "function" ? _getIntegratedCarpetPeakPool() : [];
+      for (let i = 0; i < pool.length; i++) {{
+        const wl = pool[i] && pool[i].wavelength;
+        if (typeof wl === "number" && Number.isFinite(wl) && wl > 0.05) {{
+          if (wl < minPool) minPool = wl;
+          if (wl > maxPool) maxPool = wl;
+        }}
+      }}
+    }}
+    const domMin = Math.min(0.20, Math.max(0.05, Math.floor(Math.min(defWl[0] || 0.20, baseLo, curLo, minPool) * 20) / 20));
+    const domMax = Math.max(6.0, Math.ceil(Math.max((defWl[1] || 4.5) * 1.35, baseHi * 1.15, curHi, maxPool) * 2) / 2);
     return [domMin, domMax];
+  }}
+
+  function _linearQuantileSorted(sortedArr, q) {{
+    const n = sortedArr.length;
+    if (n === 0) return NaN;
+    if (n === 1) return sortedArr[0];
+    const pos = Math.max(0.0, Math.min(1.0, q)) * (n - 1);
+    const loIdx = Math.floor(pos);
+    const frac = pos - loIdx;
+    return sortedArr[loIdx] + frac * (sortedArr[Math.min(n - 1, loIdx + 1)] - sortedArr[loIdx]);
+  }}
+
+  function _hklGcdOrder(p) {{
+    if (p && typeof p.harmonic_order === "number" && p.harmonic_order >= 1) return p.harmonic_order;
+    if (!p || !Array.isArray(p.hkl) || p.hkl.length < 3) return 1;
+    const gcd2 = (a, b) => {{
+      let x = Math.abs(Math.trunc(a));
+      let y = Math.abs(Math.trunc(b));
+      while (y !== 0) {{ const t = x % y; x = y; y = t; }}
+      return x;
+    }};
+    const g = gcd2(gcd2(p.hkl[0], p.hkl[1]), p.hkl[2]);
+    return g >= 1 ? g : 1;
+  }}
+
+  function computeLambdaSnrCarpetBins(domLo, domHi, nBins = 64) {{
+    const prof = (typeof DATA !== "undefined" && DATA && DATA.wavelength_bandpass_profile && typeof DATA.wavelength_bandpass_profile === "object")
+      ? DATA.wavelength_bandpass_profile
+      : null;
+    const hasProf = Boolean(
+      prof &&
+      Array.isArray(prof.n) &&
+      Array.isArray(prof.q90) &&
+      Array.isArray(prof.f_strong) &&
+      prof.n.length > 0 &&
+      Number.isFinite(Number(prof.bin_lo)) &&
+      Number.isFinite(Number(prof.bin_step)) &&
+      Number(prof.bin_step) > 0
+    );
+    const pool = hasProf ? [] : _getIntegratedCarpetPeakPool();
+    const epoch = typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0;
+    const profSig = hasProf ? `prof:${{prof.bin_lo}}:${{prof.bin_step}}:${{prof.n.length}}:${{prof.n[0]}}:${{prof.n[prof.n.length - 1]}}` : `pool:${{pool.length}}`;
+    const sig = `${{epoch}}|${{profSig}}|${{domLo.toFixed(3)}}|${{domHi.toFixed(3)}}|${{nBins}}`;
+    if (_lambdaSnrCarpetCache.sig === sig) {{
+      return _lambdaSnrCarpetCache;
+    }}
+
+    const span = Math.max(MIN_WL_SPAN, domHi - domLo);
+    const binW = span / nBins;
+    let bins = [];
+    let totalObs = 0;
+
+    if (hasProf) {{
+      const pLo0 = Number(prof.bin_lo);
+      const pStep = Number(prof.bin_step);
+      const pLen = prof.n.length;
+      // 3-bin running median at physical 0.05 Å resolution rejects isolated single-bin
+      // cosmic-ray / sparse-bin spikes before resampling onto arbitrary canvas pixel widths.
+      const med3Prof = (srcArr) => {{
+        const out = new Array(pLen).fill(NaN);
+        for (let j = 0; j < pLen; j++) {{
+          if ((Number(prof.n[j]) || 0) <= 0 || !Number.isFinite(Number(srcArr[j]))) continue;
+          const c = Number(srcArr[j]);
+          const p = (j > 0 && (Number(prof.n[j - 1]) || 0) > 0 && Number.isFinite(Number(srcArr[j - 1]))) ? Number(srcArr[j - 1]) : 0.0;
+          const nx = (j < pLen - 1 && (Number(prof.n[j + 1]) || 0) > 0 && Number.isFinite(Number(srcArr[j + 1]))) ? Number(srcArr[j + 1]) : 0.0;
+          out[j] = Math.max(Math.min(p, c), Math.min(Math.max(p, c), nx));
+        }}
+        return out;
+      }};
+      const pQ90Med = med3Prof(prof.q90);
+      const pFStrongMed = med3Prof(prof.f_strong);
+      for (let bIdx = 0; bIdx < nBins; bIdx++) {{
+        const bLo = domLo + bIdx * binW;
+        const bHi = bLo + binW;
+        const lamMid = 0.5 * (bLo + bHi);
+        const j0 = Math.max(0, Math.floor((bLo - pLo0) / pStep));
+        const j1 = Math.min(pLen - 1, Math.ceil((bHi - pLo0) / pStep) - 1);
+        let wCount = 0.0;
+        let wSum = 0.0;
+        let q50Acc = 0.0;
+        let q75Acc = 0.0;
+        let q90Acc = 0.0;
+        let fStrongAcc = 0.0;
+        for (let j = j0; j <= j1; j++) {{
+          const nj = Number(prof.n[j]) || 0;
+          if (nj <= 0) continue;
+          const segLo = pLo0 + j * pStep;
+          const segHi = segLo + pStep;
+          const ov = Math.max(0.0, Math.min(bHi, segHi) - Math.max(bLo, segLo));
+          if (ov <= 0.0) continue;
+          const fracOv = ov / pStep;
+          const wt = nj * fracOv;
+          wCount += wt;
+          const q90j = pQ90Med[j];
+          if (Number.isFinite(q90j)) {{
+            wSum += wt;
+            q50Acc += wt * (Number.isFinite(Number(prof.q50 && prof.q50[j])) ? Number(prof.q50[j]) : 0.0);
+            q75Acc += wt * (Number.isFinite(Number(prof.q75 && prof.q75[j])) ? Number(prof.q75[j]) : q90j);
+            q90Acc += wt * q90j;
+            fStrongAcc += wt * (Number.isFinite(pFStrongMed[j]) ? pFStrongMed[j] : 0.0);
+          }}
+        }}
+        const nEff = Math.round(wCount);
+        totalObs += nEff;
+        if (nEff <= 0 || wSum <= 0.0) {{
+          bins.push({{ lamMid, n: 0, obsFrac: 0.0, sig: 0.0, medSnr: NaN, q75Snr: NaN, q90Snr: NaN }});
+        }} else {{
+          bins.push({{
+            lamMid,
+            n: nEff,
+            obsFrac: fStrongAcc / wSum,
+            sig: 0.0,
+            medSnr: q50Acc / wSum,
+            q75Snr: q75Acc / wSum,
+            q90Snr: q90Acc / wSum,
+          }});
+        }}
+      }}
+    }} else {{
+      // Fallback: compute Winsorized per-bin quantiles from unscaled measured integrated I/σ
+      // (never `mtz_isigi`, and excluding higher harmonic multiples gcd(|h|,|k|,|l|) > 1 when >= 20 fundamentals exist).
+      const candAll = [];
+      const candFund = [];
+      for (let i = 0; i < pool.length; i++) {{
+        const p = pool[i];
+        if (!p || typeof p.wavelength !== "number" || !Number.isFinite(p.wavelength)) continue;
+        if (p.wavelength < domLo || p.wavelength > domHi) continue;
+        const snr = typeof peakUnscaledIsigi === "function"
+          ? peakUnscaledIsigi(p)
+          : ((typeof p.unscaled_isigi === "number" && Number.isFinite(p.unscaled_isigi))
+            ? p.unscaled_isigi
+            : ((typeof p.intensity === "number" && typeof p.sigma === "number" && p.sigma > 0) ? (p.intensity / p.sigma) : NaN));
+        if (!Number.isFinite(snr)) continue;
+        const entry = {{ wl: p.wavelength, snr }};
+        candAll.push(entry);
+        if (_hklGcdOrder(p) <= 1) candFund.push(entry);
+      }}
+      const chosen = candFund.length >= 20 ? candFund : candAll;
+      totalObs = chosen.length;
+      const allSnrSorted = chosen.map((e) => e.snr).sort((a, b) => a - b);
+      const qCap = Math.max(4.0, Number.isFinite(_linearQuantileSorted(allSnrSorted, 0.985)) ? _linearQuantileSorted(allSnrSorted, 0.985) : 4.0);
+
+      const rawLists = Array.from({{ length: nBins }}, () => []);
+      const rawStrong = new Array(nBins).fill(0);
+      for (let i = 0; i < chosen.length; i++) {{
+        const e = chosen[i];
+        const idx = Math.max(0, Math.min(nBins - 1, Math.floor(((e.wl - domLo) / span) * nBins)));
+        rawLists[idx].push(Math.min(e.snr, qCap));
+        if (e.snr >= 4.0) rawStrong[idx]++;
+      }}
+      bins = rawLists.map((arr, bIdx) => {{
+        arr.sort((a, b) => a - b);
+        const n = arr.length;
+        const lamMid = domLo + ((bIdx + 0.5) / nBins) * span;
+        if (n === 0) {{
+          return {{ lamMid, n: 0, obsFrac: 0.0, sig: 0.0, medSnr: NaN, q75Snr: NaN, q90Snr: NaN }};
+        }}
+        return {{
+          lamMid,
+          n,
+          obsFrac: rawStrong[bIdx] / n,
+          sig: 0.0,
+          medSnr: _linearQuantileSorted(arr, 0.50),
+          q75Snr: _linearQuantileSorted(arr, 0.75),
+          q90Snr: _linearQuantileSorted(arr, 0.90),
+        }};
+      }});
+    }}
+
+    // Quantile noise-floor subtraction across populated bins + Bayesian count shrinkage:
+    // Off-band noise/harmonic leakage has q90(I/σ) <= ~2.0 and P(I/σ >= 4) <= ~1.8%.
+    let popBins = bins.filter((b) => b.n >= 4 && Number.isFinite(b.q90Snr));
+    if (popBins.length < 6) {{
+      popBins = bins.filter((b) => b.n >= 2 && Number.isFinite(b.q90Snr));
+    }}
+    const popCountsSorted = popBins.map((b) => b.n).sort((a, b) => a - b);
+    const medPopCount = popCountsSorted.length > 0 ? _linearQuantileSorted(popCountsSorted, 0.50) : 4.0;
+    const kShrink = Math.min(4.0, Math.max(1.0, 0.15 * medPopCount));
+
+    let q90Floor = 1.85;
+    let fStrongFloor = 0.010;
+    if (popBins.length >= 8) {{
+      const q90Sorted = popBins.map((b) => b.q90Snr).sort((a, b) => a - b);
+      const fSorted = popBins.map((b) => b.obsFrac).sort((a, b) => a - b);
+      q90Floor = Math.min(2.05, Math.max(1.35, _linearQuantileSorted(q90Sorted, 0.12)));
+      fStrongFloor = Math.min(0.018, Math.max(0.002, _linearQuantileSorted(fSorted, 0.12)));
+    }}
+
+    const rawExcQ = new Array(bins.length).fill(0.0);
+    const rawExcF = new Array(bins.length).fill(0.0);
+    for (let i = 0; i < bins.length; i++) {{
+      const b = bins[i];
+      if (b.n <= 0 || !Number.isFinite(b.q90Snr)) continue;
+      const shrink = b.n / (b.n + kShrink);
+      rawExcQ[i] = Math.max(0.0, b.q90Snr - q90Floor) * shrink;
+      rawExcF[i] = Math.max(0.0, b.obsFrac - fStrongFloor) * shrink;
+    }}
+
+    const smoothPopulated = (arr) => {{
+      // 3-bin running median rejects isolated single-bin cosmic-ray / sparse-bin spikes
+      // while preserving genuine multi-bin physical bandpasses (>= 0.15 Å).
+      const med = new Array(arr.length).fill(0.0);
+      for (let i = 0; i < arr.length; i++) {{
+        if (bins[i].n <= 0) continue;
+        const p = (i > 0 && bins[i - 1].n > 0) ? arr[i - 1] : 0.0;
+        const c = arr[i];
+        const nx = (i < arr.length - 1 && bins[i + 1].n > 0) ? arr[i + 1] : 0.0;
+        med[i] = Math.max(Math.min(p, c), Math.min(Math.max(p, c), nx));
+      }}
+      const out = new Array(arr.length).fill(0.0);
+      for (let i = 0; i < arr.length; i++) {{
+        if (bins[i].n <= 0) continue;
+        const p = (i > 0 && bins[i - 1].n > 0) ? med[i - 1] : med[i];
+        const nx = (i < arr.length - 1 && bins[i + 1].n > 0) ? med[i + 1] : med[i];
+        out[i] = 0.25 * p + 0.50 * med[i] + 0.25 * nx;
+      }}
+      return out;
+    }};
+
+    const smQ = smoothPopulated(rawExcQ);
+    const smF = smoothPopulated(rawExcF);
+    const maxQ = smQ.reduce((m, v) => (v > m ? v : m), 0.0);
+    const maxF = smF.reduce((m, v) => (v > m ? v : m), 0.0);
+    const hasRealSignal = totalObs >= 6 && (maxQ > 0.20 || maxF > 0.012);
+
+    let maxCombined = 0.0;
+    const combined = new Array(bins.length).fill(0.0);
+    if (hasRealSignal) {{
+      for (let i = 0; i < bins.length; i++) {{
+        if (bins[i].n <= 0) continue;
+        const nq = maxQ > 0.20 ? (smQ[i] / maxQ) : 0.0;
+        const nf = maxF > 0.012 ? (smF[i] / maxF) : 0.0;
+        combined[i] = 0.55 * nq + 0.45 * nf;
+        if (combined[i] > maxCombined) maxCombined = combined[i];
+      }}
+    }}
+    for (let i = 0; i < bins.length; i++) {{
+      if (!hasRealSignal || maxCombined <= 1e-6 || bins[i].n <= 0) {{
+        bins[i].sig = 0.0;
+      }} else {{
+        const normSig = combined[i] / maxCombined;
+        bins[i].sig = normSig >= 0.08 ? Math.min(1.0, normSig) : 0.0;
+      }}
+    }}
+
+    _lambdaSnrCarpetCache.sig = sig;
+    _lambdaSnrCarpetCache.bins = bins;
+    _lambdaSnrCarpetCache.hasSnr = totalObs >= 6 && maxCombined > 1e-6;
+    _lambdaSnrCarpetCache.domLo = domLo;
+    _lambdaSnrCarpetCache.domHi = domHi;
+    _lambdaSnrCarpetCache.peakSignal = maxQ;
+    return _lambdaSnrCarpetCache;
+  }}
+
+  function detectBandpassFromIsigi() {{
+    const [domLo, domHi] = getWavelengthSliderBounds();
+    const span = Math.max(MIN_WL_SPAN, domHi - domLo);
+    const nBins = Math.max(16, Math.min(160, Math.round(span / 0.05)));
+    const carpet = computeLambdaSnrCarpetBins(domLo, domHi, nBins);
+    if (!carpet.hasSnr || !carpet.bins.length) {{
+      return {{ valid: false, lo: state.lamMin, hi: state.lamMax }};
+    }}
+    const bins = carpet.bins;
+    let totalMass = 0.0;
+    for (let i = 0; i < bins.length; i++) {{
+      totalMass += bins[i].sig;
+    }}
+    if (totalMass <= 1e-6) {{
+      return {{ valid: false, lo: state.lamMin, hi: state.lamMax }};
+    }}
+    // 1%..99% quantiles of the baseline-subtracted density spectrum exclude edge outliers
+    // while avoiding 1/λ^4 Ewald-sphere candidate-count skew.
+    const binW = span / nBins;
+    const interpCdfAt = (targetQ) => {{
+      let acc = 0.0;
+      for (let i = 0; i < bins.length; i++) {{
+        const wMass = bins[i].sig;
+        if (wMass <= 0.0) continue;
+        const nextAcc = acc + wMass;
+        const c0 = acc / totalMass;
+        const c1 = nextAcc / totalMass;
+        if (targetQ <= c1 || i === bins.length - 1) {{
+          const t = c1 > c0 ? Math.max(0.0, Math.min(1.0, (targetQ - c0) / (c1 - c0))) : 0.0;
+          return domLo + (i + t) * binW;
+        }}
+        acc = nextAcc;
+      }}
+      return domHi;
+    }};
+    const rawLo = interpCdfAt(0.01);
+    const rawHi = interpCdfAt(0.99);
+    const lo = Math.max(domLo, Math.round(rawLo * 20) / 20);
+    const hi = Math.min(domHi, Math.max(lo + MIN_WL_SPAN, Math.round(rawHi * 20) / 20));
+    return {{ valid: true, lo, hi }};
+  }}
+
+  function renderLambdaSnrCarpets() {{
+    const wlCanvas = typeof document !== "undefined" && document ? document.getElementById("canvas-wl-carpet") : null;
+    const [domLo, domHi] = getWavelengthSliderBounds();
+    const band = detectBandpassFromIsigi();
+    if (wlKnobMin && wlKnobMin.classList) {{
+      const snappedMin = Boolean(band.valid && Math.abs(state.lamMin - band.lo) < 0.015);
+      wlKnobMin.classList.toggle("snapped-band-edge", snappedMin);
+    }}
+    if (wlKnobMax && wlKnobMax.classList) {{
+      const snappedMax = Boolean(band.valid && Math.abs(state.lamMax - band.hi) < 0.015);
+      wlKnobMax.classList.toggle("snapped-band-edge", snappedMax);
+    }}
+    if (!wlCanvas || typeof wlCanvas.getContext !== "function") return;
+    const rect = typeof wlCanvas.getBoundingClientRect === "function" ? wlCanvas.getBoundingClientRect() : {{ width: 220, height: 11 }};
+    const w = Math.max(80, Math.round(rect.width || wlCanvas.clientWidth || 220));
+    const h = Math.max(6, Math.round(rect.height || wlCanvas.clientHeight || 11));
+    const dpr = (typeof window !== "undefined" && window.devicePixelRatio) ? window.devicePixelRatio : 1;
+    const targetW = Math.max(80, Math.round(w * dpr));
+    const targetH = Math.max(6, Math.round(h * dpr));
+    if (wlCanvas.width !== targetW) wlCanvas.width = targetW;
+    if (wlCanvas.height !== targetH) wlCanvas.height = targetH;
+    const ctx = wlCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const nBins = Math.max(48, Math.min(120, Math.round(w / 2.2)));
+    const carpet = computeLambdaSnrCarpetBins(domLo, domHi, nBins);
+    if (wlTrackFill && wlTrackFill.classList) {{
+      wlTrackFill.classList.toggle("has-carpet", Boolean(carpet.hasSnr));
+    }}
+    if (!carpet.hasSnr) return;
+
+    const span = Math.max(MIN_WL_SPAN, domHi - domLo);
+    const winLo = state.lamMin;
+    const winHi = state.lamMax;
+    const bins = carpet.bins;
+
+    for (let i = 0; i < bins.length; i++) {{
+      const b = bins[i];
+      const x0 = (i / bins.length) * w;
+      const bw = Math.max(1.0, (w / bins.length) + 0.45);
+      const lam = b ? b.lamMid : (domLo + ((i + 0.5) / bins.length) * span);
+      const inWin = lam >= winLo - 1e-6 && lam <= winHi + 1e-6;
+      const sig = b ? b.sig : 0.0;
+      if (inWin) {{
+        // Subtle slate physical window backdrop across [λ_min, λ_max], overlaid by
+        // strictly proportional sky-cyan bars showing measured quantile signal.
+        ctx.fillStyle = "rgba(148, 163, 184, 0.14)";
+        ctx.fillRect(x0, 0, bw, h);
+        if (sig > 0.06) {{
+          const barH = Math.max(1.2, sig * 0.90 * h);
+          ctx.fillStyle = `rgba(56, 189, 248, ${{(0.42 + 0.54 * sig).toFixed(3)}})`;
+          ctx.fillRect(x0, h - barH, bw, barH);
+        }}
+      }} else if (sig > 0.06) {{
+        // Unselected measured WL band outside [ ]: proportional cerulean-blue bar.
+        const barH = Math.max(1.2, sig * 0.90 * h);
+        ctx.fillStyle = `hsla(204.0, 94%, 52%, ${{(0.38 + 0.54 * sig).toFixed(3)}})`;
+        ctx.fillRect(x0, h - barH, bw, barH);
+      }}
+    }}
+
+    // Crisp sky-blue upper signal contour across the measured WL band
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < bins.length; i++) {{
+      const b = bins[i];
+      if (!b || b.sig <= 0.06) {{
+        started = false;
+        continue;
+      }}
+      const cx = ((i + 0.5) / bins.length) * w;
+      const cy = Math.max(1.0, Math.min(h - 1.0, h * (1.0 - 0.90 * b.sig)));
+      if (!started) {{
+        ctx.moveTo(cx, cy);
+        started = true;
+      }} else {{
+        ctx.lineTo(cx, cy);
+      }}
+    }}
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.92)";
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+
+    // Vertical sky-blue snap-edge markers at 1%..99% quantile bandpass [lo, hi]
+    if (band.valid) {{
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.95)";
+      ctx.lineWidth = 1.5;
+      [band.lo, band.hi].forEach((edgeLam) => {{
+        const ex = Math.max(0.75, Math.min(w - 0.75, ((edgeLam - domLo) / span) * w));
+        ctx.beginPath();
+        ctx.moveTo(ex, 0);
+        ctx.lineTo(ex, h);
+        ctx.stroke();
+      }});
+    }}
   }}
 
   function updateWavelengthLabels() {{
@@ -15182,11 +19491,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
     if (wlKnobMin) {{
       wlKnobMin.style.left = `${{pctLo.toFixed(2)}}%`;
-      wlKnobMin.title = `Minimum wavelength λ_min = ${{lo.toFixed(2)}} Å (drag [ or use Left/Right arrows)`;
+      wlKnobMin.title = `Minimum wavelength λ_min = ${{lo.toFixed(2)}} Å (drag [ to snap to integrated band edge, or Left/Right arrows)`;
     }}
     if (wlKnobMax) {{
       wlKnobMax.style.left = `${{pctHi.toFixed(2)}}%`;
-      wlKnobMax.title = `Maximum wavelength λ_max = ${{hi.toFixed(2)}} Å (drag ] or use Left/Right arrows)`;
+      wlKnobMax.title = `Maximum wavelength λ_max = ${{hi.toFixed(2)}} Å (drag ] to snap to integrated band edge, or Left/Right arrows)`;
+    }}
+    if (typeof renderLambdaSnrCarpets === "function") {{
+      renderLambdaSnrCarpets();
     }}
     if (typeof updateColorscaleSliderGradient === "function") {{
       updateColorscaleSliderGradient();
@@ -16067,7 +20379,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function getColorCrossover() {{
     const raw = Number(state.colorCrossover);
-    return Number.isFinite(raw) ? Math.max(0.05, Math.min(0.95, raw)) : DEFAULT_COLOR_CROSSOVER;
+    return Number.isFinite(raw) ? Math.max(0.01, Math.min(0.99, raw)) : DEFAULT_COLOR_CROSSOVER;
   }}
 
   // Monotone power crossover curve t(u) = u^(ln(0.5)/ln(c)):
@@ -16081,40 +20393,88 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return Math.pow(u, gamma);
   }}
 
-  // Vibrant spectral color preset for wavelength / zone highlights (crossover knob shifts spectral midpoint)
+  // Vibrant spectral color preset for wavelength / zone highlights:
+  // Limits [lamMin, lamMax] come from Wavelength λ [Å]; Colorscale Crossover shifts the spectral hue midpoint.
   function wavelengthToColor(lam, alpha = 1.0) {{
-    const u = Math.max(0, Math.min(1, (lam - state.lamMin) / Math.max(0.05, state.lamMax - state.lamMin)));
+    const lMin = (Number.isFinite(state.lamMin) && state.lamMin > 0) ? state.lamMin : 1.0;
+    const lMax = (Number.isFinite(state.lamMax) && state.lamMax > lMin) ? state.lamMax : (lMin + 1.0);
+    const u = Math.max(0, Math.min(1, (lam - lMin) / Math.max(0.05, lMax - lMin)));
     const t = applyCrossoverCurve(u);
     const hue = (1.0 - t) * 265;
     return `hsla(${{hue.toFixed(1)}}, 95%, 60%, ${{alpha}})`;
   }}
 
   // Diverging Blue–White–Red colormap for Careless standardized residual (I_obs - I_pred)/sigma,
-  // spanning outlier-robust [resMin, resMax] with the neutral White midpoint calibrated to dataset median resMedian.
+  // mapping empirical 0–100th percentile (CDF) onto linear color values with slider midpoint at state.colorPercentile.
   function residualToColor(resVal, alpha = 1.0, bounds = null) {{
     if (typeof resVal !== "number" || !Number.isFinite(resVal)) return `rgba(148, 163, 184, 0.000)`;
     const b = bounds || getPeakDataAvailability();
-    const lo = Number.isFinite(b && b.resMin) ? b.resMin : -3.0;
-    const hi = Number.isFinite(b && b.resMax) ? b.resMax : 3.0;
-    const rawMid = Number.isFinite(b && b.resMedian) ? b.resMedian : (b && b.resMean);
-    const mid = Number.isFinite(rawMid) ? Math.max(lo, Math.min(hi, rawMid)) : 0.5 * (lo + hi);
-    const clamped = Math.max(lo, Math.min(hi, resVal));
-    if (clamped < mid) {{
-      const negSpan = mid - lo;
-      const frac = negSpan > 1e-6 ? Math.min(1.0, (mid - clamped) / negSpan) : 0.0;
-      const u = applyCrossoverCurve(frac);
-      const r = Math.round(248 * (1 - u) + 30 * u);
-      const g = Math.round(250 * (1 - u) + 170 * u);
-      const bl = Math.round(252 * (1 - u) + 255 * u);
-      return `rgba(${{r}}, ${{g}}, ${{bl}}, ${{alpha.toFixed(3)}})`;
+    const rb = b && b.resBounds ? b.resBounds : null;
+    const sorted = rb && Array.isArray(rb.sorted) && rb.sorted.length >= 2 ? rb.sorted : null;
+    let p = 0.5;
+    if (sorted) {{
+      const n = sorted.length;
+      if (sorted[0] === sorted[n - 1]) {{
+        p = 0.5;
+      }} else if (resVal <= sorted[0]) {{
+        p = 0.0;
+      }} else if (resVal >= sorted[n - 1]) {{
+        p = 1.0;
+      }} else {{
+        let lo = 0, hi = n;
+        while (lo < hi) {{
+          const m = (lo + hi) >> 1;
+          if (sorted[m] < resVal) lo = m + 1;
+          else hi = m;
+        }}
+        const lb = lo;
+        if (lb < n && sorted[lb] === resVal) {{
+          let lo2 = lb, hi2 = n;
+          while (lo2 < hi2) {{
+            const m = (lo2 + hi2) >> 1;
+            if (sorted[m] <= resVal) lo2 = m + 1;
+            else hi2 = m;
+          }}
+          p = (0.5 * (lb + lo2 - 1)) / (n - 1);
+        }} else {{
+          const v0 = sorted[lb - 1];
+          const v1 = sorted[lb];
+          const span = v1 - v0;
+          p = ((lb - 1) + (span > 0 ? (resVal - v0) / span : 0.5)) / (n - 1);
+        }}
+      }}
     }} else {{
-      const posSpan = hi - mid;
-      const frac = posSpan > 1e-6 ? Math.min(1.0, (clamped - mid) / posSpan) : 0.0;
-      const u = applyCrossoverCurve(frac);
-      const r = Math.round(248 * (1 - u) + 244 * u);
-      const g = Math.round(250 * (1 - u) + 63 * u);
-      const bl = Math.round(252 * (1 - u) + 94 * u);
-      return `rgba(${{r}}, ${{g}}, ${{bl}}, ${{alpha.toFixed(3)}})`;
+      const lo = Number.isFinite(b && b.resMin) ? b.resMin : -3.0;
+      const hi = Number.isFinite(b && b.resMax) ? b.resMax : 3.0;
+      const rawMid = Number.isFinite(b && b.resMedian) ? b.resMedian : (b && b.resMean);
+      const mid = Number.isFinite(rawMid) ? Math.max(lo, Math.min(hi, rawMid)) : 0.5 * (lo + hi);
+      const clamped = Math.max(lo, Math.min(hi, resVal));
+      if (clamped < mid) {{
+        const negSpan = mid - lo;
+        p = negSpan > 1e-6 ? 0.5 * ((clamped - lo) / negSpan) : 0.5;
+      }} else {{
+        const posSpan = hi - mid;
+        p = posSpan > 1e-6 ? 0.5 + 0.5 * ((clamped - mid) / posSpan) : 0.5;
+      }}
+    }}
+    p = Math.max(0.0, Math.min(1.0, p));
+    const rawPct = Number.isFinite(state.colorPercentile) ? state.colorPercentile : 0.50;
+    const s = Math.max(0.001, Math.min(0.999, rawPct));
+    const denom = (1.0 - s) * p + s * (1.0 - p);
+    const u = denom > 0 ? ((1.0 - s) * p) / denom : 0.5;
+    const effAlpha = Math.max(0.0, Math.min(1.0, alpha));
+    if (u < 0.5) {{
+      const w = (0.5 - u) / 0.5;
+      const r = Math.round(248 * (1 - w) + 30 * w);
+      const g = Math.round(250 * (1 - w) + 170 * w);
+      const bl = Math.round(252 * (1 - w) + 255 * w);
+      return `rgba(${{r}}, ${{g}}, ${{bl}}, ${{effAlpha.toFixed(3)}})`;
+    }} else {{
+      const w = (u - 0.5) / 0.5;
+      const r = Math.round(248 * (1 - w) + 244 * w);
+      const g = Math.round(250 * (1 - w) + 63 * w);
+      const bl = Math.round(252 * (1 - w) + 94 * w);
+      return `rgba(${{r}}, ${{g}}, ${{bl}}, ${{effAlpha.toFixed(3)}})`;
     }}
   }}
 
@@ -16161,17 +20521,359 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return NaN;
   }}
 
-  function computeQuantileScaleBounds(rawVals, defLo = -3.0, defMid = 3.0, defHi = 20.0) {{
+  function hasExternalMtzOverlay() {{
+    if (!DATA) return false;
+    if (DATA.mtz_is_external || DATA.mtz_scale_basis) return true;
+    const nm = String(DATA.mtz_overlay_name || "").trim();
+    return Boolean(nm && nm !== "merged.mtz");
+  }}
+
+  function hasCarelessMergedState() {{
+    if (!DATA) return false;
+    if (String(DATA.artifact_kind || "").toLowerCase() === "merged_careless") return true;
+    if (_baselineMeasCache.carelessIAsuLookup || _baselineMeasCache.carelessFAsuLookup) return true;
+    if (DATA.careless_i_asu_lookup || DATA.careless_f_asu_lookup || DATA.careless_scale_profile) return true;
+    if (DATA.merge_metrics && Number(DATA.merge_metrics.n_merged_asu) > 0) return true;
+    return false;
+  }}
+
+  function peakFobsFsigf(p) {{
+    if (!p) return NaN;
+    if (typeof p.merged_fsigf === "number" && Number.isFinite(p.merged_fsigf)) {{
+      return p.merged_fsigf;
+    }}
+    if (
+      typeof p.merged_f === "number" &&
+      Number.isFinite(p.merged_f) &&
+      typeof p.merged_sigf === "number" &&
+      Number.isFinite(p.merged_sigf) &&
+      p.merged_sigf > 0
+    ) {{
+      return p.merged_f / Math.max(p.merged_sigf, 1e-6);
+    }}
+    return NaN;
+  }}
+
+  function peakFobsSqRaw(p) {{
+    if (!p) return NaN;
+    if (typeof p.merged_i === "number" && Number.isFinite(p.merged_i)) {{
+      return p.merged_i;
+    }}
+    if (typeof p.merged_f === "number" && Number.isFinite(p.merged_f)) {{
+      return p.merged_f * p.merged_f;
+    }}
+    return NaN;
+  }}
+
+  function peakFobsSq(p) {{
+    if (!p) return NaN;
+    if (
+      !hasCarelessMergedState() &&
+      !(typeof p.careless_residual === "number" && Number.isFinite(p.careless_residual)) &&
+      !(typeof p.careless_scale === "number" && Number.isFinite(p.careless_scale))
+    ) {{
+      return NaN;
+    }}
+    return peakFobsSqRaw(p);
+  }}
+
+  function peakMtzFsigf(p) {{
+    if (!p) return NaN;
+    if (typeof p.mtz_fsigf === "number" && Number.isFinite(p.mtz_fsigf)) {{
+      return p.mtz_fsigf;
+    }}
+    if (
+      typeof p.mtz_f === "number" &&
+      Number.isFinite(p.mtz_f) &&
+      typeof p.mtz_sigf === "number" &&
+      Number.isFinite(p.mtz_sigf) &&
+      p.mtz_sigf > 0
+    ) {{
+      return p.mtz_f / Math.max(p.mtz_sigf, 1e-6);
+    }}
+    if (DATA && DATA.mtz_has_sigf_column === false && typeof p.mtz_f === "number" && Number.isFinite(p.mtz_f)) {{
+      return p.mtz_f;
+    }}
+    return NaN;
+  }}
+
+  let _jsCarelessProfileCache = {{ sig: "", prof: null }};
+  function getEffectiveCarelessScaleProfile() {{
+    if (DATA && DATA.careless_scale_profile && typeof DATA.careless_scale_profile === "object") {{
+      return DATA.careless_scale_profile;
+    }}
+    const src = (Array.isArray(INTEGRATED_SAMPLE_PEAKS) && INTEGRATED_SAMPLE_PEAKS.length > 0)
+      ? INTEGRATED_SAMPLE_PEAKS
+      : ((Array.isArray(INTEGRATED_PEAKS) && INTEGRATED_PEAKS.length > 0) ? INTEGRATED_PEAKS : PEAKS);
+    if (!Array.isArray(src) || src.length === 0) return null;
+    const p0 = src[0];
+    const sig = `${{src.length}}|${{p0 ? (p0.careless_scale ?? "") : ""}}|${{p0 ? (p0.sigma ?? "") : ""}}`;
+    if (_jsCarelessProfileCache.sig === sig) return _jsCarelessProfileCache.prof;
+    const scales = [], snrRatios = [];
+    for (let i = 0; i < src.length; i++) {{
+      const p = src[i];
+      if (!p || typeof p.careless_scale !== "number" || !Number.isFinite(p.careless_scale) || p.careless_scale <= 0) continue;
+      scales.push(p.careless_scale);
+      if (typeof p.sigma === "number" && Number.isFinite(p.sigma) && p.sigma > 1e-6) {{
+        snrRatios.push(p.careless_scale / p.sigma);
+      }}
+    }}
+    if (scales.length === 0) {{
+      _jsCarelessProfileCache = {{ sig, prof: null }};
+      return null;
+    }}
+    scales.sort((a, b) => a - b);
+    snrRatios.sort((a, b) => a - b);
+    const prof = {{
+      bin_lo: 0.0,
+      bin_step: 0.05,
+      scale_med: [],
+      snr_scale_med: [],
+      global_median: scales[Math.floor(0.5 * (scales.length - 1))],
+      global_snr_scale_median: snrRatios.length > 0 ? snrRatios[Math.floor(0.5 * (snrRatios.length - 1))] : null,
+    }};
+    _jsCarelessProfileCache = {{ sig, prof }};
+    return prof;
+  }}
+
+  function interpCarelessProfileSeries(wavelength, prof, seriesKey, globalKey) {{
+    if (!prof || typeof prof !== "object") return NaN;
+    const meds = prof[seriesKey];
+    const step = Math.max(0.01, Number(prof.bin_step) || 0.05);
+    const lo = Number(prof.bin_lo) || 0.0;
+    const gRaw = prof[globalKey];
+    const gMed = (typeof gRaw === "number" && Number.isFinite(gRaw) && gRaw > 0) ? gRaw : NaN;
+    if (!Array.isArray(meds) || meds.length === 0 || typeof wavelength !== "number" || !Number.isFinite(wavelength)) {{
+      return gMed;
+    }}
+    let prevX = NaN, prevY = NaN;
+    for (let i = 0; i < meds.length; i++) {{
+      const mv = meds[i];
+      if (typeof mv !== "number" || !Number.isFinite(mv) || mv <= 0) continue;
+      const cx = lo + (i + 0.5) * step;
+      if (wavelength <= cx) {{
+        if (!Number.isFinite(prevX)) return mv;
+        const t = (wavelength - prevX) / Math.max(cx - prevX, 1e-9);
+        return prevY + t * (mv - prevY);
+      }}
+      prevX = cx;
+      prevY = mv;
+    }}
+    return Number.isFinite(prevY) ? prevY : gMed;
+  }}
+
+  function estimateCarelessScaleForPeak(p) {{
+    if (!p) return NaN;
+    if (typeof p.careless_scale === "number" && Number.isFinite(p.careless_scale) && p.careless_scale > 0) {{
+      return p.careless_scale;
+    }}
+    const prof = getEffectiveCarelessScaleProfile();
+    return interpCarelessProfileSeries(p.wavelength, prof, "scale_med", "global_median");
+  }}
+
+  function estimateCarelessSnrScaleForPeak(p) {{
+    if (!p) return NaN;
+    if (
+      typeof p.careless_scale === "number" &&
+      Number.isFinite(p.careless_scale) &&
+      p.careless_scale > 0 &&
+      typeof p.sigma === "number" &&
+      Number.isFinite(p.sigma) &&
+      p.sigma > 0
+    ) {{
+      return p.careless_scale / Math.max(p.sigma, 1e-6);
+    }}
+    const prof = getEffectiveCarelessScaleProfile();
+    const snrScl = interpCarelessProfileSeries(p.wavelength, prof, "snr_scale_med", "global_snr_scale_median");
+    if (Number.isFinite(snrScl) && snrScl > 0) return snrScl;
+    const scl = estimateCarelessScaleForPeak(p);
+    const sigMed = interpCarelessProfileSeries(p.wavelength, prof, "sigma_med", "global_sigma_median");
+    if (Number.isFinite(scl) && scl > 0 && Number.isFinite(sigMed) && sigMed > 1e-6) {{
+      return scl / sigMed;
+    }}
+    return NaN;
+  }}
+
+  let _mtzCarelessAlignCache = {{ sig: "", kI: 1.0 }};
+  function getMtzToCarelessIScaleFactor() {{
+    if (!DATA || DATA.mtz_scale_basis === "careless_shared_q75" || DATA.mtz_is_signed_i) return 1.0;
+    const ciLu = _baselineMeasCache.carelessIAsuLookup || DATA.careless_i_asu_lookup;
+    const cfLu = _baselineMeasCache.carelessFAsuLookup || DATA.careless_f_asu_lookup;
+    const mfLu = _baselineMeasCache.mtzFAsuLookup || DATA.mtz_f_asu_lookup;
+    if ((!ciLu && !cfLu) || !mfLu) return 1.0;
+    const nCareless = ciLu ? Object.keys(ciLu).length : Object.keys(cfLu).length;
+    const sig = `${{DATA.mtz_overlay_name || ""}}|${{DATA.mtz_global_i_scale || DATA.mtz_global_f_scale || 1}}|${{nCareless}}`;
+    if (_mtzCarelessAlignCache.sig === sig) return _mtzCarelessAlignCache.kI;
+    const imShared = [], ioShared = [];
+    const keys = Object.keys(mfLu);
+    for (let i = 0; i < keys.length; i++) {{
+      const k = keys[i];
+      const mEntry = mfLu[k];
+      if (!Array.isArray(mEntry)) continue;
+      const mSq = (typeof mEntry[3] === "number" && Number.isFinite(mEntry[3]))
+        ? Number(mEntry[3])
+        : (Number(mEntry[0]) * Number(mEntry[0]));
+      let cSq = NaN;
+      if (ciLu && Array.isArray(ciLu[k])) cSq = Number(ciLu[k][0]);
+      else if (cfLu && Array.isArray(cfLu[k]) && cfLu[k][0] > 0) cSq = Number(cfLu[k][0]) * Number(cfLu[k][0]);
+      if (mSq > 0 && Number.isFinite(cSq) && cSq > 0) {{
+        imShared.push(mSq);
+        ioShared.push(cSq);
+      }}
+    }}
+    let kI = 1.0;
+    if (imShared.length >= 3) {{
+      imShared.sort((a, b) => a - b);
+      ioShared.sort((a, b) => a - b);
+      const qIdx = Math.min(imShared.length - 1, Math.floor(0.75 * (imShared.length - 1)));
+      if (imShared[qIdx] > 1e-9 && ioShared[qIdx] > 1e-9) {{
+        kI = ioShared[qIdx] / imShared[qIdx];
+      }}
+    }}
+    _mtzCarelessAlignCache = {{ sig, kI }};
+    return kI;
+  }}
+
+  function peakMtzNormalizedF(p) {{
+    if (!p || typeof p.mtz_f !== "number" || !Number.isFinite(p.mtz_f)) return NaN;
+    return p.mtz_f * Math.sqrt(Math.max(getMtzToCarelessIScaleFactor(), 0.0));
+  }}
+
+  function peakMtzFcalcSq(p) {{
+    if (!p || !hasExternalMtzOverlay()) return NaN;
+    const kI = getMtzToCarelessIScaleFactor();
+    if (typeof p.mtz_i_norm === "number" && Number.isFinite(p.mtz_i_norm)) {{
+      return p.mtz_i_norm * kI;
+    }}
+    if (typeof p.mtz_f === "number" && Number.isFinite(p.mtz_f)) {{
+      return p.mtz_f * p.mtz_f * kI;
+    }}
+    return NaN;
+  }}
+
+  function peakMtzNormalizedIntensity(p) {{
+    return peakMtzFcalcSq(p);
+  }}
+
+  function peakMtzScaledInstIntensity(p) {{
+    if (!p || !hasExternalMtzOverlay()) return NaN;
+    const scl = estimateCarelessScaleForPeak(p);
+    if (!Number.isFinite(scl) || scl <= 0) return NaN;
+    const iNorm = peakMtzFcalcSq(p);
+    if (!Number.isFinite(iNorm)) return NaN;
+    return scl * iNorm;
+  }}
+
+  function peakIpredIsigi(p) {{
+    if (!p || !hasExternalMtzOverlay()) return NaN;
+    if (
+      !hasCarelessMergedState() &&
+      !(typeof p.careless_scale === "number" && Number.isFinite(p.careless_scale) && p.careless_scale > 0) &&
+      !(typeof p.careless_residual === "number" && Number.isFinite(p.careless_residual))
+    ) {{
+      return NaN;
+    }}
+    if (
+      typeof p.wavelength === "number" &&
+      Number.isFinite(p.wavelength) &&
+      ((Number.isFinite(state.lamMin) && p.wavelength < state.lamMin - 1e-6) ||
+       (Number.isFinite(state.lamMax) && p.wavelength > state.lamMax + 1e-6))
+    ) {{
+      return NaN;
+    }}
+    const fcalcSq = peakMtzFcalcSq(p);
+    if (!Number.isFinite(fcalcSq)) return NaN;
+    const snrScl = estimateCarelessSnrScaleForPeak(p);
+    if (Number.isFinite(snrScl) && snrScl > 0) {{
+      return snrScl * fcalcSq;
+    }}
+    if (typeof p.mtz_ipred_isigi === "number" && Number.isFinite(p.mtz_ipred_isigi)) {{
+      return p.mtz_ipred_isigi * getMtzToCarelessIScaleFactor();
+    }}
+    return NaN;
+  }}
+
+  function peakMtzRefEntry(p) {{
+    if (!p || !hasExternalMtzOverlay()) return null;
+    const bm = typeof _baselineMeasCache !== "undefined" ? _baselineMeasCache : null;
+    const refEx = (bm && bm.refMtzIExactLookup) || (DATA && DATA.ref_mtz_i_exact_lookup) || null;
+    const refAsu = (bm && bm.refMtzIAsuLookup) || (DATA && DATA.ref_mtz_i_asu_lookup) || null;
+    if (!refEx && !refAsu) return null;
+    if (refEx && Array.isArray(p.hkl) && p.hkl.length === 3) {{
+      const hkStr = `${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`;
+      if (Array.isArray(refEx[hkStr]) && refEx[hkStr].length >= 2) return refEx[hkStr];
+    }}
+    if (refAsu) {{
+      const orbKey = (typeof p.asu_orbit_id === "string" && p.asu_orbit_id)
+        ? p.asu_orbit_id
+        : (Array.isArray(p.asu_hkl) && p.asu_hkl.length === 3 ? `${{p.asu_hkl[0]}},${{p.asu_hkl[1]}},${{p.asu_hkl[2]}}` : "");
+      if (orbKey && Array.isArray(refAsu[orbKey]) && refAsu[orbKey].length >= 2) return refAsu[orbKey];
+    }}
+    return null;
+  }}
+
+  function peakMtzRefFcalcSq(p) {{
+    const ent = peakMtzRefEntry(p);
+    if (!ent) return NaN;
+    const vNorm = Number(ent[1]);
+    if (!Number.isFinite(vNorm)) return NaN;
+    return vNorm * getMtzToCarelessIScaleFactor();
+  }}
+
+  function peakMtzDeltaI(p) {{
+    const curV = peakMtzFcalcSq(p);
+    if (!Number.isFinite(curV)) return NaN;
+    const refV = peakMtzRefFcalcSq(p);
+    if (!Number.isFinite(refV)) return NaN;
+    return curV - refV;
+  }}
+
+  function peakMtzRawDeltaI(p) {{
+    if (!p) return NaN;
+    const ent = peakMtzRefEntry(p);
+    if (!ent) return NaN;
+    const rawRef = Number(ent[0]);
+    if (!Number.isFinite(rawRef)) return NaN;
+    if (typeof p.mtz_i === "number" && Number.isFinite(p.mtz_i)) {{
+      return p.mtz_i - rawRef;
+    }}
+    return NaN;
+  }}
+
+  function isMtzColorMode(mode) {{
+    return mode === "mtz_fcalc" || mode === "mtz_delta_i" || mode === "ipred_isigi";
+  }}
+
+  function isQuantileSnrColorMode(mode) {{
+    return (
+      mode === "isigi" ||
+      mode === "fobs" ||
+      mode === "mtz_fcalc" ||
+      mode === "mtz_delta_i" ||
+      mode === "ipred_isigi"
+    );
+  }}
+
+  function computeQuantileScaleBounds(rawVals, defLo = -3.0, defMid = 3.0, defHi = 20.0, opts = null) {{
     if (!Array.isArray(rawVals) || rawVals.length === 0) {{
+      const q25Def = 0.5 * (defLo + defMid);
+      const q75Def = 0.5 * (defMid + defHi);
       return {{
         min: defLo,
-        q25: 0.5 * (defLo + defMid),
+        q25: q25Def,
         median: defMid,
-        q75: 0.5 * (defMid + defHi),
+        q75: q75Def,
         max: defHi,
+        sorted: [defLo, q25Def, defMid, q75Def, defHi],
       }};
     }}
     const sorted = rawVals.slice().sort((a, b) => a - b);
+    if (opts && typeof opts.exactMin === "number" && Number.isFinite(opts.exactMin) && opts.exactMin < sorted[0]) {{
+      sorted.unshift(opts.exactMin);
+    }}
+    if (opts && typeof opts.exactMax === "number" && Number.isFinite(opts.exactMax) && opts.exactMax > sorted[sorted.length - 1]) {{
+      sorted.push(opts.exactMax);
+    }}
     const qAt = (q) => {{
       if (sorted.length === 1) return sorted[0];
       const pos = Math.max(0.0, Math.min(1.0, q)) * (sorted.length - 1);
@@ -16180,44 +20882,27 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const next = sorted[Math.min(sorted.length - 1, base + 1)];
       return sorted[base] + rest * (next - sorted[base]);
     }};
-    const med = qAt(0.5);
-    const q25Raw = qAt(0.25);
-    const q75Raw = qAt(0.75);
-    let lo = sorted.length >= 20 ? qAt(0.015) : sorted[0];
-    let hi = sorted.length >= 20 ? qAt(0.985) : sorted[sorted.length - 1];
-    if (sorted.length >= 4) {{
-      const iqr = Math.max(0.0, q75Raw - q25Raw);
-      const absDevs = sorted.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
-      const mPos = 0.5 * (absDevs.length - 1);
-      const mBase = Math.floor(mPos);
-      const mad = absDevs[mBase] + (mPos - mBase) * (absDevs[Math.min(absDevs.length - 1, mBase + 1)] - absDevs[mBase]);
-      const sigmaMad = 1.4826 * mad;
-      const spread = Math.max(sigmaMad, iqr / 1.349);
-      if (spread > 1e-6) {{
-        lo = Math.max(lo, med - 5.0 * spread);
-        hi = Math.min(hi, med + 5.0 * spread);
+    const maxKnots = 2049;
+    let cdfKnots;
+    if (sorted.length === 1) {{
+      cdfKnots = [sorted[0], sorted[0]];
+    }} else if (sorted.length <= maxKnots) {{
+      cdfKnots = sorted;
+    }} else {{
+      cdfKnots = new Array(maxKnots);
+      for (let k = 0; k < maxKnots; k++) {{
+        cdfKnots[k] = qAt(k / (maxKnots - 1));
       }}
+      cdfKnots[0] = sorted[0];
+      cdfKnots[maxKnots - 1] = sorted[sorted.length - 1];
     }}
-    let minV = Math.min(lo, med);
-    let maxV = Math.max(hi, med);
-    if (maxV - minV < 1e-6) {{
-      minV = med - 1.0;
-      maxV = med + 1.0;
-    }} else if (med - minV < 1e-6) {{
-      minV = med - Math.max(1.0, 0.25 * (maxV - med));
-    }} else if (maxV - med < 1e-6) {{
-      maxV = med + Math.max(1.0, 0.25 * (med - minV));
-    }}
-    const negSpan = Math.max(1e-6, med - minV);
-    const posSpan = Math.max(1e-6, maxV - med);
-    const q25 = Math.max(minV + 0.05 * negSpan, Math.min(med - 0.05 * negSpan, q25Raw));
-    const q75 = Math.max(med + 0.05 * posSpan, Math.min(maxV - 0.05 * posSpan, q75Raw));
     return {{
-      min: minV,
-      q25,
-      median: med,
-      q75,
-      max: maxV,
+      min: cdfKnots[0],
+      q25: qAt(0.25),
+      median: qAt(0.50),
+      q75: qAt(0.75),
+      max: cdfKnots[cdfKnots.length - 1],
+      sorted: cdfKnots,
     }};
   }}
 
@@ -16229,10 +20914,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const dynEp = typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0;
     const r0 = p0 && typeof p0.careless_residual === "number" && Number.isFinite(p0.careless_residual) ? p0.careless_residual.toFixed(3) : "";
     const rs0 = s0 && typeof s0.careless_residual === "number" && Number.isFinite(s0.careless_residual) ? s0.careless_residual.toFixed(3) : "";
+    const evalFobsSq = typeof peakFobsSqRaw === "function" ? peakFobsSqRaw : (() => NaN);
+    const evalMtzFcalc = typeof peakMtzFcalcSq === "function" ? peakMtzFcalcSq : (() => NaN);
+    const evalMtzDeltaI = typeof peakMtzDeltaI === "function" ? peakMtzDeltaI : (() => NaN);
+    const evalIpredIsigi = typeof peakIpredIsigi === "function" ? peakIpredIsigi : (() => NaN);
+    const evalCarelessMerged = typeof hasCarelessMergedState === "function" ? hasCarelessMergedState : (() => false);
+    const evalExternalMtz = typeof hasExternalMtzOverlay === "function" ? hasExternalMtzOverlay : (() => false);
     const i0 = p0 && Number.isFinite(peakUnscaledIsigi(p0)) ? peakUnscaledIsigi(p0).toFixed(3) : "";
     const m0 = p0 && Number.isFinite(peakMtzIsigi(p0)) ? peakMtzIsigi(p0).toFixed(3) : "";
+    const mf0 = p0 && Number.isFinite(evalMtzFcalc(p0)) ? evalMtzFcalc(p0).toFixed(3) : "";
+    const md0 = p0 && Number.isFinite(evalMtzDeltaI(p0)) ? evalMtzDeltaI(p0).toFixed(4) : "";
+    const fo0 = p0 && Number.isFinite(evalFobsSq(p0)) ? evalFobsSq(p0).toFixed(3) : "";
     const dSig = `${{Number(state.dMin || 0).toFixed(3)}},${{Number(state.lamMin || 0).toFixed(3)}},${{Number(state.lamMax || 0).toFixed(3)}}`;
-    const sig = `${{dynEp}}|${{dSig}}|${{PEAKS.length}}|${{SAMPLE_PEAKS.length}}|${{state.peakSource}}|${{DATA.mtz_overlay_name || ""}}|${{p0 ? p0.id : ""}}|${{pN ? pN.id : ""}}|${{s0 ? s0.id : ""}}|${{sN ? sN.id : ""}}|${{r0}}|${{rs0}}|${{i0}}|${{m0}}`;
+    const mergedFlag = evalCarelessMerged() ? "1" : "0";
+    const extMtzFlag = evalExternalMtz() ? "1" : "0";
+    const signedMtzFlag = DATA && DATA.mtz_is_signed_i ? "1" : "0";
+    const bmCache = typeof _baselineMeasCache !== "undefined" ? _baselineMeasCache : null;
+    const refLuObj = (bmCache && bmCache.refMtzIAsuLookup) || (DATA && DATA.ref_mtz_i_asu_lookup) || null;
+    const hasRefLuFlag = refLuObj ? "1" : "0";
+    const sig = `${{dynEp}}|${{dSig}}|${{PEAKS.length}}|${{SAMPLE_PEAKS.length}}|${{state.peakSource}}|${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{hasRefLuFlag}}|${{signedMtzFlag}}|${{mergedFlag}}|${{extMtzFlag}}|${{p0 ? p0.id : ""}}|${{pN ? pN.id : ""}}|${{s0 ? s0.id : ""}}|${{sN ? sN.id : ""}}|${{r0}}|${{rs0}}|${{i0}}|${{m0}}|${{mf0}}|${{md0}}|${{fo0}}`;
     if (
       _peakDataAvailabilitySig === sig &&
       _peakDataAvailability._p0 === p0 &&
@@ -16240,13 +20940,46 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ) {{
       return _peakDataAvailability;
     }}
-    let hasIsigi = false, hasMtz = false, hasRes = false, hasScl = false;
-    const peaksIsigiSamples = [], allPeaksIsigiSamples = [];
-    const sampleIsigiSamples = [], allSampleIsigiSamples = [];
-    const peaksMtzSamples = [], allPeaksMtzSamples = [];
-    const sampleMtzSamples = [], allSampleMtzSamples = [];
-    const peaksResSamples = [], allPeaksResSamples = [];
-    const sampleResSamples = [], allSampleResSamples = [];
+    let hasIsigi = false, hasRawFobs = false, hasMtz = false, hasMtzFcalc = false, hasMtzDelta = false, hasIpred = false, hasRes = false, hasScl = false;
+    const mkTracker = () => ({{
+      visPeaks: [], allPeaks: [], visSample: [], allSample: [],
+      visPeaksMin: Infinity, visPeaksMax: -Infinity,
+      allPeaksMin: Infinity, allPeaksMax: -Infinity,
+      visSampleMin: Infinity, visSampleMax: -Infinity,
+      allSampleMin: Infinity, allSampleMax: -Infinity,
+    }});
+    const recVal = (tr, val, isSamplePool, vis, takeSample) => {{
+      if (isSamplePool) {{
+        if (val < tr.allSampleMin) tr.allSampleMin = val;
+        if (val > tr.allSampleMax) tr.allSampleMax = val;
+        if (vis) {{
+          if (val < tr.visSampleMin) tr.visSampleMin = val;
+          if (val > tr.visSampleMax) tr.visSampleMax = val;
+        }}
+        if (takeSample) {{
+          tr.allSample.push(val);
+          if (vis) tr.visSample.push(val);
+        }}
+      }} else {{
+        if (val < tr.allPeaksMin) tr.allPeaksMin = val;
+        if (val > tr.allPeaksMax) tr.allPeaksMax = val;
+        if (vis) {{
+          if (val < tr.visPeaksMin) tr.visPeaksMin = val;
+          if (val > tr.visPeaksMax) tr.visPeaksMax = val;
+        }}
+        if (takeSample) {{
+          tr.allPeaks.push(val);
+          if (vis) tr.visPeaks.push(val);
+        }}
+      }}
+    }};
+    const trIsigi = mkTracker();
+    const trFobs = mkTracker();
+    const trMtz = mkTracker();
+    const trMtzFcalc = mkTracker();
+    const trMtzDelta = mkTracker();
+    const trIpred = mkTracker();
+    const trRes = mkTracker();
     const scanArr = (arr, isSamplePool) => {{
       if (!Array.isArray(arr)) return;
       const sampleStep = arr.length > 16384 ? Math.ceil(arr.length / 16384) : 1;
@@ -16254,49 +20987,49 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const p = arr[i];
         if (!p) continue;
         const vis = typeof isPeakVisible === "function" ? isPeakVisible(p) : true;
+        const take = (i % sampleStep === 0);
         const iv = peakUnscaledIsigi(p);
         if (Number.isFinite(iv)) {{
           hasIsigi = true;
-          if (i % sampleStep === 0) {{
-            if (isSamplePool) {{
-              allSampleIsigiSamples.push(iv);
-              if (vis) sampleIsigiSamples.push(iv);
-            }} else {{
-              allPeaksIsigiSamples.push(iv);
-              if (vis) peaksIsigiSamples.push(iv);
-            }}
-          }}
+          recVal(trIsigi, iv, isSamplePool, vis, take);
+        }}
+        const fov = evalFobsSq(p);
+        if (Number.isFinite(fov)) {{
+          hasRawFobs = true;
+          recVal(trFobs, fov, isSamplePool, vis, take);
         }}
         const mv = peakMtzIsigi(p);
         if (Number.isFinite(mv)) {{
           hasMtz = true;
-          if (i % sampleStep === 0) {{
-            if (isSamplePool) {{
-              allSampleMtzSamples.push(mv);
-              if (vis) sampleMtzSamples.push(mv);
-            }} else {{
-              allPeaksMtzSamples.push(mv);
-              if (vis) peaksMtzSamples.push(mv);
-            }}
-          }}
+          recVal(trMtz, mv, isSamplePool, vis, take);
+        }}
+        const mfv = evalMtzFcalc(p);
+        if (Number.isFinite(mfv)) {{
+          hasMtzFcalc = true;
+          recVal(trMtzFcalc, mfv, isSamplePool, vis, take);
+        }}
+        const mdv = evalMtzDeltaI(p);
+        if (Number.isFinite(mdv)) {{
+          hasMtzDelta = true;
+          recVal(trMtzDelta, mdv, isSamplePool, vis, take);
+        }}
+        const ipv = evalIpredIsigi(p);
+        if (Number.isFinite(ipv)) {{
+          hasIpred = true;
+          recVal(trIpred, ipv, isSamplePool, vis, take);
         }}
         if (typeof p.careless_residual === "number" && Number.isFinite(p.careless_residual)) {{
           hasRes = true;
-          if (i % sampleStep === 0) {{
-            if (isSamplePool) {{
-              allSampleResSamples.push(p.careless_residual);
-              if (vis) sampleResSamples.push(p.careless_residual);
-            }} else {{
-              allPeaksResSamples.push(p.careless_residual);
-              if (vis) peaksResSamples.push(p.careless_residual);
-            }}
-          }}
+          recVal(trRes, p.careless_residual, isSamplePool, vis, take);
         }}
         if (!hasScl && typeof p.careless_scale === "number" && Number.isFinite(p.careless_scale)) hasScl = true;
       }}
     }};
     scanArr(PEAKS, false);
     if (SAMPLE_PEAKS !== PEAKS) scanArr(SAMPLE_PEAKS, true);
+    const isPostMerge = evalCarelessMerged() || hasRes || hasScl;
+    const hasFobs = Boolean(isPostMerge && hasRawFobs);
+    const hasIpredIsigiFlag = Boolean(isPostMerge && evalExternalMtz() && hasIpred);
     const quantileSorted = (sorted, q) => {{
       if (sorted.length === 0) return NaN;
       if (sorted.length === 1) return sorted[0];
@@ -16306,71 +21039,119 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const next = sorted[Math.min(sorted.length - 1, base + 1)];
       return sorted[base] + rest * (next - sorted[base]);
     }};
-    let resMin = -3.0, resMax = 3.0, resMedian = 0.0;
-    const visResVals = sampleResSamples.length > 0 ? sampleResSamples : peaksResSamples;
-    const fallbackResVals = allSampleResSamples.length > 0 ? allSampleResSamples : allPeaksResSamples;
-    const resVals = visResVals.length > 0 ? visResVals : fallbackResVals;
-    if (hasRes && resVals.length > 0) {{
-      resVals.sort((a, b) => a - b);
-      resMedian = quantileSorted(resVals, 0.5);
-      let lo = resVals.length >= 20 ? quantileSorted(resVals, 0.015) : resVals[0];
-      let hi = resVals.length >= 20 ? quantileSorted(resVals, 0.985) : resVals[resVals.length - 1];
-      if (resVals.length >= 4) {{
-        const iqr = Math.max(0.0, quantileSorted(resVals, 0.75) - quantileSorted(resVals, 0.25));
-        const absDevs = resVals.map((v) => Math.abs(v - resMedian)).sort((a, b) => a - b);
-        const sigmaMad = 1.4826 * quantileSorted(absDevs, 0.5);
-        const spread = Math.max(sigmaMad, iqr / 1.349);
-        if (spread > 1e-6) {{
-          lo = Math.max(lo, resMedian - 5.0 * spread);
-          hi = Math.min(hi, resMedian + 5.0 * spread);
-        }}
+    const pickTracker = (tr, preferFrame20 = false) => {{
+      if (preferFrame20) {{
+        if (tr.visPeaks.length >= 20) return {{ vals: tr.visPeaks, min: tr.visPeaksMin, max: tr.visPeaksMax }};
+        if (tr.visSample.length > tr.visPeaks.length) return {{ vals: tr.visSample, min: tr.visSampleMin, max: tr.visSampleMax }};
+        if (tr.visPeaks.length > 0) return {{ vals: tr.visPeaks, min: tr.visPeaksMin, max: tr.visPeaksMax }};
+        if (tr.allPeaks.length >= 20) return {{ vals: tr.allPeaks, min: tr.allPeaksMin, max: tr.allPeaksMax }};
+        if (tr.allSample.length > tr.allPeaks.length) return {{ vals: tr.allSample, min: tr.allSampleMin, max: tr.allSampleMax }};
+        return {{ vals: tr.allPeaks, min: tr.allPeaksMin, max: tr.allPeaksMax }};
       }}
-      resMin = Math.min(lo, resMedian);
-      resMax = Math.max(hi, resMedian);
-      if (resMax - resMin < 1e-6) {{
-        resMin = resMedian - 1.0;
-        resMax = resMedian + 1.0;
+      if (tr.visSample.length >= tr.visPeaks.length && tr.visSample.length > 0) {{
+        return {{ vals: tr.visSample, min: tr.visSampleMin, max: tr.visSampleMax }};
       }}
-    }}
-    // Prefer visible active-frame PEAKS for I/σ when >=20 visible peaks exist, else visible SAMPLE_PEAKS, else unfiltered
-    const visIsigiVals = peaksIsigiSamples.length >= 20
-      ? peaksIsigiSamples
-      : (sampleIsigiSamples.length > peaksIsigiSamples.length ? sampleIsigiSamples : peaksIsigiSamples);
-    const fallbackIsigiVals = allPeaksIsigiSamples.length >= 20
-      ? allPeaksIsigiSamples
-      : (allSampleIsigiSamples.length > allPeaksIsigiSamples.length ? allSampleIsigiSamples : allPeaksIsigiSamples);
-    const isigiVals = visIsigiVals.length > 0 ? visIsigiVals : fallbackIsigiVals;
-    const visMtzVals = sampleMtzSamples.length >= peaksMtzSamples.length && sampleMtzSamples.length > 0
-      ? sampleMtzSamples
-      : peaksMtzSamples;
-    const fallbackMtzVals = allSampleMtzSamples.length >= allPeaksMtzSamples.length && allSampleMtzSamples.length > 0
-      ? allSampleMtzSamples
-      : allPeaksMtzSamples;
-    const mtzVals = visMtzVals.length > 0 ? visMtzVals : fallbackMtzVals;
-    const isigiBounds = computeQuantileScaleBounds(isigiVals, -3.0, 3.0, 20.0);
-    const mtzIsigiBounds = computeQuantileScaleBounds(mtzVals, -3.0, 3.0, 20.0);
+      if (tr.visPeaks.length > 0) {{
+        return {{ vals: tr.visPeaks, min: tr.visPeaksMin, max: tr.visPeaksMax }};
+      }}
+      if (tr.allSample.length >= tr.allPeaks.length && tr.allSample.length > 0) {{
+        return {{ vals: tr.allSample, min: tr.allSampleMin, max: tr.allSampleMax }};
+      }}
+      return {{ vals: tr.allPeaks, min: tr.allPeaksMin, max: tr.allPeaksMax }};
+    }};
+
+    const resPick = pickTracker(trRes, false);
+    const resBounds = computeQuantileScaleBounds(
+      hasRes ? resPick.vals : [],
+      -3.0,
+      0.0,
+      3.0,
+      {{ exactMin: resPick.min, exactMax: resPick.max }}
+    );
+    const resMin = resBounds.min;
+    const resMax = resBounds.max;
+    const resMedian = resBounds.median;
+
+    const isigiPick = pickTracker(trIsigi, true);
+    const mtzPick = pickTracker(trMtz, false);
+    const fobsPick = pickTracker(trFobs, false);
+    const mtzFcalcPick = pickTracker(trMtzFcalc, false);
+    const mtzDeltaPick = pickTracker(trMtzDelta, false);
+    const ipredPick = pickTracker(trIpred, false);
+
+    const isSignedMtz = Boolean(
+      (DATA && DATA.mtz_is_signed_i) ||
+      (Number.isFinite(mtzFcalcPick.min) && mtzFcalcPick.min < -1e-6)
+    );
+    const isigiBounds = computeQuantileScaleBounds(isigiPick.vals, -3.0, 3.0, 20.0, {{
+      exactMin: isigiPick.min, exactMax: isigiPick.max,
+    }});
+    const rawFobsBounds = computeQuantileScaleBounds(fobsPick.vals, 0.0, 1.0, 8.0, {{
+      exactMin: fobsPick.min, exactMax: fobsPick.max,
+    }});
+    const rawMtzFcalcBounds = computeQuantileScaleBounds(
+      mtzFcalcPick.vals,
+      isSignedMtz ? -4.0 : 0.0,
+      isSignedMtz ? 0.0 : 1.0,
+      isSignedMtz ? 4.0 : 8.0,
+      {{
+        exactMin: mtzFcalcPick.min,
+        exactMax: mtzFcalcPick.max,
+      }}
+    );
+    const mtzDeltaIBounds = computeQuantileScaleBounds(mtzDeltaPick.vals, -1.0, 0.0, 1.0, {{
+      exactMin: mtzDeltaPick.min,
+      exactMax: mtzDeltaPick.max,
+    }});
+    const rawIpredBounds = computeQuantileScaleBounds(ipredPick.vals, 0.0, 3.0, 20.0, {{
+      exactMin: ipredPick.min, exactMax: ipredPick.max,
+    }});
+    // Lock paired colorscales onto identical empirical CDF bounds ONLY for non-negative |F_calc|² vs |F_obs|²
+    const fobsBounds = rawFobsBounds;
+    const mtzFcalcBounds = (!isSignedMtz && hasFobs && fobsPick.vals.length > 0)
+      ? rawFobsBounds
+      : rawMtzFcalcBounds;
+    const ipredIsigiBounds = (!isSignedMtz && hasIsigi && isigiPick.vals.length > 0)
+      ? isigiBounds
+      : rawIpredBounds;
+    const mtzIsigiBounds = computeQuantileScaleBounds(mtzPick.vals, -3.0, 3.0, 20.0, {{
+      exactMin: mtzPick.min, exactMax: mtzPick.max,
+    }});
     _peakDataAvailabilitySig = sig;
     _peakDataAvailability = {{
       _p0: p0,
       _s0: s0,
       hasIsigi,
+      hasFobsSq: hasFobs,
       hasMtzIsigi: hasMtz,
+      hasMtzFcalcSq: hasMtzFcalc,
+      hasMtzDeltaI: hasMtzDelta,
+      isSignedMtz,
+      hasIpredIsigi: hasIpredIsigiFlag,
       hasResiduals: hasRes,
       hasScales: hasScl,
-      isigiTop: Math.max(12.0, isigiBounds.max),
-      mtzIsigiTop: Math.max(12.0, mtzIsigiBounds.max),
+      isigiTop: Math.max(12.0, isigiBounds.q75 * 2.5),
+      fobsTop: Math.max(4.0, fobsBounds.q75 * 2.5),
+      mtzIsigiTop: Math.max(12.0, mtzIsigiBounds.q75 * 2.5),
+      mtzFcalcTop: Math.max(4.0, mtzFcalcBounds.q75 * 2.5),
+      ipredIsigiTop: Math.max(12.0, ipredIsigiBounds.q75 * 2.5),
       isigiMin: isigiBounds.min,
       isigiQ25: isigiBounds.q25,
       isigiMedian: isigiBounds.median,
       isigiQ75: isigiBounds.q75,
       isigiMax: isigiBounds.max,
       isigiBounds,
+      fobsBounds,
       mtzIsigiMin: mtzIsigiBounds.min,
       mtzIsigiQ25: mtzIsigiBounds.q25,
       mtzIsigiMedian: mtzIsigiBounds.median,
       mtzIsigiQ75: mtzIsigiBounds.q75,
       mtzIsigiMax: mtzIsigiBounds.max,
       mtzIsigiBounds,
+      mtzFcalcBounds,
+      mtzDeltaIBounds,
+      ipredIsigiBounds,
+      resBounds,
       resMin,
       resMax,
       resMedian,
@@ -16379,17 +21160,13 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return _peakDataAvailability;
   }}
 
-  // Warm Geyser-inspired diverging I/σ colormap, piecewise quantile-normalized over
-  // [lo (Q1.5), Q25, median (Q50), Q75, hi (Q98.5)] so [Q25, Q75] always sits inside the
-  // central warm band (distinct from Blue–White–Red ΔI/σ):
-  //   lo (weak/negative tail): Sea-Teal (20, 184, 166) -> Warm Sage-Cream (162, 220, 178) ->
-  //   median (bulk of peaks): Warm Sunlit Champagne-Gold (254, 232, 170) ->
-  //   hi (strong Bragg peaks): Vivid Solar Tangerine (251, 140, 36) -> Fiery Flame-Vermilion (232, 56, 24).
+  // Warm Geyser-inspired diverging colormap mapped over the 0–100th percentile empirical CDF
+  // (Sea-Teal -> Warm Sage-Cream -> Champagne-Gold -> Golden-Apricot -> Solar Tangerine -> Flame-Vermilion),
+  // with state.colorPercentile in [0, 1] selecting the percentile mapped to the linear color midpoint.
   function isigiToColor(isigiVal, alpha = 1.0, bounds = null) {{
     if (typeof isigiVal !== "number" || !Number.isFinite(isigiVal)) {{
       return "rgba(148, 163, 184, 0.000)";
     }}
-    const bulkFrac = 0.28;
     let b = null;
     if (bounds && typeof bounds === "object") {{
       b = Number.isFinite(bounds.median)
@@ -16406,66 +21183,101 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       b = {{ min: -3.0, q25: 0.0, median: 3.0, q75: 0.30 * topHi, max: topHi }};
     }} else {{
       const av = getPeakDataAvailability();
-      b = state.wulffColorMode === "mtz_isigi" ? av.mtzIsigiBounds : av.isigiBounds;
+      if (state.wulffColorMode === "fobs") b = av.fobsBounds;
+      else if (state.wulffColorMode === "mtz_fcalc") b = av.mtzFcalcBounds;
+      else if (state.wulffColorMode === "mtz_delta_i") b = av.mtzDeltaIBounds;
+      else if (state.wulffColorMode === "ipred_isigi") b = av.ipredIsigiBounds;
+      else b = av.isigiBounds;
     }}
-    const lo = Number.isFinite(b && b.min) ? b.min : -3.0;
-    const hi = Number.isFinite(b && b.max) ? b.max : 20.0;
-    const rawMid = Number.isFinite(b && b.median) ? b.median : 0.5 * (lo + hi);
-    const mid = Math.max(lo, Math.min(hi, rawMid));
-    const q25 = Number.isFinite(b && b.q25) ? Math.max(lo, Math.min(mid, b.q25)) : 0.5 * (lo + mid);
-    const q75 = Number.isFinite(b && b.q75) ? Math.max(mid, Math.min(hi, b.q75)) : 0.5 * (mid + hi);
-    const c = getColorCrossover();
-    const knobGamma = (-Math.log(DEFAULT_COLOR_CROSSOVER)) / Math.max(0.05, -Math.log(c));
-    const clamped = Math.max(lo, Math.min(hi, isigiVal));
-    const effAlpha = Math.max(0.0, Math.min(1.0, alpha));
-    let r, g, bl;
-    if (clamped < mid) {{
-      let qFrac = 0.0;
-      if (clamped >= q25 && mid - q25 > 1e-6) {{
-        qFrac = bulkFrac * ((mid - clamped) / (mid - q25));
-      }} else if (q25 - lo > 1e-6) {{
-        qFrac = bulkFrac + (1.0 - bulkFrac) * ((q25 - clamped) / (q25 - lo));
-      }} else if (mid - lo > 1e-6) {{
-        qFrac = (mid - clamped) / (mid - lo);
-      }}
-      qFrac = Math.max(0.0, Math.min(1.0, qFrac));
-      const u = qFrac <= 0.0 ? 0.0 : (qFrac >= 1.0 ? 1.0 : Math.pow(qFrac, knobGamma));
-      if (u <= 0.5) {{
-        // Warm Sunlit Champagne-Gold (254, 232, 170) -> Warm Sage-Cream (162, 220, 178)
-        const s = u / 0.5;
-        r = Math.round(254 + (162 - 254) * s);
-        g = Math.round(232 + (220 - 232) * s);
-        bl = Math.round(170 + (178 - 170) * s);
+    const sorted = b && Array.isArray(b.sorted) && b.sorted.length >= 2 ? b.sorted : null;
+    let p = 0.5;
+    if (sorted) {{
+      const n = sorted.length;
+      if (sorted[0] === sorted[n - 1]) {{
+        p = 0.5;
+      }} else if (isigiVal <= sorted[0]) {{
+        p = 0.0;
+      }} else if (isigiVal >= sorted[n - 1]) {{
+        p = 1.0;
       }} else {{
-        // Warm Sage-Cream (162, 220, 178) -> Luminous Sea-Teal (20, 184, 166)
-        const s = (u - 0.5) / 0.5;
-        r = Math.round(162 + (20 - 162) * s);
-        g = Math.round(220 + (184 - 220) * s);
-        bl = Math.round(178 + (166 - 178) * s);
+        let lo = 0, hi = n;
+        while (lo < hi) {{
+          const m = (lo + hi) >> 1;
+          if (sorted[m] < isigiVal) lo = m + 1;
+          else hi = m;
+        }}
+        const lb = lo;
+        if (lb < n && sorted[lb] === isigiVal) {{
+          let lo2 = lb, hi2 = n;
+          while (lo2 < hi2) {{
+            const m = (lo2 + hi2) >> 1;
+            if (sorted[m] <= isigiVal) lo2 = m + 1;
+            else hi2 = m;
+          }}
+          p = (0.5 * (lb + lo2 - 1)) / (n - 1);
+        }} else {{
+          const v0 = sorted[lb - 1];
+          const v1 = sorted[lb];
+          const span = v1 - v0;
+          p = ((lb - 1) + (span > 0 ? (isigiVal - v0) / span : 0.5)) / (n - 1);
+        }}
       }}
     }} else {{
-      let qFrac = 0.0;
-      if (clamped <= q75 && q75 - mid > 1e-6) {{
-        qFrac = bulkFrac * ((clamped - mid) / (q75 - mid));
-      }} else if (hi - q75 > 1e-6) {{
-        qFrac = bulkFrac + (1.0 - bulkFrac) * ((clamped - q75) / (hi - q75));
-      }} else if (hi - mid > 1e-6) {{
-        qFrac = (clamped - mid) / (hi - mid);
+      const lo = Number.isFinite(b && b.min) ? b.min : -3.0;
+      const hi = Number.isFinite(b && b.max) ? b.max : 20.0;
+      const mid = Math.max(lo, Math.min(hi, Number.isFinite(b && b.median) ? b.median : 0.5 * (lo + hi)));
+      const q25 = Number.isFinite(b && b.q25) ? Math.max(lo, Math.min(mid, b.q25)) : 0.5 * (lo + mid);
+      const q75 = Number.isFinite(b && b.q75) ? Math.max(mid, Math.min(hi, b.q75)) : 0.5 * (mid + hi);
+      const clamped = Math.max(lo, Math.min(hi, isigiVal));
+      if (clamped <= lo) p = 0.0;
+      else if (clamped >= hi) p = 1.0;
+      else if (clamped < q25) p = q25 - lo > 1e-6 ? 0.25 * ((clamped - lo) / (q25 - lo)) : 0.25;
+      else if (clamped < mid) p = mid - q25 > 1e-6 ? 0.25 + 0.25 * ((clamped - q25) / (mid - q25)) : 0.50;
+      else if (clamped <= q75) p = q75 - mid > 1e-6 ? 0.50 + 0.25 * ((clamped - mid) / (q75 - mid)) : 0.50;
+      else p = hi - q75 > 1e-6 ? 0.75 + 0.25 * ((clamped - q75) / (hi - q75)) : 1.00;
+    }}
+    p = Math.max(0.0, Math.min(1.0, p));
+    const rawPct = Number.isFinite(state.colorPercentile) ? state.colorPercentile : 0.50;
+    const s = Math.max(0.001, Math.min(0.999, rawPct));
+    const denom = (1.0 - s) * p + s * (1.0 - p);
+    const u = denom > 0 ? ((1.0 - s) * p) / denom : 0.5;
+    const effAlpha = Math.max(0.0, Math.min(1.0, alpha));
+    let r, g, bl;
+    if (u < 0.5) {{
+      const w = (0.5 - u) / 0.5;
+      if (w <= 0.5) {{
+        // Warm Sunlit Champagne-Gold (254, 232, 170) -> Warm Sage-Cream (162, 220, 178)
+        const t = w / 0.5;
+        r = Math.round(254 + (162 - 254) * t);
+        g = Math.round(232 + (220 - 232) * t);
+        bl = Math.round(170 + (178 - 170) * t);
+      }} else {{
+        // Warm Sage-Cream (162, 220, 178) -> Luminous Sea-Teal (20, 184, 166)
+        const t = (w - 0.5) / 0.5;
+        r = Math.round(162 + (20 - 162) * t);
+        g = Math.round(220 + (184 - 220) * t);
+        bl = Math.round(178 + (166 - 178) * t);
       }}
-      qFrac = Math.max(0.0, Math.min(1.0, qFrac));
-      const u = qFrac <= 0.0 ? 0.0 : (qFrac >= 1.0 ? 1.0 : Math.pow(qFrac, knobGamma));
-      if (u <= 0.5) {{
-        // Warm Sunlit Champagne-Gold (254, 232, 170) -> Vivid Solar Tangerine (251, 140, 36)
-        const s = u / 0.5;
-        r = Math.round(254 + (251 - 254) * s);
-        g = Math.round(232 + (140 - 232) * s);
-        bl = Math.round(170 + (36 - 170) * s);
+    }} else {{
+      const w = (u - 0.5) / 0.5;
+      if (w <= 0.5) {{
+        // Warm Sunlit Champagne-Gold (254, 232, 170) -> Warm Golden-Apricot (252, 176, 92)
+        const t = w / 0.5;
+        r = Math.round(254 + (252 - 254) * t);
+        g = Math.round(232 + (176 - 232) * t);
+        bl = Math.round(170 + (92 - 170) * t);
+      }} else if (w <= 0.78) {{
+        // Warm Golden-Apricot (252, 176, 92) -> Vivid Solar Tangerine (251, 140, 36)
+        const t = (w - 0.5) / 0.28;
+        r = Math.round(252 + (251 - 252) * t);
+        g = Math.round(176 + (140 - 176) * t);
+        bl = Math.round(92 + (36 - 92) * t);
       }} else {{
         // Vivid Solar Tangerine (251, 140, 36) -> Fiery Flame-Vermilion (232, 56, 24)
-        const s = (u - 0.5) / 0.5;
-        r = Math.round(251 + (232 - 251) * s);
-        g = Math.round(140 + (56 - 140) * s);
-        bl = Math.round(36 + (24 - 36) * s);
+        const t = (w - 0.78) / 0.22;
+        r = Math.round(251 + (232 - 251) * t);
+        g = Math.round(140 + (56 - 140) * t);
+        bl = Math.round(36 + (24 - 36) * t);
       }}
     }}
     return `rgba(${{r}}, ${{g}}, ${{bl}}, ${{effAlpha.toFixed(3)}})`;
@@ -16475,8 +21287,32 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return getPeakDataAvailability().hasIsigi;
   }}
 
+  function hasFobsSq() {{
+    return getPeakDataAvailability().hasFobsSq;
+  }}
+
   function hasMtzIsigi() {{
     return getPeakDataAvailability().hasMtzIsigi;
+  }}
+
+  function hasMtzFcalcSq() {{
+    return getPeakDataAvailability().hasMtzFcalcSq;
+  }}
+
+  function hasMtzDeltaI() {{
+    return getPeakDataAvailability().hasMtzDeltaI;
+  }}
+
+  function hasIpredIsigi() {{
+    return getPeakDataAvailability().hasIpredIsigi;
+  }}
+
+  function preferredFallbackColorMode() {{
+    if (hasMtzDeltaI() && DATA && DATA.mtz_is_signed_i) return "mtz_delta_i";
+    if (hasIpredIsigi()) return "ipred_isigi";
+    if (hasMtzFcalcSq()) return "mtz_fcalc";
+    if (hasFobsSq()) return "fobs";
+    return "wavelength";
   }}
 
   function hasCarelessResiduals() {{
@@ -16535,8 +21371,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const effA = peakEmphasisAlphaForCategorical(p, alpha);
       return hexToRgba(ORBIT_PALETTE[idx], effA);
     }}
-    if (mode === "mtz_isigi") {{
-      return isigiToColor(peakMtzIsigi(p), alpha, avail.mtzIsigiBounds);
+    if (mode === "fobs") {{
+      return isigiToColor(peakFobsSq(p), alpha, avail.fobsBounds);
+    }}
+    if (mode === "mtz_fcalc") {{
+      return isigiToColor(peakMtzFcalcSq(p), alpha, avail.mtzFcalcBounds);
+    }}
+    if (mode === "mtz_delta_i") {{
+      return isigiToColor(peakMtzDeltaI(p), alpha, avail.mtzDeltaIBounds);
+    }}
+    if (mode === "ipred_isigi") {{
+      return isigiToColor(peakIpredIsigi(p), alpha, avail.ipredIsigiBounds);
     }}
     if (mode === "isigi") {{
       return isigiToColor(peakUnscaledIsigi(p), alpha, avail.isigiBounds);
@@ -16552,75 +21397,123 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function buildColorscaleGradientSpec(mode, crossoverVal) {{
     const prevC = state.colorCrossover;
-    state.colorCrossover = crossoverVal;
+    const prevP = state.colorPercentile;
+    const isQuantMode = typeof isQuantileSnrColorMode === "function"
+      ? isQuantileSnrColorMode(mode)
+      : (mode === "isigi" || mode === "fobs" || mode === "mtz_fcalc" || mode === "mtz_delta_i" || mode === "ipred_isigi");
+    const isPercentileMode = isQuantMode || mode === "residual";
+    if (isPercentileMode) {{
+      const rawPct = Number.isFinite(crossoverVal)
+        ? Math.max(0.0, Math.min(1.0, crossoverVal))
+        : (Number.isFinite(state.colorPercentile) ? Math.max(0.0, Math.min(1.0, state.colorPercentile)) : 0.50);
+      state.colorPercentile = rawPct;
+    }} else {{
+      const rawC = Number.isFinite(crossoverVal) ? crossoverVal : DEFAULT_COLOR_CROSSOVER;
+      state.colorCrossover = Math.max(0.06, Math.min(0.94, rawC));
+    }}
     const c = getColorCrossover();
+    const selPct = Math.max(0.0, Math.min(1.0, Number.isFinite(state.colorPercentile) ? state.colorPercentile : 0.50));
+    const s = Math.max(0.001, Math.min(0.999, selPct));
     const avail = getPeakDataAvailability();
     const stops = [];
     const N = 16;
     let label = "";
     let tooltip = "";
     const fmtCompactMetric = (v) => {{
-      const clean = Math.abs(v) < 0.05 ? 0.0 : v;
+      if (!Number.isFinite(v)) return "0.0";
+      const absRaw = Math.abs(v);
+      const clean = absRaw < 1e-4 ? 0.0 : v;
       const absV = Math.abs(clean);
+      if (absV === 0.0) return "0.0";
+      if (absV >= 1e9) return `${{(clean / 1e9).toFixed(1)}}B`;
+      if (absV >= 1e6) return `${{(clean / 1e6).toFixed(1)}}M`;
       if (absV >= 1000) return `${{(clean / 1000).toFixed(1)}}k`;
       if (absV >= 100) return clean.toFixed(0);
+      if (absV < 0.2) return clean.toFixed(2);
       return clean.toFixed(1);
     }};
-    if (mode === "isigi" || mode === "mtz_isigi") {{
-      const bulkFrac = 0.28;
-      const b = mode === "mtz_isigi"
-        ? (avail.mtzIsigiBounds || {{
-            min: Number.isFinite(avail.mtzIsigiMin) ? avail.mtzIsigiMin : -3.0,
-            q25: Number.isFinite(avail.mtzIsigiQ25) ? avail.mtzIsigiQ25 : 0.0,
-            median: Number.isFinite(avail.mtzIsigiMedian) ? avail.mtzIsigiMedian : 3.0,
-            q75: Number.isFinite(avail.mtzIsigiQ75) ? avail.mtzIsigiQ75 : 7.0,
-            max: Number.isFinite(avail.mtzIsigiMax) ? avail.mtzIsigiMax : 20.0,
-          }})
-        : (avail.isigiBounds || {{
-            min: Number.isFinite(avail.isigiMin) ? avail.isigiMin : -3.0,
-            q25: Number.isFinite(avail.isigiQ25) ? avail.isigiQ25 : 0.0,
-            median: Number.isFinite(avail.isigiMedian) ? avail.isigiMedian : 3.0,
-            q75: Number.isFinite(avail.isigiQ75) ? avail.isigiQ75 : 7.0,
-            max: Number.isFinite(avail.isigiMax) ? avail.isigiMax : 20.0,
-          }});
-      const lo = Number.isFinite(b.min) ? b.min : -3.0;
-      const hi = Number.isFinite(b.max) ? b.max : 20.0;
-      const mid = Math.max(lo, Math.min(hi, Number.isFinite(b.median) ? b.median : 0.5 * (lo + hi)));
-      const q25 = Number.isFinite(b.q25) ? Math.max(lo, Math.min(mid, b.q25)) : 0.5 * (lo + mid);
-      const q75 = Number.isFinite(b.q75) ? Math.max(mid, Math.min(hi, b.q75)) : 0.5 * (mid + hi);
+    const invCdfOf = (b, q) => {{
+      const qc = Math.max(0.0, Math.min(1.0, q));
+      if (b && Array.isArray(b.sorted) && b.sorted.length >= 2) {{
+        const arr = b.sorted;
+        const pos = qc * (arr.length - 1);
+        const i = Math.floor(pos);
+        const rest = pos - i;
+        return arr[i] + rest * (arr[Math.min(arr.length - 1, i + 1)] - arr[i]);
+      }}
+      const lo = Number.isFinite(b && b.min) ? b.min : -3.0;
+      const hi = Number.isFinite(b && b.max) ? b.max : 20.0;
+      const mid = Math.max(lo, Math.min(hi, Number.isFinite(b && b.median) ? b.median : 0.5 * (lo + hi)));
+      const q25 = Number.isFinite(b && b.q25) ? Math.max(lo, Math.min(mid, b.q25)) : 0.5 * (lo + mid);
+      const q75 = Number.isFinite(b && b.q75) ? Math.max(mid, Math.min(hi, b.q75)) : 0.5 * (mid + hi);
+      if (qc <= 0.25) return lo + (qc / 0.25) * (q25 - lo);
+      if (qc <= 0.50) return q25 + ((qc - 0.25) / 0.25) * (mid - q25);
+      if (qc <= 0.75) return mid + ((qc - 0.50) / 0.25) * (q75 - mid);
+      return q75 + ((qc - 0.75) / 0.25) * (hi - q75);
+    }};
+    const linearToPct = (u) => {{
+      const uc = Math.max(0.0, Math.min(1.0, u));
+      const den = s * uc + (1.0 - s) * (1.0 - uc);
+      return den > 0 ? (s * uc) / den : uc;
+    }};
+    const pctRound = Math.round(selPct * 100);
+    if (isQuantMode) {{
+      let b = null;
+      if (mode === "fobs") {{
+        b = avail.fobsBounds || {{ min: 0.0, q25: 0.5, median: 1.0, q75: 2.5, max: 8.0 }};
+      }} else if (mode === "mtz_fcalc") {{
+        b = avail.mtzFcalcBounds || {{ min: 0.0, q25: 0.5, median: 1.0, q75: 2.5, max: 8.0 }};
+      }} else if (mode === "mtz_delta_i") {{
+        b = avail.mtzDeltaIBounds || {{ min: -1.0, q25: -0.25, median: 0.0, q75: 0.25, max: 1.0 }};
+      }} else if (mode === "ipred_isigi") {{
+        b = avail.ipredIsigiBounds || {{ min: 0.0, q25: 1.0, median: 3.0, q75: 7.0, max: 20.0 }};
+      }} else {{
+        b = avail.isigiBounds || {{
+          min: Number.isFinite(avail.isigiMin) ? avail.isigiMin : -3.0,
+          q25: Number.isFinite(avail.isigiQ25) ? avail.isigiQ25 : 0.0,
+          median: Number.isFinite(avail.isigiMedian) ? avail.isigiMedian : 3.0,
+          q75: Number.isFinite(avail.isigiQ75) ? avail.isigiQ75 : 7.0,
+          max: Number.isFinite(avail.isigiMax) ? avail.isigiMax : 20.0,
+        }};
+      }}
+      // Map uniform linear color levels u_k in [0, 1] onto percentiles p(u_k; s) in [0%, 100%] / inverse CDF Q(p)
       for (let k = 0; k <= N; k++) {{
         const u = k / N;
-        let snr;
-        if (u <= 0.5) {{
-          const qFrac = (0.5 - u) / 0.5;
-          snr = qFrac <= bulkFrac
-            ? (mid - (mid - q25) * (qFrac / Math.max(1e-6, bulkFrac)))
-            : (q25 - (q25 - lo) * ((qFrac - bulkFrac) / Math.max(1e-6, 1.0 - bulkFrac)));
-        }} else {{
-          const qFrac = (u - 0.5) / 0.5;
-          snr = qFrac <= bulkFrac
-            ? (mid + (q75 - mid) * (qFrac / Math.max(1e-6, bulkFrac)))
-            : (q75 + (hi - q75) * ((qFrac - bulkFrac) / Math.max(1e-6, 1.0 - bulkFrac)));
-        }}
-        stops.push(`${{isigiToColor(snr, 1.0, b)}} ${{(u * 100).toFixed(1)}}%`);
+        const pStop = linearToPct(u);
+        const valStop = invCdfOf(b, pStop);
+        stops.push(`${{isigiToColor(valStop, 1.0, b)}} ${{(pStop * 100.0).toFixed(1)}}%`);
       }}
-      const prefix = mode === "mtz_isigi" ? ".mtz I/σ" : "I/σ";
-      label = `${{fmtCompactMetric(lo)}} · ${{fmtCompactMetric(mid)}} · ${{fmtCompactMetric(hi)}}`;
-      tooltip = `${{prefix}} quantile-normalized range [${{fmtCompactMetric(lo)}}, ${{fmtCompactMetric(hi)}}] centered at median ${{fmtCompactMetric(mid)}} (bulk IQR [${{fmtCompactMetric(q25)}}, ${{fmtCompactMetric(q75)}}])`;
+      const vLo = selPct <= 0.01 ? invCdfOf(b, 0.0) : invCdfOf(b, linearToPct(0.05));
+      const vMid = invCdfOf(b, selPct);
+      const vHi = selPct >= 0.99 ? invCdfOf(b, 1.0) : invCdfOf(b, linearToPct(0.95));
+      const prefix = mode === "fobs"
+        ? "|F_obs|²"
+        : (mode === "mtz_fcalc"
+          ? (avail.isSignedMtz ? "I_calc (signed)" : "|F_calc|²")
+          : (mode === "mtz_delta_i"
+            ? "ΔI (F−F₀)"
+            : (mode === "ipred_isigi" ? "I_pred/σ (Σ·|F_calc|²/σ_obs)" : "I/σ")));
+      label = `${{fmtCompactMetric(vLo)}} · ${{fmtCompactMetric(vMid)}} (P${{pctRound}}%) · ${{fmtCompactMetric(vHi)}}`;
+      tooltip = `${{prefix}} quantile-normalized range (0–100th percentile inverse CDF): P0%=${{fmtCompactMetric(invCdfOf(b, 0.0))}}, P${{pctRound}}%=${{fmtCompactMetric(vMid)}}, P100%=${{fmtCompactMetric(invCdfOf(b, 1.0))}} (bulk IQR [${{fmtCompactMetric(invCdfOf(b, 0.25))}}, ${{fmtCompactMetric(invCdfOf(b, 0.75))}}])`;
     }} else if (mode === "residual") {{
-      const lo = Number.isFinite(avail.resMin) ? avail.resMin : -3.0;
-      const hi = Number.isFinite(avail.resMax) ? avail.resMax : 3.0;
-      const rawMid = Number.isFinite(avail.resMedian) ? avail.resMedian : avail.resMean;
-      const mid = Number.isFinite(rawMid) ? Math.max(lo, Math.min(hi, rawMid)) : 0.5 * (lo + hi);
+      const rb = avail.resBounds || {{
+        min: Number.isFinite(avail.resMin) ? avail.resMin : -3.0,
+        q25: -1.0,
+        median: Number.isFinite(avail.resMedian) ? avail.resMedian : 0.0,
+        q75: 1.0,
+        max: Number.isFinite(avail.resMax) ? avail.resMax : 3.0,
+      }};
       for (let k = 0; k <= N; k++) {{
         const u = k / N;
-        const res = u <= 0.5
-          ? (lo + (u / 0.5) * (mid - lo))
-          : (mid + ((u - 0.5) / 0.5) * (hi - mid));
-        stops.push(`${{residualToColor(res, 1.0, avail)}} ${{(u * 100).toFixed(1)}}%`);
+        const pStop = linearToPct(u);
+        const valStop = invCdfOf(rb, pStop);
+        stops.push(`${{residualToColor(valStop, 1.0, avail)}} ${{(pStop * 100.0).toFixed(1)}}%`);
       }}
-      label = `${{fmtCompactMetric(lo)}} · ${{fmtCompactMetric(mid)}} · ${{fmtCompactMetric(hi)}}`;
-      tooltip = `ΔI/σ outlier-robust range [${{fmtCompactMetric(lo)}}, ${{fmtCompactMetric(hi)}}] centered at median ${{fmtCompactMetric(mid)}}σ`;
+      const vLo = selPct <= 0.01 ? invCdfOf(rb, 0.0) : invCdfOf(rb, linearToPct(0.05));
+      const vMid = invCdfOf(rb, selPct);
+      const vHi = selPct >= 0.99 ? invCdfOf(rb, 1.0) : invCdfOf(rb, linearToPct(0.95));
+      label = `${{fmtCompactMetric(vLo)}} · ${{fmtCompactMetric(vMid)}} (P${{pctRound}}%) · ${{fmtCompactMetric(vHi)}}`;
+      tooltip = `ΔI/σ 0–100th percentile inverse-CDF scale: P0%=${{fmtCompactMetric(invCdfOf(rb, 0.0))}}, P${{pctRound}}%=${{fmtCompactMetric(vMid)}}σ, P100%=${{fmtCompactMetric(invCdfOf(rb, 1.0))}}`;
     }} else if (mode === "scale") {{
       for (let k = 0; k <= N; k++) {{
         const u = k / N;
@@ -16648,8 +21541,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
       const crossLam = lMin + c * Math.max(0.05, lMax - lMin);
       label = `λ ~ ${{crossLam.toFixed(2)}} Å`;
+      tooltip = `Spectral hue midpoint λ ~ ${{crossLam.toFixed(2)}} Å across [${{lMin.toFixed(2)}}, ${{lMax.toFixed(2)}}] Å (limits set by Wavelength λ [Å] slider)`;
     }}
     state.colorCrossover = prevC;
+    state.colorPercentile = prevP;
     return {{
       gradient: `linear-gradient(90deg, ${{stops.join(", ")}})`,
       label,
@@ -16658,15 +21553,36 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function updateColorscaleSliderGradient() {{
-    const c = getColorCrossover();
-    const spec = buildColorscaleGradientSpec(state.wulffColorMode || "wavelength", c);
+    const activeMode = state.wulffColorMode || "wavelength";
+    const isPctMode = (typeof isQuantileSnrColorMode === "function"
+      ? isQuantileSnrColorMode(activeMode)
+      : (
+          activeMode === "isigi" ||
+          activeMode === "fobs" ||
+          activeMode === "mtz_fcalc" ||
+          activeMode === "mtz_delta_i" ||
+          activeMode === "ipred_isigi"
+        )) || activeMode === "residual";
+    const curVal = isPctMode
+      ? Math.max(0.0, Math.min(1.0, Number.isFinite(state.colorPercentile) ? state.colorPercentile : 0.50))
+      : getColorCrossover();
+    const spec = buildColorscaleGradientSpec(activeMode, curVal);
     if (slColorEmphasis) {{
+      slColorEmphasis.disabled = false;
+      slColorEmphasis.setAttribute("aria-disabled", "false");
+      slColorEmphasis.min = isPctMode ? "0.00" : "0.06";
+      slColorEmphasis.max = isPctMode ? "1.00" : "0.94";
+      slColorEmphasis.value = curVal.toFixed(2);
       slColorEmphasis.style.setProperty("--cs-gradient", spec.gradient);
+      slColorEmphasis.title = spec.tooltip || "Drag across 0–100th percentile to map linear color values onto percentiles / inverse CDF (double-click to reset)";
     }}
-    const lbl = document.getElementById("lbl-color-emphasis");
+    const lbl = typeof document !== "undefined" && document ? document.getElementById("lbl-color-emphasis") : null;
     if (lbl) {{
       lbl.textContent = spec.label;
       lbl.title = spec.tooltip || "";
+    }}
+    if (typeof renderLambdaSnrCarpets === "function") {{
+      renderLambdaSnrCarpets();
     }}
   }}
 
@@ -16676,34 +21592,48 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const btnScope = document.getElementById("btn-wulff-scope");
     const btnFriedel = document.getElementById("btn-wulff-friedel");
     const btnExpand = document.getElementById("btn-wulff-expand");
-    const selColor = document.getElementById("sel-wulff-color");
     const selSpotColor = document.getElementById("sel-spot-color");
     const titleEl = document.getElementById("stereo-title");
     const hasIsigi = hasIntegratedIsigi();
-    const hasMtz = hasMtzIsigi();
+    const hasFobs = typeof hasFobsSq === "function" ? hasFobsSq() : false;
+    const hasMtzFcalc = typeof hasMtzFcalcSq === "function" ? hasMtzFcalcSq() : false;
+    const hasMtzDelta = typeof hasMtzDeltaI === "function" ? hasMtzDeltaI() : false;
+    const hasIpred = typeof hasIpredIsigi === "function" ? hasIpredIsigi() : false;
     const hasRes = hasCarelessResiduals();
     const hasScl = hasCarelessScales();
     if (
       (state.wulffColorMode === "isigi" && !hasIsigi) ||
-      (state.wulffColorMode === "mtz_isigi" && !hasMtz) ||
+      (state.wulffColorMode === "fobs" && !hasFobs) ||
+      (state.wulffColorMode === "mtz_fcalc" && !hasMtzFcalc) ||
+      (state.wulffColorMode === "mtz_delta_i" && !hasMtzDelta) ||
+      (state.wulffColorMode === "ipred_isigi" && !hasIpred) ||
       (state.wulffColorMode === "residual" && !hasRes) ||
       (state.wulffColorMode === "scale" && !hasScl)
     ) {{
-      state.wulffColorMode = hasMtz ? "mtz_isigi" : "wavelength";
+      state.wulffColorMode = typeof preferredFallbackColorMode === "function"
+        ? preferredFallbackColorMode()
+        : (hasMtzFcalc ? "mtz_fcalc" : (hasIsigi ? "isigi" : "wavelength"));
     }}
     if (stereoEl) {{
+      if (typeof ensureDetectorLayoutSynced === "function") {{
+        ensureDetectorLayoutSynced();
+      }}
       stereoEl.classList.toggle("hidden", !state.showStereo);
       stereoEl.classList.toggle("expanded", Boolean(state.wulffExpanded));
     }}
     if (btnTop) btnTop.classList.toggle("active-btn", Boolean(state.showStereo));
     const snrCutActive = isWulffSnrCutActive();
     if (btnScope) {{
-      const isAll = state.wulffScope === "all_runs";
-      btnScope.textContent = isAll ? "All-Runs" : "1-Frame";
-      btnScope.classList.toggle("active-btn", isAll);
-      btnScope.title = isAll
-        ? `Multi-run Wulff spots${{snrCutActive ? ` filtered to I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}} (uncertain I/σ < ${{WULFF_ALL_RUNS_MIN_ISIGI}} spots dimmed on detector)` : ""}}. Click for 1-Frame`
-        : "Single-frame Wulff spots (all detector spots at full brightness). Click for All-Runs";
+      const isAllRuns = state.wulffScope === "all_runs";
+      const isAllPeaks = state.wulffScope === "all_peaks";
+      btnScope.textContent = isAllPeaks ? "All-Peaks" : (isAllRuns ? "All-Runs" : "1-Frame");
+      btnScope.classList.toggle("active-btn", isAllRuns || isAllPeaks);
+      btnScope.classList.toggle("scope-all-peaks", isAllPeaks);
+      btnScope.title = isAllPeaks
+        ? "All reciprocal-space Bragg peaks with d ≥ d_min & λ_min < λ < λ_max (independent of detector & goniometer). Click for 1-Frame"
+        : (isAllRuns
+          ? `Multi-run Wulff spots${{snrCutActive ? ` filtered to I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}} (uncertain I/σ < ${{WULFF_ALL_RUNS_MIN_ISIGI}} spots dimmed on detector)` : ""}}. Click for All-Peaks`
+          : "Single-frame Wulff spots (all detector spots at full brightness). Click for All-Runs");
     }}
     if (btnFriedel) {{
       btnFriedel.classList.toggle("active-btn", Boolean(state.showWulffFriedel));
@@ -16724,19 +21654,49 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       _cachedPlotBox = null;
       _cachedPlotBoxKey = "";
     }}
-    const mtzOptLabel = DATA.mtz_overlay_name
-      ? `Color: .mtz I/σ (${{String(DATA.mtz_overlay_name).slice(0, 18)}})`
-      : "Color: .mtz I/σ";
-    [selColor, selSpotColor].forEach(sel => {{
+    if (typeof ensureDetectorLayoutSynced === "function") {{
+      ensureDetectorLayoutSynced();
+    }}
+    const mtzFullName = (typeof hasExternalMtzOverlay === "function" && hasExternalMtzOverlay())
+      ? String(DATA.mtz_overlay_name || "")
+      : "";
+    const refMtzFullName = String((DATA && DATA.ref_mtz_overlay_name) || "");
+    const isSignedMtz = Boolean(DATA && DATA.mtz_is_signed_i);
+    [selSpotColor].forEach(sel => {{
       if (!sel) return;
       Array.from(sel.options).forEach(opt => {{
         if (opt.value === "isigi") {{
           opt.disabled = !hasIsigi;
+          opt.title = "Instrument measured I_obs / σ_{{I_obs}}";
           opt.style.color = hasIsigi ? "" : "#64748b";
-        }} else if (opt.value === "mtz_isigi") {{
-          opt.disabled = !hasMtz;
-          opt.textContent = mtzOptLabel;
-          opt.style.color = hasMtz ? "" : "#64748b";
+        }} else if (opt.value === "fobs") {{
+          opt.disabled = !hasFobs;
+          opt.textContent = "Color: |F_obs|²";
+          opt.title = "Post-merge Careless wavelength-normalized intensity |F_obs|² (no σ division)";
+          opt.style.color = hasFobs ? "" : "#64748b";
+        }} else if (opt.value === "mtz_fcalc") {{
+          opt.disabled = !hasMtzFcalc;
+          opt.textContent = isSignedMtz ? "Color: I_calc (±)" : "Color: |F_calc|²";
+          opt.title = mtzFullName
+            ? (isSignedMtz
+              ? `Zero-centered signed intensity I_calc from ${{mtzFullName}}`
+              : `Globally scaled |F_calc|² from ${{mtzFullName}} (same scale as |F_obs|²)`)
+            : "Globally scaled |F_calc|² / I_calc from .mtz";
+          opt.style.color = hasMtzFcalc ? "" : "#64748b";
+        }} else if (opt.value === "mtz_delta_i") {{
+          opt.disabled = !hasMtzDelta;
+          opt.textContent = "Color: ΔI (F−F₀)";
+          opt.title = (mtzFullName && refMtzFullName)
+            ? `Shared-scale intensity difference I(${{mtzFullName}}) − I(${{refMtzFullName}}) centered at 0`
+            : "Intensity difference ΔI = I(F) − I(F₀) between primary .mtz and Ref F₀ .mtz (load Ref F₀ in 3D/Wulff bar)";
+          opt.style.color = hasMtzDelta ? "" : "#64748b";
+        }} else if (opt.value === "ipred_isigi") {{
+          opt.disabled = !hasIpred;
+          opt.textContent = "Color: I_pred/σ";
+          opt.title = mtzFullName
+            ? `Post-merge expected SNR Σ(λ)·|F_calc|² / σ_{{I_obs}} within [λ_min, λ_max] (${{mtzFullName}})`
+            : "Post-merge expected SNR Σ(λ)·|F_calc|² / σ_{{I_obs}} within [λ_min, λ_max] (requires Careless merge + .mtz)";
+          opt.style.color = hasIpred ? "" : "#64748b";
         }} else if (opt.value === "residual") {{
           opt.disabled = !hasRes;
           opt.style.color = hasRes ? "" : "#64748b";
@@ -16746,12 +21706,23 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         }}
       }});
       sel.value = state.wulffColorMode || "wavelength";
+      if (mtzFullName && state.wulffColorMode === "mtz_delta_i" && refMtzFullName) {{
+        sel.title = `Spot Color: ΔI (${{mtzFullName}} − ${{refMtzFullName}})`;
+      }} else if (mtzFullName && (state.wulffColorMode === "mtz_fcalc" || state.wulffColorMode === "ipred_isigi")) {{
+        sel.title = `Spot Color (${{mtzFullName}})`;
+      }}
     }});
     if (titleEl) {{
-      const scopeLbl = state.wulffScope === "all_runs"
-        ? (snrCutActive ? `ALL-RUNS · I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}}` : "ALL-RUNS")
-        : "1-FRAME";
-      titleEl.textContent = `WULFF NET · ${{scopeLbl}}`;
+      const scopeLbl = state.wulffScope === "all_peaks"
+        ? "ALL-PEAKS"
+        : (state.wulffScope === "all_runs"
+          ? (snrCutActive ? `ALL-RUNS · I/σ ≥ ${{WULFF_ALL_RUNS_MIN_ISIGI}}` : "ALL-RUNS")
+          : "1-FRAME");
+      const modeTitle = state.stereoViewMode === "recip3d" ? "3D RECIPROCAL SPACE" : "WULFF NET";
+      titleEl.textContent = `${{modeTitle}} · ${{scopeLbl}}`;
+    }}
+    if (typeof syncNodalUI === "function") {{
+      syncNodalUI();
     }}
     updateColorscaleSliderGradient();
     updateMergeScoreboard();
@@ -17084,28 +22055,61 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
     }}
     let mergeStr = "";
-    if (typeof p.careless_residual === "number") {{
-      const rCol = p.careless_residual >= 0 ? "#f43f5e" : "#38bdf8";
-      mergeStr = ` • ΔI/σ=<strong style="color:${{rCol}};">${{p.careless_residual >= 0 ? "+" : ""}}${{p.careless_residual.toFixed(2)}}σ</strong>`;
-      if (typeof p.merged_i === "number" && typeof p.merged_sigi === "number" && p.merged_sigi > 0) {{
-        mergeStr += ` (I_asu=${{p.merged_i.toFixed(1)}}±${{p.merged_sigi.toFixed(1)}})`;
+    const fobsSqVal = peakFobsSq(p);
+    if (Number.isFinite(fobsSqVal)) {{
+      mergeStr += ` • |F_obs|²=<strong style="color:#38bdf8;">${{fobsSqVal.toFixed(2)}}</strong>`;
+      if (typeof p.merged_sigi === "number" && p.merged_sigi > 0) {{
+        mergeStr += ` (±${{p.merged_sigi.toFixed(2)}})`;
       }}
     }}
+    if (typeof p.careless_residual === "number") {{
+      const rCol = p.careless_residual >= 0 ? "#f43f5e" : "#38bdf8";
+      mergeStr += ` • ΔI/σ=<strong style="color:${{rCol}};">${{p.careless_residual >= 0 ? "+" : ""}}${{p.careless_residual.toFixed(2)}}σ</strong>`;
+    }}
     let mtzStr = "";
-    const mtzSnr = peakMtzIsigi(p);
-    if (Number.isFinite(mtzSnr)) {{
-      mtzStr = ` • MTZ I/σ=<strong style="color:#a3e635;">${{mtzSnr.toFixed(1)}}</strong>`;
-      if (typeof p.mtz_i === "number" && typeof p.mtz_sigi === "number") {{
-        mtzStr += ` (${{p.mtz_i.toFixed(1)}}±${{p.mtz_sigi.toFixed(1)}})`;
+    const fcalcSqVal = peakMtzFcalcSq(p);
+    const deltaIVal = peakMtzDeltaI(p);
+    const rawDeltaIVal = peakMtzRawDeltaI(p);
+    const ipredSnrVal = peakIpredIsigi(p);
+    if (Number.isFinite(fcalcSqVal) && hasExternalMtzOverlay()) {{
+      const fcLbl = (DATA && DATA.mtz_is_signed_i) ? "I_calc" : "|F_calc|²";
+      const fcSign = (DATA && DATA.mtz_is_signed_i && fcalcSqVal >= 0) ? "+" : "";
+      mtzStr = ` • ${{fcLbl}}=<strong style="color:#a3e635;">${{fcSign}}${{fcalcSqVal.toFixed(2)}}</strong>`;
+      if (Number.isFinite(deltaIVal)) {{
+        const dCol = deltaIVal >= 0 ? "#fb7185" : "#38bdf8";
+        const dSign = deltaIVal >= 0 ? "+" : "";
+        const rawNote = Number.isFinite(rawDeltaIVal) && Math.abs(rawDeltaIVal) >= 100
+          ? ` (raw ${{rawDeltaIVal >= 0 ? "+" : ""}}${{rawDeltaIVal.toExponential(2)}})`
+          : "";
+        mtzStr += ` • ΔI(F−F₀)=<strong style="color:${{dCol}};">${{dSign}}${{deltaIVal.toFixed(3)}}${{rawNote}}</strong>`;
+      }}
+      if (Number.isFinite(ipredSnrVal)) {{
+        mtzStr += ` • I_pred/σ=<strong style="color:#fbbf24;">${{ipredSnrVal.toFixed(1)}}</strong>`;
+      }}
+    }}
+    let antinodeStr = "";
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && nodalCtrl.hasPhases() && Array.isArray(p.hkl)) {{
+      const aRaw = nodalCtrl.getPeakRawBraggAntinode(p.hkl);
+      if (aRaw) {{
+        const av = Number(aRaw.score) || 0.0;
+        const aCol = av >= 0 ? "#fbbf24" : "#e879f9";
+        const aSgn = av >= 0 ? "+" : "";
+        const aTh = nodalCtrl.resolveBraggAntinodeThreshold();
+        const mLbl = (aTh && aTh.metricLabel) || "Re(F)";
+        const isTop = aRaw.absVal >= (aTh ? aTh.tau - 1e-7 : Infinity);
+        antinodeStr = ` • ${{mLbl}}=<strong style="color:${{aCol}};">${{aSgn}}${{av.toPrecision(3)}}${{isTop ? " ★" : ""}}</strong>`;
       }}
     }}
     const detXVal = typeof p.det_x === "number" ? p.det_x : 0.0;
     const detYVal = typeof p.det_y === "number" ? p.det_y : 0.0;
     const errDeg = typeof p.angular_error_deg === "number" ? p.angular_error_deg : 0.0;
     const harmMult = p.harmonic_multiplicity || 1;
+    const rIdx = Number(p.run_index) || 0;
+    const rMeta = (DATA.frames || [])[rIdx];
+    const runTag = rMeta && rMeta.label ? `${{rMeta.label}} (#${{rIdx + 1}})` : `RUN #${{rIdx + 1}}`;
     setStatusLine(
-      `[BANK #${{p.bank || 1}} • RUN #${{(p.run_index || 0) + 1}}]`,
-      `<strong>(hkl)=<span style="color:var(--accent-gold);">(${{p.hkl.join(", ")}})</span></strong>${{asuStr}}${{bijBadgeStr}} (n=${{p.harmonic_order || 1}}${{harmMult > 1 ? `, mult=${{harmMult}}` : ""}}) • λ=<strong>${{p.wavelength.toFixed(3)}} Å</strong> • d=<strong>${{p.d_spacing.toFixed(3)}} Å</strong>${{intenStr}}${{mtzStr}}${{mergeStr}}${{shapeStr}} • φ=${{detXVal.toFixed(1)}}°, Y=${{detYVal.toFixed(3)}}m, ψ=${{elVal.toFixed(1)}}° • Zones: <span style="color:var(--accent-cyan);">${{zLabels}}</span> (Δθ=${{errDeg.toFixed(3)}}°)`
+      `[BANK #${{p.bank || 1}} • ${{runTag}}]`,
+      `<strong>(hkl)=<span style="color:var(--accent-gold);">(${{p.hkl.join(", ")}})</span></strong>${{asuStr}}${{bijBadgeStr}} (n=${{p.harmonic_order || 1}}${{harmMult > 1 ? `, mult=${{harmMult}}` : ""}}) • λ=<strong>${{p.wavelength.toFixed(3)}} Å</strong> • d=<strong>${{p.d_spacing.toFixed(3)}} Å</strong>${{intenStr}}${{mtzStr}}${{antinodeStr}}${{mergeStr}}${{shapeStr}} • φ=${{detXVal.toFixed(1)}}°, Y=${{detYVal.toFixed(3)}}m, ψ=${{elVal.toFixed(1)}}° • Zones: <span style="color:var(--accent-cyan);">${{zLabels}}</span> (Δθ=${{errDeg.toFixed(3)}}°)`
     );
   }}
 
@@ -17155,9 +22159,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function isPeakVisible(p) {{
-    if (p.mtz_only && state.wulffColorMode !== "mtz_isigi") return false;
-    if (state.wulffColorMode === "mtz_isigi" && !Number.isFinite(peakMtzIsigi(p))) return false;
+    const isMtzMode = typeof isMtzColorMode === "function"
+      ? isMtzColorMode(state.wulffColorMode)
+      : (state.wulffColorMode === "mtz_fcalc" || state.wulffColorMode === "ipred_isigi");
+    if (p.mtz_only && !isMtzMode) return false;
     if (p.wavelength < state.lamMin || p.wavelength > state.lamMax) return false;
+    if (state.wulffColorMode === "fobs" && (typeof peakFobsSq !== "function" || !Number.isFinite(peakFobsSq(p)))) return false;
+    if (state.wulffColorMode === "mtz_fcalc" && (typeof peakMtzFcalcSq !== "function" || !Number.isFinite(peakMtzFcalcSq(p)))) return false;
+    if (state.wulffColorMode === "ipred_isigi" && (typeof peakIpredIsigi !== "function" || !Number.isFinite(peakIpredIsigi(p)))) return false;
     if (typeof p.d_spacing === "number" && p.d_spacing > 0 && typeof state.dMin === "number" && state.dMin > 0) {{
       if (p.d_spacing < state.dMin - 1e-4) return false;
     }}
@@ -17502,17 +22511,290 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const elZones = document.getElementById("val-zones");
     if (elZones) elZones.textContent = zonesText;
     const elGonio = document.getElementById("val-gonio");
+    const gonioPill = document.getElementById("hud-gonio-pill");
+    const btnGonioReset = document.getElementById("btn-gonio-reset");
+    const locks = typeof getGonioAxisLocks === "function" ? getGonioAxisLocks() : [];
+    const anyUnlocked = locks.length > 0 ? locks.some(b => !b) : (state.goniometerLocked === false);
+    state.goniometerLocked = !anyUnlocked;
+    const isOffset = typeof isVirtualGonioMatrixOffset === "function" ? isVirtualGonioMatrixOffset() : false;
+    const fmtVirtGonio = () => (typeof formatVirtualGonioSummary === "function" ? formatVirtualGonioSummary() : "—");
+    if (gonioPill && gonioPill.classList && typeof gonioPill.classList.toggle === "function") {{
+      gonioPill.classList.toggle("unlocked", anyUnlocked);
+      gonioPill.classList.toggle("gonio-virtual-offset", isOffset);
+    }}
+    if (btnGonioReset && btnGonioReset.style) {{
+      btnGonioReset.style.display = (anyUnlocked || isOffset) ? "inline-flex" : "none";
+      btnGonioReset.disabled = !isOffset;
+      btnGonioReset.style.opacity = isOffset ? "1" : "0.42";
+    }}
     let gonioText = "—";
     if (elGonio) {{
       const frames = DATA.frames || [];
       const fIdx = typeof DATA.frame_index === "number" ? DATA.frame_index : 0;
       const curF = frames[fIdx];
-      gonioText = (curF && curF.motor_summary) || DATA.goniometer_summary || "—";
-      elGonio.textContent = gonioText;
+      const baseSummary = (curF && curF.motor_summary) || DATA.goniometer_summary || fmtVirtGonio();
+      gonioText = (anyUnlocked || isOffset) ? fmtVirtGonio() : (baseSummary || fmtVirtGonio());
+      const activeFocused = typeof document !== "undefined" ? document.activeElement : null;
+      const editingInside = Boolean(activeFocused && elGonio.contains && elGonio.contains(activeFocused) && activeFocused.tagName === "INPUT");
+      if (typeof renderGonioAxisChips === "function" && typeof getGoniometerKinematics === "function") {{
+        if (!editingInside) {{
+          renderGonioAxisChips(elGonio);
+        }}
+      }} else {{
+        elGonio.textContent = gonioText || "—";
+      }}
     }}
     syncTopBarTooltips({{ peaksText, nCap, nVis, rmsText, nErr, zonesText, gonioText, zonalRun }});
     drawHistogram(visiblePeaks);
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
+  }}
+
+  function createStylizedLockSvg(isLocked) {{
+    const ns = "http://www.w3.org/2000/svg";
+    const mk = (tag) => (
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(ns, tag)
+        : document.createElement(tag)
+    );
+    const svg = mk("svg");
+    svg.setAttribute("class", "gonio-lock-svg");
+    svg.setAttribute("data-lock-state", isLocked ? "locked" : "unlocked");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "10");
+    svg.setAttribute("height", "10");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    const body = mk("rect");
+    body.setAttribute("x", "3.2");
+    body.setAttribute("y", isLocked ? "7.4" : "7.8");
+    body.setAttribute("width", "9.6");
+    body.setAttribute("height", isLocked ? "6.8" : "6.4");
+    body.setAttribute("rx", "1.5");
+    body.setAttribute("stroke", "currentColor");
+    body.setAttribute("stroke-width", "1.7");
+    if (isLocked) {{
+      body.setAttribute("fill", "currentColor");
+      body.setAttribute("fill-opacity", "0.16");
+    }}
+    svg.appendChild(body);
+
+    const shackle = mk("path");
+    shackle.setAttribute("class", "gonio-lock-shackle");
+    shackle.setAttribute(
+      "d",
+      isLocked
+        ? "M5.3 7.4V5.0a2.7 2.7 0 0 1 5.4 0v2.4"
+        : "M10.7 7.8V4.2a2.7 2.7 0 0 0-5.2-1.0"
+    );
+    shackle.setAttribute("stroke", "currentColor");
+    shackle.setAttribute("stroke-width", "1.7");
+    shackle.setAttribute("stroke-linecap", "round");
+    svg.appendChild(shackle);
+
+    const keyhole = mk("circle");
+    keyhole.setAttribute("cx", "8");
+    keyhole.setAttribute("cy", isLocked ? "10.8" : "11.0");
+    keyhole.setAttribute("r", "0.95");
+    keyhole.setAttribute("fill", "currentColor");
+    svg.appendChild(keyhole);
+    return svg;
+  }}
+
+  function createStylizedChevronSvg(directionUp) {{
+    const ns = "http://www.w3.org/2000/svg";
+    const mk = (tag) => (
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(ns, tag)
+        : document.createElement(tag)
+    );
+    const svg = mk("svg");
+    svg.setAttribute("class", "gonio-step-svg");
+    svg.setAttribute("viewBox", "0 0 10 6");
+    svg.setAttribute("width", "8");
+    svg.setAttribute("height", "6");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const poly = mk("polyline");
+    poly.setAttribute("points", directionUp ? "1.5,4.8 5,1.2 8.5,4.8" : "1.5,1.2 5,4.8 8.5,1.2");
+    poly.setAttribute("stroke", "currentColor");
+    poly.setAttribute("stroke-width", "1.65");
+    poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(poly);
+    return svg;
+  }}
+
+  function renderGonioAxisChips(container) {{
+    if (!container || typeof document === "undefined") return;
+    const kin = getGoniometerKinematics();
+    const angs = syncVirtualGonioFromFrame(false);
+    const locks = getGonioAxisLocks();
+    container.innerHTML = "";
+    const wrap = document.createElement("span");
+    wrap.className = "gonio-dof-list";
+    const stepForEvent = (ev) => (ev && ev.shiftKey ? 5.0 : (ev && ev.altKey ? 0.1 : 1.0));
+    const setDofAngle = (dof, nextAngleDeg) => {{
+      const cur = syncVirtualGonioFromFrame(false).slice();
+      for (const si of dof.stage_indices) cur[si] = nextAngleDeg;
+      applyGoniometerAngleChange(cur, {{ dragging: false }});
+    }};
+    const stepDof = (dof, deltaDeg) => {{
+      const cur = syncVirtualGonioFromFrame(false);
+      const baseV = Number(cur[dof.stage_indices[0]]) || 0.0;
+      setDofAngle(dof, baseV + deltaDeg);
+    }};
+
+    for (let d = 0; d < kin.dofs.length; d++) {{
+      const dof = kin.dofs[d];
+      const isLocked = Boolean(locks[d]);
+      const curDeg = Number(angs[dof.stage_indices[0]]) || 0.0;
+      const chip = document.createElement("span");
+      chip.className = `gonio-dof-chip ${{isLocked ? "locked" : "unlocked"}}`;
+      chip.dataset.dofIndex = String(d);
+      chip.dataset.axisName = dof.name;
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = `gonio-axis-lock-btn ${{isLocked ? "locked" : "unlocked"}}`;
+      lockBtn.setAttribute("aria-pressed", isLocked ? "true" : "false");
+      lockBtn.setAttribute("aria-label", `${{isLocked ? "Unlock" : "Lock"}} ${{dof.name}} (${{dof.short_label}})`);
+      setElementTooltip(
+        lockBtn,
+        isLocked
+          ? `${{dof.name}} (${{dof.short_label}}) LOCKED at ${{curDeg.toFixed(1)}}°: Click to unlock sweeping & angle editing along ${{dof.short_label}}`
+          : `${{dof.name}} (${{dof.short_label}}) UNLOCKED: Dragging 3D / Wulff sweeps ${{dof.short_label}}; click to re-lock ${{dof.short_label}}`
+      );
+      lockBtn.appendChild(createStylizedLockSvg(isLocked));
+      lockBtn.addEventListener("click", (lev) => {{
+        lev.stopPropagation();
+        toggleGonioAxisLock(d);
+      }});
+      chip.appendChild(lockBtn);
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "gonio-dof-name";
+      nameEl.textContent = dof.short_label;
+      chip.appendChild(nameEl);
+
+      const valBtn = document.createElement("span");
+      valBtn.className = "gonio-dof-val";
+      valBtn.textContent = `${{curDeg.toFixed(1)}}°`;
+
+      if (isLocked) {{
+        setElementTooltip(
+          chip,
+          `${{dof.name}} (${{dof.short_label}}) = ${{curDeg.toFixed(1)}}° (locked) — click the lock icon on ${{dof.short_label}} to sweep or edit this axis`
+        );
+        chip.appendChild(valBtn);
+      }} else {{
+        valBtn.tabIndex = 0;
+        setElementTooltip(
+          chip,
+          `${{dof.name}} (${{dof.short_label}}) UNLOCKED: Click angle to type degrees, use chevrons / arrow keys / scroll wheel to step (±1°, Shift ±5°, Alt ±0.1°). Unrestricted 360° range.`
+        );
+        const openInlineEditor = () => {{
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.inputMode = "decimal";
+          inp.className = "gonio-dof-input";
+          inp.value = (Number(syncVirtualGonioFromFrame(false)[dof.stage_indices[0]]) || 0.0).toFixed(2);
+          let finished = false;
+          const commit = (applyVal) => {{
+            if (finished) return;
+            finished = true;
+            if (typeof inp.blur === "function" && typeof document !== "undefined" && document.activeElement === inp) {{
+              inp.blur();
+            }}
+            if (applyVal) {{
+              const parsed = parseFloat(String(inp.value).replace(/°/g, "").trim());
+              if (Number.isFinite(parsed)) {{
+                setDofAngle(dof, parsed);
+                renderGonioAxisChips(container);
+                return;
+              }}
+            }}
+            renderGonioAxisChips(container);
+          }};
+          inp.addEventListener("keydown", (kev) => {{
+            kev.stopPropagation();
+            if (kev.key === "Enter") {{
+              kev.preventDefault();
+              commit(true);
+            }} else if (kev.key === "Escape") {{
+              kev.preventDefault();
+              commit(false);
+            }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
+              kev.preventDefault();
+              const sgn = kev.key === "ArrowUp" ? 1.0 : -1.0;
+              const step = stepForEvent(kev) * sgn;
+              const curVal = parseFloat(String(inp.value).replace(/°/g, "").trim());
+              const baseV = Number.isFinite(curVal)
+                ? curVal
+                : (Number(syncVirtualGonioFromFrame(false)[dof.stage_indices[0]]) || 0.0);
+              const nextV = baseV + step;
+              inp.value = nextV.toFixed(2);
+              setDofAngle(dof, nextV);
+            }}
+          }});
+          inp.addEventListener("blur", () => commit(true));
+          valBtn.replaceWith(inp);
+          inp.focus();
+          if (typeof inp.select === "function") inp.select();
+        }};
+
+        valBtn.addEventListener("click", (cev) => {{
+          cev.stopPropagation();
+          openInlineEditor();
+        }});
+        valBtn.addEventListener("keydown", (kev) => {{
+          if (kev.key === "Enter" || kev.key === " ") {{
+            kev.preventDefault();
+            kev.stopPropagation();
+            openInlineEditor();
+          }} else if (kev.key === "ArrowUp" || kev.key === "ArrowDown") {{
+            kev.preventDefault();
+            kev.stopPropagation();
+            stepDof(dof, (kev.key === "ArrowUp" ? 1.0 : -1.0) * stepForEvent(kev));
+          }}
+        }});
+        chip.appendChild(valBtn);
+
+        const stepCol = document.createElement("span");
+        stepCol.className = "gonio-step-col";
+        const btnUp = document.createElement("button");
+        btnUp.type = "button";
+        btnUp.className = "gonio-step-btn gonio-step-up";
+        btnUp.setAttribute("aria-label", `Increase ${{dof.short_label}}`);
+        btnUp.appendChild(createStylizedChevronSvg(true));
+        btnUp.addEventListener("click", (uev) => {{
+          uev.stopPropagation();
+          stepDof(dof, stepForEvent(uev));
+        }});
+        const btnDown = document.createElement("button");
+        btnDown.type = "button";
+        btnDown.className = "gonio-step-btn gonio-step-down";
+        btnDown.setAttribute("aria-label", `Decrease ${{dof.short_label}}`);
+        btnDown.appendChild(createStylizedChevronSvg(false));
+        btnDown.addEventListener("click", (dev) => {{
+          dev.stopPropagation();
+          stepDof(dof, -stepForEvent(dev));
+        }});
+        stepCol.appendChild(btnUp);
+        stepCol.appendChild(btnDown);
+        chip.appendChild(stepCol);
+
+        chip.addEventListener("wheel", (wev) => {{
+          wev.preventDefault();
+          wev.stopPropagation();
+          const dir = wev.deltaY < 0 ? 1.0 : -1.0;
+          stepDof(dof, dir * stepForEvent(wev));
+        }}, {{ passive: false }});
+      }}
+
+      wrap.appendChild(chip);
+    }}
+    container.appendChild(wrap);
   }}
 
   let _lastBarViewportW = 0;
@@ -17614,7 +22896,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       ctrlPill.style.display = frames.length > 0 ? "flex" : "none";
     }}
     if (gonioPill) {{
-      const hasGonio = frames.length > 0 || (DATA.goniometer_summary && DATA.goniometer_summary !== "—");
+      const hasGonio = (
+        frames.length > 0 ||
+        Boolean(DATA.ub_matrix) ||
+        Boolean(DATA.goniometer_kinematics) ||
+        (DATA.goniometer_summary && DATA.goniometer_summary !== "—")
+      );
       gonioPill.style.display = hasGonio ? "flex" : "none";
     }}
     if (typeof fitHorizontalBars === "function") fitHorizontalBars(true);
@@ -18064,9 +23351,84 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ];
   }}
 
+  let _lastDetLayout = null;
+
+  function ensureDetectorLayoutSynced(wOpt, hOpt) {{
+    if (!detCanvas) return false;
+    let w = Number(wOpt);
+    let h = Number(hOpt);
+    if (!(w > 0 && h > 0)) {{
+      const rect = detCanvas.getBoundingClientRect();
+      w = rect.width;
+      h = rect.height;
+    }}
+    if (!(w > 40 && h > 40)) return false;
+    const box = getDetectorPlotBox(w, h);
+    const prev = _lastDetLayout;
+    if (!prev) {{
+      _lastDetLayout = {{
+        w,
+        h,
+        originX: box.originX,
+        originY: box.originY,
+        plotW: box.plotW,
+        plotH: box.plotH,
+      }};
+      return false;
+    }}
+    if (
+      Math.abs(w - prev.w) < 0.5 &&
+      Math.abs(h - prev.h) < 0.5 &&
+      Math.abs(box.plotW - prev.plotW) < 0.5 &&
+      Math.abs(box.plotH - prev.plotH) < 0.5 &&
+      Math.abs(box.originX - prev.originX) < 0.5 &&
+      Math.abs(box.originY - prev.originY) < 0.5
+    ) {{
+      return false;
+    }}
+    const zoom = Math.max(1e-6, Number(state.detZoom) || 1.0);
+    const prevCx = prev.w * 0.5;
+    const prevCy = prev.h * 0.5;
+    const prevViewCenterX = prev.originX + 0.5 * prev.plotW;
+    const prevViewCenterY = prev.originY + 0.5 * prev.plotH;
+    const prevX0 = prevCx + (prevViewCenterX - prevCx - (Number(state.detPanX) || 0.0)) / zoom;
+    const prevY0 = prevCy + (prevViewCenterY - prevCy - (Number(state.detPanY) || 0.0)) / zoom;
+    const uFocus = (prevX0 - prev.originX) / Math.max(1.0, prev.plotW);
+    const vPlotFocus = (prevY0 - prev.originY) / Math.max(1.0, prev.plotH);
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const viewCenterX = box.originX + 0.5 * box.plotW;
+    const viewCenterY = box.originY + 0.5 * box.plotH;
+    const nextX0 = box.originX + uFocus * box.plotW;
+    const nextY0 = box.originY + vPlotFocus * box.plotH;
+    let nextPanX = (viewCenterX - cx) - (nextX0 - cx) * zoom;
+    const nextPanY = (viewCenterY - cy) - (nextY0 - cy) * zoom;
+    const span360 = box.plotW * zoom;
+    if (span360 > 10.0) {{
+      while (nextPanX > 0.5 * span360) nextPanX -= span360;
+      while (nextPanX < -0.5 * span360) nextPanX += span360;
+    }}
+    state.detPanX = nextPanX;
+    state.detPanY = nextPanY;
+    _lastDetLayout = {{
+      w,
+      h,
+      originX: box.originX,
+      originY: box.originY,
+      plotW: box.plotW,
+      plotH: box.plotH,
+    }};
+    _lastDetRenderSig = "";
+    return true;
+  }}
+
   function getCenteredDetectorAzimuthDeg() {{
     if (!detCanvas) return 0.0;
     const rect = detCanvas.getBoundingClientRect();
+    if (typeof ensureDetectorLayoutSynced === "function") {{
+      ensureDetectorLayoutSynced(rect.width, rect.height);
+    }}
     const w = rect.width || 800;
     const h = rect.height || 500;
     const bounds = getActiveBounds();
@@ -18083,6 +23445,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   function setDetectorCenterAzimuthDeg(chiDeg) {{
     if (!detCanvas) return;
     const rect = detCanvas.getBoundingClientRect();
+    if (typeof ensureDetectorLayoutSynced === "function") {{
+      ensureDetectorLayoutSynced(rect.width, rect.height);
+    }}
     const w = rect.width || 800;
     const h = rect.height || 500;
     const bounds = getActiveBounds();
@@ -18224,13 +23589,49 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.selectedPeakId = null;
       state.selectedPeakObj = null;
       state.activeOrbitId = null;
+    }} else if (state.selectedPeakObj) {{
+      const prevSel = state.selectedPeakObj;
+      const selHkl = Array.isArray(prevSel.hkl) ? prevSel.hkl : null;
+      let rebound = null;
+      const findMatchingPeak = (arr) => {{
+        if (!Array.isArray(arr) || !selHkl) return null;
+        for (let i = 0; i < arr.length; i++) {{
+          const cand = arr[i];
+          if (!cand || !Array.isArray(cand.hkl)) continue;
+          if (
+            cand.hkl[0] === selHkl[0] &&
+            cand.hkl[1] === selHkl[1] &&
+            cand.hkl[2] === selHkl[2] &&
+            (cand.run_index || 0) === (prevSel.run_index || 0) &&
+            (cand.bank === undefined || prevSel.bank === undefined || cand.bank === prevSel.bank)
+          ) {{
+            return cand;
+          }}
+        }}
+        return null;
+      }};
+      rebound = findMatchingPeak(PEAKS) || findMatchingPeak(SAMPLE_PEAKS);
+      if (rebound) {{
+        state.selectedPeakObj = rebound;
+        state.selectedPeakId = rebound.id;
+        state.activeOrbitId = rebound.asu_orbit_id || state.activeOrbitId || null;
+      }}
     }}
+    const fallbackMode = () => (typeof preferredFallbackColorMode === "function"
+      ? preferredFallbackColorMode()
+      : (hasMtzFcalcSq() ? "mtz_fcalc" : "wavelength"));
     if ((state.wulffColorMode === "residual" || state.wulffColorMode === "scale") && !hasMergedCarelessData()) {{
-      state.wulffColorMode = hasMtzIsigi() ? "mtz_isigi" : "wavelength";
-    }} else if (state.wulffColorMode === "mtz_isigi" && !hasMtzIsigi()) {{
-      state.wulffColorMode = "wavelength";
+      state.wulffColorMode = fallbackMode();
+    }} else if (state.wulffColorMode === "fobs" && (typeof hasFobsSq !== "function" || !hasFobsSq())) {{
+      state.wulffColorMode = fallbackMode();
+    }} else if (state.wulffColorMode === "mtz_fcalc" && (typeof hasMtzFcalcSq !== "function" || !hasMtzFcalcSq())) {{
+      state.wulffColorMode = fallbackMode();
+    }} else if (state.wulffColorMode === "mtz_delta_i" && (typeof hasMtzDeltaI !== "function" || !hasMtzDeltaI())) {{
+      state.wulffColorMode = fallbackMode();
+    }} else if (state.wulffColorMode === "ipred_isigi" && (typeof hasIpredIsigi !== "function" || !hasIpredIsigi())) {{
+      state.wulffColorMode = fallbackMode();
     }} else if (state.wulffColorMode === "isigi" && !hasIntegratedIsigi()) {{
-      state.wulffColorMode = hasMtzIsigi() ? "mtz_isigi" : "wavelength";
+      state.wulffColorMode = fallbackMode();
     }}
     syncPeakSourceButtons();
     if (shouldRender) {{
@@ -19376,6 +24777,96 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return wc;
   }}
 
+  // Compute rotated screen mesh for a recorded detector panel under virtual goniometer offset
+  // deltaR = R_virt * R_frame^T so recorded diffraction image content rotates relative to
+  // the stationary physical detector geometry and overlaps cleanly near R_virt == R_frame.
+  function buildWarpedPanelScreenGrid(panel, isSph, shiftAz, deltaR, ki, rFallback, w, h) {{
+    let meshSph = Array.isArray(panel.mesh_sph) && panel.mesh_sph.length >= 2 ? panel.mesh_sph : null;
+    let meshCyl = Array.isArray(panel.mesh) && panel.mesh.length >= 2 ? panel.mesh : null;
+    if (!meshSph) {{
+      if (
+        !Number.isFinite(panel.az_min) || !Number.isFinite(panel.az_max) ||
+        (!Number.isFinite(panel.el_min) && !Number.isFinite(panel.y_min))
+      ) {{
+        return null;
+      }}
+      const nSub = 8;
+      meshSph = [];
+      meshCyl = [];
+      const elMin = Number.isFinite(panel.el_min) ? panel.el_min : (Math.atan2(panel.y_min || -0.2, rFallback) * 180.0 / Math.PI);
+      const elMax = Number.isFinite(panel.el_max) ? panel.el_max : (Math.atan2(panel.y_max || 0.2, rFallback) * 180.0 / Math.PI);
+      const yMin = Number.isFinite(panel.y_min) ? panel.y_min : (rFallback * Math.tan(elMin * Math.PI / 180.0));
+      const yMax = Number.isFinite(panel.y_max) ? panel.y_max : (rFallback * Math.tan(elMax * Math.PI / 180.0));
+      for (let ir = 0; ir <= nSub; ir++) {{
+        const tv = ir / nSub;
+        const elRow = elMax + (elMin - elMax) * tv;
+        const yRow = yMax + (yMin - yMax) * tv;
+        const rowS = [], rowC = [];
+        for (let ic = 0; ic <= nSub; ic++) {{
+          const tu = ic / nSub;
+          const azCol = panel.az_min + (panel.az_max - panel.az_min) * tu;
+          rowS.push([azCol, elRow]);
+          rowC.push([azCol, yRow]);
+        }}
+        meshSph.push(rowS);
+        meshCyl.push(rowC);
+      }}
+    }}
+    const nR = meshSph.length;
+    const nC = meshSph[0].length;
+    const outGrid = new Array(nR);
+    let azRef = null;
+    let validCount = 0;
+    for (let ir = 0; ir < nR; ir++) {{
+      const rowOut = new Array(nC).fill(null);
+      for (let ic = 0; ic < nC; ic++) {{
+        const ptSph = meshSph[ir][ic];
+        if (!ptSph) continue;
+        const azObs = Number(ptSph[0]) || 0.0;
+        const elObs = Number(ptSph[1]) || 0.0;
+        const kfObs = sphDegToLabUnit(azObs, elObs);
+        const sx = kfObs[0] - ki[0];
+        const sy = kfObs[1] - ki[1];
+        const sz = kfObs[2] - ki[2];
+        const sNorm = Math.hypot(sx, sy, sz);
+        if (sNorm < 1e-4) continue;
+        const qObs = [sx / sNorm, sy / sNorm, sz / sNorm];
+        const qVirt = mat3Vec(deltaR, qObs);
+        const kiDotQ = vecDot(ki, qVirt);
+        // Physical outgoing reflection condition: ki . q_hat < 0 (sin theta > 0)
+        if (kiDotQ >= -0.025) continue;
+        const kfVirt = vecUnit([
+          ki[0] - 2.0 * kiDotQ * qVirt[0],
+          ki[1] - 2.0 * kiDotQ * qVirt[1],
+          ki[2] - 2.0 * kiDotQ * qVirt[2],
+        ]);
+        const horiz = Math.hypot(kfVirt[0], kfVirt[2]);
+        if (!isSph && horiz < 0.09) continue;
+        let azVirt = Math.atan2(kfVirt[0], kfVirt[2]) * 180.0 / Math.PI;
+        if (azRef === null) {{
+          azRef = azVirt;
+        }} else {{
+          azVirt = azRef + ((((azVirt - azRef) + 540.0) % 360.0) - 180.0);
+        }}
+        let vertVirt;
+        if (isSph) {{
+          vertVirt = Math.asin(Math.max(-1.0, Math.min(1.0, kfVirt[1]))) * 180.0 / Math.PI;
+        }} else {{
+          const yObs = (meshCyl && meshCyl[ir] && meshCyl[ir][ic]) ? Number(meshCyl[ir][ic][1]) : (rFallback * Math.tan(elObs * Math.PI / 180.0));
+          const yOff = yObs - rFallback * Math.tan(elObs * Math.PI / 180.0);
+          vertVirt = yOff + rFallback * (kfVirt[1] / Math.max(0.09, horiz));
+        }}
+        const scr = detToScreen(azVirt + shiftAz, vertVirt, w, h, 0.0);
+        if (Number.isFinite(scr[0]) && Number.isFinite(scr[1])) {{
+          rowOut[ic] = scr;
+          validCount++;
+        }}
+      }}
+      outGrid[ir] = rowOut;
+    }}
+    return validCount >= 4 ? outGrid : null;
+  }}
+
   // Render a detector bank's native (u, v) pixel canvas directly onto screen coordinates
   // without quantizing through an intermediate screen-aligned (az, el) raster.
   function drawPanelTextureDirect(
@@ -19398,7 +24889,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ph,
     outlineScreenPts,
     alpha,
-    crispTexels
+    crispTexels,
+    warpedSGrid = null,
+    maxQuadSpanPx = Infinity
   ) {{
     if (!texCanvas || alpha <= 0.005) return;
     const W0 = Math.max(1, texCanvas.width);
@@ -19408,7 +24901,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const cornersPts = isSph && panel.corners_sph ? panel.corners_sph : panel.corners;
     const meshPts = isSph && panel.mesh_sph ? panel.mesh_sph : panel.mesh;
     const hasMesh = Array.isArray(meshPts) && meshPts.length >= 2 && Array.isArray(meshPts[0]) && meshPts[0].length >= 2;
-    const SGrid = hasMesh ? meshPts.map(row => row.map(toBase)) : null;
+    const SGrid = warpedSGrid || (hasMesh ? meshPts.map(row => row.map(toBase)) : null);
 
     let C0 = null, C1 = null, C2 = null, C3 = null;
     if (SGrid) {{
@@ -19440,8 +24933,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const W = Math.max(1, srcCanvas.width);
     const H = Math.max(1, srcCanvas.height);
 
-    let useCurvedMesh = false;
-    if (SGrid) {{
+    let useCurvedMesh = Boolean(warpedSGrid);
+    if (!useCurvedMesh && SGrid && C0 && C1 && C2 && C3) {{
       const nRows = SGrid.length - 1;
       const nCols = SGrid[0].length - 1;
       const nonPara = Math.hypot((C3[0] + C1[0] - C2[0]) - C0[0], (C3[1] + C1[1] - C2[1]) - C0[1]);
@@ -19486,11 +24979,24 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
     // Curvilinear mesh: composite into device-aligned scratch bbox with "copy" so
     // semi-transparent dark texels never double-alpha along mesh triangle seams.
-    let bx0 = Math.min(x0, x0 + pw) - 2;
-    let bx1 = Math.max(x0, x0 + pw) + 2;
-    let by0 = Math.min(y0, y0 + ph) - 2;
-    let by1 = Math.max(y0, y0 + ph) + 2;
-    if (outlineScreenPts && outlineScreenPts.length >= 4) {{
+    let bx0 = warpedSGrid ? Infinity : (Math.min(x0, x0 + pw) - 2);
+    let bx1 = warpedSGrid ? -Infinity : (Math.max(x0, x0 + pw) + 2);
+    let by0 = warpedSGrid ? Infinity : (Math.min(y0, y0 + ph) - 2);
+    let by1 = warpedSGrid ? -Infinity : (Math.max(y0, y0 + ph) + 2);
+    if (warpedSGrid) {{
+      for (let ir = 0; ir < SGrid.length; ir++) {{
+        const row = SGrid[ir];
+        for (let ic = 0; ic < row.length; ic++) {{
+          const pt = row[ic];
+          if (!pt) continue;
+          if (pt[0] - 2 < bx0) bx0 = pt[0] - 2;
+          if (pt[0] + 2 > bx1) bx1 = pt[0] + 2;
+          if (pt[1] - 2 < by0) by0 = pt[1] - 2;
+          if (pt[1] + 2 > by1) by1 = pt[1] + 2;
+        }}
+      }}
+      if (!Number.isFinite(bx0) || !Number.isFinite(by0)) return;
+    }} else if (outlineScreenPts && outlineScreenPts.length >= 4) {{
       for (let i = 0; i < outlineScreenPts.length; i++) {{
         const ox = outlineScreenPts[i][0], oy = outlineScreenPts[i][1];
         if (ox - 2 < bx0) bx0 = ox - 2;
@@ -19537,10 +25043,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         const P01 = SGrid[ir][ic + 1];
         const P11 = SGrid[ir + 1][ic + 1];
         const P10 = SGrid[ir + 1][ic];
+        if (!P00 || !P01 || !P11 || !P10) continue;
         const qMinX = Math.min(P00[0], P01[0], P11[0], P10[0]);
         const qMaxX = Math.max(P00[0], P01[0], P11[0], P10[0]);
         const qMinY = Math.min(P00[1], P01[1], P11[1], P10[1]);
         const qMaxY = Math.max(P00[1], P01[1], P11[1], P10[1]);
+        if ((qMaxX - qMinX) > maxQuadSpanPx || (qMaxY - qMinY) > maxQuadSpanPx) continue;
         if (qMaxX < visX0 - 2 || qMinX > visX1 + 2 || qMaxY < visY0 - 2 || qMinY > visY1 + 2) {{
           continue;
         }}
@@ -19665,6 +25173,111 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return _detVisiblePeaksCache;
   }}
 
+  let _detAntiCandSig = "";
+  let _detAntiCandFirst = null;
+  let _detAntiCandCache = [];
+
+  // Ensure every active top-percentile Bragg antinode reflection in the full d >= d_min sphere is evaluated
+  // across all detector banks, even when global PEAKS is capped at 12,000 (initial payload) or 36,000 (dynamic).
+  function getDetectorAntinodeCandidatePeaks() {{
+    const allVisible = getVisibleDetectorPeaks();
+    if (
+      typeof nodalCtrl === "undefined" ||
+      !nodalCtrl ||
+      !nodalCtrl.hasPhases() ||
+      state.peakSource !== "predicted"
+    ) {{
+      return allVisible;
+    }}
+    const firstRef = PEAKS.length > 0 ? PEAKS[0] : null;
+    const dynEp = typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0;
+    const activeRunIdx = typeof state.selectedFrameIndex === "number"
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const nodalSeq = typeof nodalCtrl.getDataSeq === "function" ? nodalCtrl.getDataSeq() : 0;
+    const aThresh = nodalCtrl.resolveBraggAntinodeThreshold();
+    const sig = `${{dynEp}}|${{activeRunIdx}}|${{nodalSeq}}|${{aThresh.tau.toFixed(6)}}|${{allVisible.length}}|${{state.wulffColorMode}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{DATA.mtz_overlay_name || ""}}`;
+    if (_detAntiCandSig === sig && _detAntiCandFirst === firstRef) {{
+      return _detAntiCandCache;
+    }}
+    _detAntiCandSig = sig;
+    _detAntiCandFirst = firstRef;
+
+    const activeMap = typeof nodalCtrl.getActiveBraggAntinodeMap === "function"
+      ? nodalCtrl.getActiveBraggAntinodeMap(aThresh)
+      : null;
+    if (!activeMap || activeMap.size === 0) {{
+      _detAntiCandCache = allVisible;
+      return _detAntiCandCache;
+    }}
+
+    const seenHkl = new Set();
+    for (let i = 0; i < allVisible.length; i++) {{
+      const p = allVisible[i];
+      if (p && Array.isArray(p.hkl) && p.hkl.length === 3) {{
+        seenHkl.add(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`);
+      }}
+    }}
+    const missingHkls = [];
+    activeMap.forEach((rec, hk) => {{
+      if (missingHkls.length >= 2048) return;
+      if (!seenHkl.has(hk) && Array.isArray(rec.hkl) && rec.hkl.length === 3) {{
+        missingHkls.push(rec.hkl);
+      }}
+    }});
+    if (missingHkls.length === 0) {{
+      _detAntiCandCache = allVisible;
+      return _detAntiCandCache;
+    }}
+
+    const ub = getActiveUbMatrix();
+    const Ractive = getActiveGoniometerR();
+    const sMap = (DATA.sample_offset_lab_per_run && typeof DATA.sample_offset_lab_per_run === "object")
+      ? DATA.sample_offset_lab_per_run
+      : null;
+    const sActive = (sMap && Array.isArray(sMap[String(activeRunIdx)]))
+      ? sMap[String(activeRunIdx)]
+      : (Array.isArray(DATA.sample_offset_lab) ? DATA.sample_offset_lab : [0.0, 0.0, 0.0]);
+    const panelsGeom = buildActiveDetectorRaycastPanels(sActive);
+    if (!ub || panelsGeom.length === 0) {{
+      _detAntiCandCache = allVisible;
+      return _detAntiCandCache;
+    }}
+    const dFloor = getDynamicDminFloor();
+    const dMinEff = Math.max(dFloor, Number(state.dMin) || dFloor);
+    const wlMin = Math.max(0.05, Number(state.lamMin) || 2.0);
+    const wlMax = Math.max(wlMin + 0.05, Number(state.lamMax) || 4.5);
+
+    const extraPeaks = raycastRunDirectEwaldShell(
+      ub,
+      buildClientSpaceGroupHelper(),
+      Ractive,
+      sActive,
+      panelsGeom,
+      wlMin,
+      wlMax,
+      dMinEff,
+      activeRunIdx,
+      true,
+      missingHkls.length + 16,
+      null,
+      missingHkls
+    );
+    if (!Array.isArray(extraPeaks) || extraPeaks.length === 0) {{
+      _detAntiCandCache = allVisible;
+      return _detAntiCandCache;
+    }}
+    const merged = allVisible.slice();
+    for (let i = 0; i < extraPeaks.length; i++) {{
+      const ep = extraPeaks[i];
+      ep.id = 2000000 + i;
+      ep._isAntinodeSynthesized = true;
+      if (isPeakVisible(ep)) merged.push(ep);
+    }}
+    _detAntiCandCache = merged;
+    return _detAntiCandCache;
+  }}
+
   function _computePeakLodPriority(p, tieIdx, hasActiveZones, useSnr) {{
     let pri = (typeof p.d_spacing === "number" && Number.isFinite(p.d_spacing) && p.d_spacing > 0)
       ? p.d_spacing
@@ -19704,8 +25317,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const hasActiveZones = Boolean(state.showZoneArcs && state.activeZones && state.activeZones.size > 0);
     const useSnr = (
       state.peakSource === "integrated" ||
-      state.wulffColorMode === "isigi" ||
-      state.wulffColorMode === "mtz_isigi" ||
+      (typeof isQuantileSnrColorMode === "function"
+        ? isQuantileSnrColorMode(state.wulffColorMode)
+        : (state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi")) ||
       state.wulffColorMode === "residual"
     );
 
@@ -20237,6 +25851,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function renderDetectorCanvas(forceRedraw) {{
     const rect = detCanvas.getBoundingClientRect();
+    ensureDetectorLayoutSynced(rect.width, rect.height);
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.max(200, Math.round(rect.width * dpr));
     const targetH = Math.max(200, Math.round(rect.height * dpr));
@@ -20265,6 +25880,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.hiResTextures ? 1 : 0,
       state.showPixelMask ? 1 : 0,
       state.showNodalPoints ? 1 : 0,
+      state.showBraggPeaks === false ? 0 : 1,
+      state.showAntinodes ? 1 : 0,
+      Number(state.antinodePercentile ?? 0.9995).toFixed(6),
+      (typeof nodalCtrl !== "undefined" && nodalCtrl) ? nodalCtrl.getDataSeq() : 0,
       holzKey,
       _panelTexEpoch,
       PANELS.length,
@@ -20272,7 +25891,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.peakSource,
       state.wulffScope,
       state.wulffColorMode,
+      Number(state.colorPercentile ?? 0.50).toFixed(3),
       getColorCrossover().toFixed(3),
+      DATA.mtz_overlay_name || "",
+      DATA.ref_mtz_overlay_name || "",
       state.dMin,
       state.lamMin,
       state.lamMax,
@@ -20287,7 +25909,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.activeOrbitId || "",
       DATA.mtz_overlay_name || "",
       typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0,
-      RgDet[0][0].toFixed(5), RgDet[0][2].toFixed(5), RgDet[2][2].toFixed(5),
+      state.goniometerLocked === false ? 0 : 1,
+      RgDet[0][0].toFixed(5), RgDet[0][1].toFixed(5), RgDet[0][2].toFixed(5),
+      RgDet[1][0].toFixed(5), RgDet[1][1].toFixed(5), RgDet[1][2].toFixed(5),
+      RgDet[2][0].toFixed(5), RgDet[2][1].toFixed(5), RgDet[2][2].toFixed(5),
     ].join("|");
     if (
       !forceRedraw &&
@@ -20349,6 +25974,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     // intermediate grids and parallax hover blits in O(1).
     const marginDev = Math.round(Math.ceil(Math.max(28, 0.35 * 54.0 * (state.parallaxStrength || 1.0) + 8)) * dpr);
     const marginCss = marginDev / dpr;
+    const RframeDet = getFrameTrueGoniometerR();
+    const isWarpedImage = mat3FrobDiff(RgDet, RframeDet) > 1e-4;
+    const gonioLayerSig = isWarpedImage
+      ? [
+          RgDet[0][0].toFixed(4), RgDet[0][1].toFixed(4), RgDet[0][2].toFixed(4),
+          RgDet[1][0].toFixed(4), RgDet[1][1].toFixed(4), RgDet[1][2].toFixed(4),
+          RgDet[2][0].toFixed(4), RgDet[2][1].toFixed(4), RgDet[2][2].toFixed(4),
+        ].join(",")
+      : "locked";
     const layerW = targetW + 2 * marginDev;
     const layerH = targetH + 2 * marginDev;
     const layerKey = [
@@ -20370,6 +26004,7 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showPixelMask ? getActiveRelBorderWidth().toFixed(4) : "0",
       _panelTexEpoch,
       PANELS.length,
+      gonioLayerSig,
     ].join("|");
 
     if (!_detLayerCacheCanvas) {{
@@ -20392,6 +26027,84 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const viewMaxY = h + marginCss;
       const resTag = state.hiResTextures ? "hi" : "lo";
 
+      const deltaRImg = isWarpedImage ? mat3Mul(RgDet, mat3T(RframeDet)) : null;
+      const kiImg = isWarpedImage ? getActiveIncidentBeam() : null;
+      const rFallbackImg = isWarpedImage ? estimateDetectorRadiusM(buildFullFaceDetectorRaycastPanels(getActiveSampleOffsetLab())) : 0.4;
+      const span180Px = Math.abs(detToScreen(180.0, 0.0, w, h, 0.0)[0] - detToScreen(0.0, 0.0, w, h, 0.0)[0]);
+      const maxWarpedQuadPx = Math.max(120.0, span180Px * 0.72);
+
+      // When deltaRImg != I, first draw stationary physical detector bank slates, then rotated image content,
+      // then stationary detector bank outlines & labels so bank geometry stays fixed while image content rotates!
+      if (isWarpedImage) {{
+        azShifts.forEach(shiftAz => {{
+          PANELS.forEach(panel => {{
+            const [vMin, vMax] = getPanelVertRange(panel);
+            const [x0, y0] = detToScreen(panel.az_min + shiftAz, vMax, w, h, 0.0);
+            const [x1, y1] = detToScreen(panel.az_max + shiftAz, vMin, w, h, 0.0);
+            if (
+              Math.max(x0, x1) < viewMinX - 80 ||
+              Math.min(x0, x1) > viewMaxX + 80 ||
+              Math.max(y0, y1) < viewMinY - 80 ||
+              Math.min(y0, y1) > viewMaxY + 80
+            ) return;
+            const outlinePts = isSph && panel.outline_sph ? panel.outline_sph : panel.outline;
+            const outlineScreenPts = (outlinePts && outlinePts.length >= 4)
+              ? outlinePts.map(pt => detToScreen(pt[0] + shiftAz, pt[1], w, h, 0.0))
+              : null;
+            if (outlineScreenPts) {{
+              lctx.beginPath();
+              outlineScreenPts.forEach((pt, idx) => {{
+                if (idx === 0) lctx.moveTo(pt[0], pt[1]);
+                else lctx.lineTo(pt[0], pt[1]);
+              }});
+              lctx.closePath();
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fill();
+            }} else {{
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+            }}
+          }});
+        }});
+        if (state.detAlpha > 0.01) {{
+          azShifts.forEach(shiftAz => {{
+            PANELS.forEach(panel => {{
+              const texCanvas = bankCanvases.get(panel.bank);
+              if (!texCanvas) return;
+              const warpedGrid = buildWarpedPanelScreenGrid(panel, isSph, shiftAz, deltaRImg, kiImg, rFallbackImg, w, h);
+              if (!warpedGrid) return;
+              const [vMin, vMax] = getPanelVertRange(panel);
+              const [x0, y0] = detToScreen(panel.az_min + shiftAz, vMax, w, h, 0.0);
+              const [x1, y1] = detToScreen(panel.az_max + shiftAz, vMin, w, h, 0.0);
+              drawPanelTextureDirect(
+                lctx,
+                texCanvas,
+                `tex_${{panel.bank}}_${{state.heatmapStyle}}_${{resTag}}`,
+                panel,
+                isSph,
+                shiftAz,
+                w,
+                h,
+                dpr,
+                viewMinX,
+                viewMinY,
+                viewMaxX,
+                viewMaxY,
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                null,
+                state.detAlpha * 0.86,
+                Boolean(state.hiResTextures),
+                warpedGrid,
+                maxWarpedQuadPx
+              );
+            }});
+          }});
+        }}
+      }}
+
       azShifts.forEach(shiftAz => {{
         PANELS.forEach(panel => {{
           const [vMin, vMax] = getPanelVertRange(panel);
@@ -20413,46 +26126,50 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
             : null;
 
           const texCanvas = bankCanvases.get(panel.bank);
-          lctx.strokeStyle = texCanvas ? "rgba(56, 189, 248, 0.38)" : "rgba(148, 163, 184, 0.18)";
-          lctx.lineWidth = texCanvas ? 1.1 : 0.7;
+          lctx.strokeStyle = isWarpedImage
+            ? "rgba(251, 191, 36, 0.52)"
+            : (texCanvas ? "rgba(56, 189, 248, 0.38)" : "rgba(148, 163, 184, 0.18)");
+          lctx.lineWidth = texCanvas || isWarpedImage ? 1.15 : 0.7;
 
-          if (outlineScreenPts) {{
-            lctx.beginPath();
-            outlineScreenPts.forEach((pt, idx) => {{
-              if (idx === 0) lctx.moveTo(pt[0], pt[1]);
-              else lctx.lineTo(pt[0], pt[1]);
-            }});
-            lctx.closePath();
-            lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-            lctx.fill();
-          }} else {{
-            lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-            lctx.fillRect(x0, y0, pw, ph);
-          }}
+          if (!isWarpedImage) {{
+            if (outlineScreenPts) {{
+              lctx.beginPath();
+              outlineScreenPts.forEach((pt, idx) => {{
+                if (idx === 0) lctx.moveTo(pt[0], pt[1]);
+                else lctx.lineTo(pt[0], pt[1]);
+              }});
+              lctx.closePath();
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fill();
+            }} else {{
+              lctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+              lctx.fillRect(x0, y0, pw, ph);
+            }}
 
-          if (texCanvas && state.detAlpha > 0.01) {{
-            drawPanelTextureDirect(
-              lctx,
-              texCanvas,
-              `tex_${{panel.bank}}_${{state.heatmapStyle}}_${{resTag}}`,
-              panel,
-              isSph,
-              shiftAz,
-              w,
-              h,
-              dpr,
-              viewMinX,
-              viewMinY,
-              viewMaxX,
-              viewMaxY,
-              x0,
-              y0,
-              pw,
-              ph,
-              outlineScreenPts,
-              state.detAlpha,
-              Boolean(state.hiResTextures)
-            );
+            if (texCanvas && state.detAlpha > 0.01) {{
+              drawPanelTextureDirect(
+                lctx,
+                texCanvas,
+                `tex_${{panel.bank}}_${{state.heatmapStyle}}_${{resTag}}`,
+                panel,
+                isSph,
+                shiftAz,
+                w,
+                h,
+                dpr,
+                viewMinX,
+                viewMinY,
+                viewMaxX,
+                viewMaxY,
+                x0,
+                y0,
+                pw,
+                ph,
+                outlineScreenPts,
+                state.detAlpha,
+                Boolean(state.hiResTextures)
+              );
+            }}
           }}
 
           if (state.showPixelMask) {{
@@ -20561,15 +26278,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     // 3. LAYER 1 (FOREGROUND OVERLAY): Single-Arc Laue Zone Conics [uvw] + HOLZ (±1, ±2) clipped to detector panels
     if (state.showZoneArcs) {{
       const hasPanels = Array.isArray(PANELS) && PANELS.length > 0;
+      const dynZolzActive = isWarpedImage;
       azShifts.forEach(shiftAz => {{
         ZONES.forEach(zone => {{
           if (!state.activeZones.has(zone.zone_id)) return;
           const contSegs = isSph
             ? (zone.continuous_segments_sph || [])
             : (zone.continuous_segments || []);
-          const panelSegs = isSph
-            ? (hasPanels ? (zone.detector_segments_sph || []) : (zone.detector_segments_sph || contSegs))
-            : (hasPanels ? (zone.detector_segments || []) : (zone.detector_segments || contSegs));
+          const panelSegs = dynZolzActive
+            ? getDynamicZolzSegmentsForZone(zone, isSph)
+            : (isSph
+              ? (hasPanels ? (zone.detector_segments_sph || []) : (zone.detector_segments_sph || contSegs))
+              : (hasPanels ? (zone.detector_segments || []) : (zone.detector_segments || contSegs)));
           panelSegs.forEach((seg, sIdx) => {{
             const screenPts = seg.map(pt => detToScreen(pt[0] + shiftAz, pt[1], w, h, OVERLAY_PARALLAX_LAYER));
             drawSingleZoneArc(ctx, screenPts, zone, false, null);
@@ -20653,12 +26373,25 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     ctx.save();
     let dashedActive = false;
     const orbitRefPeak = state.activeOrbitId ? getActiveOrbitReferencePeak() : null;
+    const showOrdinaryDetPeaks = state.showBraggPeaks !== false;
+    const detAntiThreshForPeaks = (
+      !showOrdinaryDetPeaks &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showAntinodes &&
+      nodalCtrl.hasPhases()
+    ) ? nodalCtrl.resolveBraggAntinodeThreshold() : null;
     const shiftList = [0.0, -360.0, 360.0];
     for (let sIdx = 0; sIdx < 3; sIdx++) {{
       const shiftAz = shiftList[sIdx];
       const shiftPxX = affScaleX * shiftAz + affOffsetX;
       for (let pIdx = 0; pIdx < visiblePeaks.length; pIdx++) {{
         const p = visiblePeaks[pIdx];
+        if (!showOrdinaryDetPeaks) {{
+          if (!detAntiThreshForPeaks || !nodalCtrl.getPeakBraggAntinode(p.hkl, detAntiThreshForPeaks)) {{
+            continue;
+          }}
+        }}
         const x = affScaleX * p.det_x + shiftPxX;
         if (x < -30 || x > w + 30) continue;
         const py = getPeakVert(p);
@@ -20675,7 +26408,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
         const r = isHovered ? baseR + 1.8 : (isBijvoetMate ? baseR + 1.6 : (isOrbitMate ? baseR + 1.2 : baseR));
         const isUncertain = !isHovered && !isOrbitMate && isPeakUncertainForScope(p);
-        const isIsigiMode = state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi";
+        const isIsigiMode = typeof isQuantileSnrColorMode === "function"
+          ? isQuantileSnrColorMode(state.wulffColorMode)
+          : (state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi");
         const strokeAlpha = isUncertain
           ? (captured ? 0.20 : 0.09)
           : (captured ? (isIsigiMode ? 1.0 : 0.95) : (isIsigiMode ? 0.55 : 0.42));
@@ -20754,6 +26489,34 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
     }}
     ctx.restore();
+
+    // 4a. ANTINODE DETECTOR LAYER: Signed yellow (+Re) / purple (−Re) rings on top-percentile Bragg reflections
+    if (typeof nodalCtrl !== "undefined" && nodalCtrl && state.showAntinodes) {{
+      const allDetPeaks = getDetectorAntinodeCandidatePeaks();
+      nodalCtrl.renderDetectorAntinodePeaks(ctx, w, h, {{
+        peaks: allDetPeaks,
+        affScaleX,
+        affOffsetX,
+        affScaleY,
+        affOffsetY,
+        baseR,
+        getPeakVert,
+        isPeakHighlighted: isPeakHighlightedTarget,
+      }});
+      const focusPeak = state.hoveredPeakObj || state.selectedPeakObj;
+      if (focusPeak && !queuedTooltipPeakIds.has(focusPeak.id) && nodalCtrl.getPeakBraggAntinode(focusPeak.hkl)) {{
+        const pyF = getPeakVert(focusPeak);
+        for (let sIdx = 0; sIdx < 3; sIdx++) {{
+          const xf = affScaleX * (focusPeak.det_x + shiftList[sIdx]) + affOffsetX;
+          const yf = affScaleY * pyF + affOffsetY;
+          if (xf >= 0 && xf <= w && yf >= 0 && yf <= h) {{
+            queuedTooltipPeakIds.add(focusPeak.id);
+            pendingTooltips.push({{ p: focusPeak, x: xf, y: yf, isHovered: true, isBijvoetMate: false }});
+            break;
+          }}
+        }}
+      }}
+    }}
 
     // 4b. NODAL POINTS LAYER: Big bull's-eye circles (filled with a dot) at Laue zone intersections + {{a*, b*, c*}}
     const pendingNodalTooltips = [];
@@ -20859,7 +26622,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         ? ` ΔI/σ=${{p.careless_residual >= 0 ? "+" : ""}}${{p.careless_residual.toFixed(1)}}σ`
         : "";
       const bijBadge = isBijvoetMate ? " [Bijvoet]" : "";
-      const tag = `(${{p.hkl.join(",")}})${{bijBadge}} λ=${{p.wavelength.toFixed(2)}}Å d=${{p.d_spacing.toFixed(2)}}Å${{resBadge}}`;
+      let antiBadge = "";
+      if (typeof nodalCtrl !== "undefined" && nodalCtrl && state.showAntinodes && Array.isArray(p.hkl)) {{
+        const aHit = nodalCtrl.getPeakBraggAntinode(p.hkl);
+        if (aHit) {{
+          const aSign = (Number(aHit.score) || 0.0) >= 0.0 ? "+" : "";
+          antiBadge = ` [Antinode ${{aSign}}${{Number(aHit.score).toPrecision(3)}}]`;
+        }}
+      }}
+      const tag = `(${{p.hkl.join(",")}})${{bijBadge}} λ=${{p.wavelength.toFixed(2)}}Å d=${{p.d_spacing.toFixed(2)}}Å${{resBadge}}${{antiBadge}}`;
       ctx.save();
       ctx.font = "bold 11px monospace";
       const tw = ctx.measureText(tag).width + 10;
@@ -20983,23 +26754,67 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getActiveGoniometerR() {{
+    const fallbackFrameR = () => {{
+      if (typeof getFrameTrueGoniometerR === "function") return getFrameTrueGoniometerR();
+      if (
+        typeof state !== "undefined" &&
+        typeof state.selectedFrameIndex === "number" &&
+        typeof DATA.frame_index === "number" &&
+        state.selectedFrameIndex !== DATA.frame_index &&
+        DATA.goniometer_R_per_run &&
+        typeof DATA.goniometer_R_per_run === "object"
+      ) {{
+        const Rrun = DATA.goniometer_R_per_run[String(state.selectedFrameIndex)];
+        if (Array.isArray(Rrun) && Rrun.length === 3 && Array.isArray(Rrun[0]) && Rrun[0].length === 3) {{
+          return Rrun;
+        }}
+      }}
+      const R = DATA.goniometer_R;
+      if (Array.isArray(R) && R.length === 3 && Array.isArray(R[0]) && R[0].length === 3) return R;
+      return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    }};
     if (
-      typeof state.selectedFrameIndex === "number" &&
-      typeof DATA.frame_index === "number" &&
-      state.selectedFrameIndex !== DATA.frame_index &&
-      DATA.goniometer_R_per_run &&
-      typeof DATA.goniometer_R_per_run === "object"
+      typeof state !== "undefined" &&
+      typeof syncVirtualGonioFromFrame === "function" &&
+      typeof evalVirtualGoniometerR === "function" &&
+      (state.goniometerLocked === false || Array.isArray(state.gonioAnglesDeg))
     ) {{
-      const Rrun = DATA.goniometer_R_per_run[String(state.selectedFrameIndex)];
-      if (Array.isArray(Rrun) && Rrun.length === 3 && Array.isArray(Rrun[0]) && Rrun[0].length === 3) {{
-        return Rrun;
+      syncVirtualGonioFromFrame(false);
+      if (Array.isArray(state.gonioAnglesDeg) && state.gonioAnglesDeg.length > 0) {{
+        const Rvirt = evalVirtualGoniometerR(state.gonioAnglesDeg);
+        const Rframe = fallbackFrameR();
+        if (state.goniometerLocked === false || mat3FrobDiff(Rvirt, Rframe) > 1e-4) {{
+          return Rvirt;
+        }}
       }}
     }}
-    const R = DATA.goniometer_R;
-    if (Array.isArray(R) && R.length === 3 && Array.isArray(R[0]) && R[0].length === 3) {{
-      return R;
-    }}
-    return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    return fallbackFrameR();
+  }}
+
+  // Project a Lab-frame unit vector directly onto the 2D Wulff sphere using camera yaw/pitch ONLY
+  // (independent of R_gonio, keeping Lab Ewald horns stationary while crystal poles rotate through them).
+  function projectLabUnitToWulff(vLab, cx, cy, R) {{
+    if (!Array.isArray(vLab) || vLab.length < 3) return [cx, cy, 1, 0.0, 1.0];
+    const yawRad = (state.wulffYawDeg || 0.0) * Math.PI / 180.0;
+    const pitchRad = (state.wulffPitchDeg || 0.0) * Math.PI / 180.0;
+    const cyaw = Math.cos(yawRad), syaw = Math.sin(yawRad);
+    const cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
+    const vn = Math.hypot(vLab[0], vLab[1], vLab[2]) || 1.0;
+    const vx = vLab[0] / vn, vy = vLab[1] / vn, vz = vLab[2] / vn;
+    const x1 = vx * cyaw - vz * syaw;
+    const y1 = vy;
+    const z1 = vx * syaw + vz * cyaw;
+    const xCam = x1;
+    const yCam = y1 * cp - z1 * sp;
+    const zCam = y1 * sp + z1 * cp;
+    const D = 2.6;
+    const kD = Math.sqrt(D * D - 1.0);
+    const dist = Math.max(0.5, D - zCam);
+    const persp = kD / dist;
+    const dotScale = (D - 0.2) / dist;
+    const hemi = zCam >= 0 ? 1 : -1;
+    const scale = R * (state.wulffZoom || 1.0);
+    return [cx + xCam * persp * scale, cy - yCam * persp * scale, hemi, zCam, dotScale];
   }}
 
   // Rotate 3D Sample-frame unit vector g=[gx, gy, gz] by right-handed lab camera azimuth wulffYawDeg (around lab +Y)
@@ -21050,6 +26865,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getActiveWulffPeaks() {{
+    if (state.wulffScope === "all_peaks" && typeof getAllReciprocalPeaksPool === "function") {{
+      return getAllReciprocalPeaksPool();
+    }}
     const src = (state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0) ? SAMPLE_PEAKS : PEAKS;
     return src.filter(isPeakVisible);
   }}
@@ -21071,9 +26889,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const mid = Number.isFinite(av.resMedian) ? av.resMedian : (av.resMean || 0.0);
       return Math.abs(p.careless_residual - mid);
     }}
-    if (state.wulffColorMode === "mtz_isigi") {{
-      const mv = peakMtzIsigi(p);
-      if (Number.isFinite(mv)) return Math.abs(mv);
+    if (state.wulffColorMode === "fobs") {{
+      const fv = peakFobsSq(p);
+      if (Number.isFinite(fv)) return Math.abs(fv);
+    }}
+    if (state.wulffColorMode === "mtz_fcalc") {{
+      const mfv = peakMtzFcalcSq(p);
+      if (Number.isFinite(mfv)) return Math.abs(mfv);
+    }}
+    if (state.wulffColorMode === "ipred_isigi") {{
+      const ipv = peakIpredIsigi(p);
+      if (Number.isFinite(ipv)) return Math.abs(ipv);
     }}
     if (typeof p.merged_i === "number" && typeof p.merged_sigi === "number" && p.merged_sigi > 0) {{
       return Math.abs(p.merged_i) / p.merged_sigi;
@@ -21083,15 +26909,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}
 
   function getWulffPoolCache() {{
-    const useAllRuns = state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0;
-    const src = useAllRuns ? SAMPLE_PEAKS : PEAKS;
+    const useAllPeaks = state.wulffScope === "all_peaks" && typeof getAllReciprocalPeaksPool === "function";
+    const allPeaksPool = useAllPeaks ? getAllReciprocalPeaksPool() : null;
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    const planningPool = (!useAllPeaks && planningActive && typeof getPlanningCrystalPool === "function") ? getPlanningCrystalPool() : null;
+    const useAllRuns = !useAllPeaks && !planningPool && state.wulffScope === "all_runs" && SAMPLE_PEAKS.length > 0;
+    const src = allPeaksPool || planningPool || (useAllRuns ? SAMPLE_PEAKS : PEAKS);
     const firstRef = src.length > 0 ? src[0] : null;
     const lastRef = src.length > 0 ? src[src.length - 1] : null;
     const activeFrameIdx = typeof state.selectedFrameIndex === "number"
       ? state.selectedFrameIndex
       : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
     const dynEp = typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0;
-    const sig = `${{dynEp}}|${{useAllRuns ? "all" : "1f"}}|${{src.length}}|${{state.peakSource}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{state.wulffColorMode}}|${{activeFrameIdx}}`;
+    const scopeTag = useAllPeaks ? `allp_${{planningActive ? 1 : 0}}` : (planningPool ? "plan" : (useAllRuns ? "all" : "1f"));
+    const sig = `${{dynEp}}|${{scopeTag}}|${{PEAKS.length}}|${{src.length}}|${{state.peakSource}}|${{state.dMin}}|${{state.lamMin}}|${{state.lamMax}}|${{state.wulffColorMode}}|${{activeFrameIdx}}`;
     if (
       _wulffPoolCache.sig === sig &&
       _wulffPoolCache.firstRef === firstRef &&
@@ -21100,7 +26931,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       return _wulffPoolCache;
     }}
 
-    const rawPeaks = getActiveWulffPeaks();
+    if (!planningPool && !(useAllPeaks && planningActive)) {{
+      for (let i = 0; i < PEAKS.length; i++) {{
+        if (PEAKS[i] && PEAKS[i]._inEwaldHorn === false) PEAKS[i]._inEwaldHorn = undefined;
+      }}
+    }}
+    const rawPeaks = allPeaksPool ? allPeaksPool : (planningPool ? planningPool : getActiveWulffPeaks());
     const observedHklSet = new Set();
     let uniquePeaks = rawPeaks;
     if (useAllRuns && rawPeaks.length > 0) {{
@@ -21145,9 +26981,18 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }}
 
     const sortedD = [];
+    const byHklKey = new Map();
+    const indexByHklKey = new Map();
     for (let i = 0; i < uniquePeaks.length; i++) {{
-      const dv = uniquePeaks[i].d_spacing;
+      const up = uniquePeaks[i];
+      const dv = up.d_spacing;
       if (typeof dv === "number" && Number.isFinite(dv) && dv > 0) sortedD.push(dv);
+      if (Array.isArray(up.hkl) && up.hkl.length === 3) {{
+        const hk = up._hklKey || `${{up.hkl[0]}},${{up.hkl[1]}},${{up.hkl[2]}}`;
+        up._hklKey = hk;
+        byHklKey.set(hk, up);
+        indexByHklKey.set(hk, i);
+      }}
     }}
     sortedD.sort((a, b) => b - a);
 
@@ -21156,9 +27001,189 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _wulffPoolCache.lastRef = lastRef;
     _wulffPoolCache.rawPeaks = rawPeaks;
     _wulffPoolCache.uniquePeaks = uniquePeaks;
+    _wulffPoolCache.byHklKey = byHklKey;
+    _wulffPoolCache.indexByHklKey = indexByHklKey;
     _wulffPoolCache.observedHklSet = observedHklSet;
     _wulffPoolCache.sortedD = sortedD;
+    _wulffPoolCache.recip3dLod = null;
     return _wulffPoolCache;
+  }}
+
+  // Build an integer-dyadic sublattice hierarchy LOD (S = 2^e, h ≡ k ≡ l ≡ 0 mod S) over (h, k, l)
+  // so 3D zoom evaluates screen pixel footprint Δq(z) = z tan(Δθ) relative to a* (real-space coherence
+  // window L_coh(z) = 2π / Δq(z)), preserving exact point-group symmetry with zero fractal parity tiers.
+  function buildRecip3DSpatialLod(uniquePeaks, ub, indexByHklKey) {{
+    const n = Array.isArray(uniquePeaks) ? uniquePeaks.length : 0;
+    if (n === 0 || !ub) {{
+      return {{
+        order: new Int32Array(0),
+        rankOfIdx: new Int32Array(0),
+        mateIdx: new Int32Array(0),
+        levelEnds: new Int32Array(0),
+        levelStride: new Int32Array(0),
+        aStar: 0.05,
+        gx: new Float32Array(0),
+        gy: new Float32Array(0),
+        gz: new Float32Array(0),
+        maxGMag: 0.0,
+        pairedRatio: 0.0,
+      }};
+    }}
+    const gx = new Float32Array(n);
+    const gy = new Float32Array(n);
+    const gz = new Float32Array(n);
+    const gMagArr = new Float32Array(n);
+    const mateIdx = new Int32Array(n);
+    mateIdx.fill(-1);
+
+    const b00 = ub[0][0], b01 = ub[0][1], b02 = ub[0][2];
+    const b10 = ub[1][0], b11 = ub[1][1], b12 = ub[1][2];
+    const b20 = ub[2][0], b21 = ub[2][1], b22 = ub[2][2];
+    const gA = Math.hypot(b00, b10, b20);
+    const gB = Math.hypot(b01, b11, b21);
+    const gC = Math.hypot(b02, b12, b22);
+    const detUb = Math.abs(
+      b00 * (b11 * b22 - b12 * b21) -
+      b01 * (b10 * b22 - b12 * b20) +
+      b02 * (b10 * b21 - b11 * b20)
+    );
+    const aStar = detUb > 1e-12
+      ? Math.cbrt(detUb)
+      : Math.max(1e-5, (gA + gB + gC) / 3.0);
+    let maxGMag = 0.0;
+    let maxH = 1, maxK = 1, maxL = 1;
+    let pairedCount = 0;
+
+    for (let i = 0; i < n; i++) {{
+      const p = uniquePeaks[i];
+      if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      const h = p.hkl[0] | 0, k = p.hkl[1] | 0, l = p.hkl[2] | 0;
+      const ah = Math.abs(h), ak = Math.abs(k), al = Math.abs(l);
+      if (ah > maxH) maxH = ah;
+      if (ak > maxK) maxK = ak;
+      if (al > maxL) maxL = al;
+      const x = b00 * h + b01 * k + b02 * l;
+      const y = b10 * h + b11 * k + b12 * l;
+      const z = b20 * h + b21 * k + b22 * l;
+      gx[i] = x;
+      gy[i] = y;
+      gz[i] = z;
+      const gMag = Math.hypot(x, y, z);
+      gMagArr[i] = gMag;
+      if (gMag > maxGMag) maxGMag = gMag;
+      if (indexByHklKey) {{
+        const fKey = p._friedelKey || `${{-h}},${{-k}},${{-l}}`;
+        const mIdx = indexByHklKey.get(fKey);
+        if (mIdx !== undefined && mIdx !== i) {{
+          mateIdx[i] = mIdx;
+          pairedCount += 1;
+        }}
+      }}
+    }}
+
+    const pairedRatio = n > 0 ? pairedCount / n : 0.0;
+    if (n <= 600) {{
+      const order = new Int32Array(n);
+      const rankOfIdx = new Int32Array(n);
+      for (let i = 0; i < n; i++) {{
+        order[i] = i;
+        rankOfIdx[i] = i;
+      }}
+      return {{
+        order,
+        rankOfIdx,
+        mateIdx,
+        levelEnds: new Int32Array([n]),
+        levelStride: new Int32Array([1]),
+        aStar,
+        gx,
+        gy,
+        gz,
+        maxGMag,
+        pairedRatio,
+      }};
+    }}
+
+    const rules = buildReciprocalSublatticeChain(ub, maxH, maxK, maxL);
+    const numTiers = rules.length;
+    const buckets = new Array(numTiers);
+    for (let t = 0; t < numTiers; t++) buckets[t] = [];
+
+    for (let i = 0; i < n; i++) {{
+      const p = uniquePeaks[i];
+      if (!p || !Array.isArray(p.hkl) || p.hkl.length !== 3) {{
+        buckets[numTiers - 1].push(i);
+        continue;
+      }}
+      const t = classifyHklSublatticeTier(p.hkl[0] | 0, p.hkl[1] | 0, p.hkl[2] | 0, rules);
+      buckets[t].push(i);
+    }}
+
+    const order = new Int32Array(n);
+    const rankOfIdx = new Int32Array(n);
+    const endsList = [];
+    const stridesList = [];
+    let outPos = 0;
+
+    for (let t = 0; t < numTiers; t++) {{
+      const b = buckets[t];
+      if (b.length === 0) continue;
+      b.sort((ia, ib) => {{
+        const da = gMagArr[ia] - gMagArr[ib];
+        if (Math.abs(da) > 1e-7) return da;
+        return ia - ib;
+      }});
+      for (let m = 0; m < b.length; m++) {{
+        const idx = b[m];
+        rankOfIdx[idx] = outPos;
+        order[outPos++] = idx;
+      }}
+      endsList.push(outPos);
+      stridesList.push(rules[t].stride);
+    }}
+
+    const levelEnds = new Int32Array(endsList);
+    const levelStride = new Int32Array(stridesList);
+
+    return {{
+      order,
+      rankOfIdx,
+      mateIdx,
+      levelEnds,
+      levelStride,
+      aStar,
+      gx,
+      gy,
+      gz,
+      maxGMag,
+      pairedRatio,
+    }};
+  }}
+
+  function getRecip3DLodInfo() {{
+    const cache = getWulffPoolCache();
+    const ub = getActiveUbMatrix();
+    const ubSig = ub ? `${{ub[0][0].toFixed(6)}},${{ub[1][1].toFixed(6)}},${{ub[2][2].toFixed(6)}}` : "0";
+    if (!cache.recip3dLod || cache.recip3dLod.ubSig !== ubSig) {{
+      const baseRef = cache.uniquePeaks && cache.uniquePeaks._sameHklLayoutAs;
+      if (
+        baseRef &&
+        _sharedBaseRecip3DLod &&
+        _sharedBaseRecip3DLod.baseRef === baseRef &&
+        _sharedBaseRecip3DLod.ubSig === ubSig &&
+        _sharedBaseRecip3DLod.lod.order.length === cache.uniquePeaks.length
+      ) {{
+        cache.recip3dLod = _sharedBaseRecip3DLod.lod;
+      }} else {{
+        const built = buildRecip3DSpatialLod(cache.uniquePeaks, ub, cache.indexByHklKey);
+        built.ubSig = ubSig;
+        cache.recip3dLod = built;
+        if (baseRef && built.order.length === baseRef.length) {{
+          _sharedBaseRecip3DLod = {{ baseRef, ubSig, lod: built }};
+        }}
+      }}
+    }}
+    return cache.recip3dLod;
   }}
 
   let _wulffPrevRenderedPeaks = [];
@@ -21172,8 +27197,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const hasActiveZones = Boolean(state.showZoneArcs && state.activeZones && state.activeZones.size > 0);
     const useSnr = (
       state.peakSource === "integrated" ||
-      state.wulffColorMode === "isigi" ||
-      state.wulffColorMode === "mtz_isigi" ||
+      (typeof isQuantileSnrColorMode === "function"
+        ? isQuantileSnrColorMode(state.wulffColorMode)
+        : (state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi")) ||
       state.wulffColorMode === "residual"
     );
 
@@ -21393,10 +27419,20 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const hovId = state.hoveredPeakObj ? `${{state.hoveredPeakObj.id}}:${{(state.hoveredPeakObj.hkl || []).join(",")}}` : String(state.hoveredPeakId);
     const selId = state.selectedPeakObj ? `${{state.selectedPeakObj.id}}:${{(state.selectedPeakObj.hkl || []).join(",")}}` : String(state.selectedPeakId);
     const firstRef = uniquePeaks.length > 0 ? uniquePeaks[0] : null;
+    const antiLodActive = Boolean(
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showAntinodes &&
+      nodalCtrl.hasPhases()
+    );
+    const antiLodSig = antiLodActive
+      ? `${{nodalCtrl.getDataSeq()}}:${{Number(state.antinodePercentile ?? 0.9995).toFixed(6)}}`
+      : "0";
+    const showOrdPeaksLod = state.showBraggPeaks !== false;
     const lodSig = [
       pool.sig, zonesKey, isExp ? "exp" : "ins",
       Math.round(R), wZoom.toFixed(4), yawDeg.toFixed(3), pitchDeg.toFixed(3),
-      withFriedel ? 1 : 0, hovId, selId, state.activeOrbitId || "",
+      withFriedel ? 1 : 0, showOrdPeaksLod ? 1 : 0, antiLodSig, hovId, selId, state.activeOrbitId || "",
       Rg[0][0].toFixed(5), Rg[0][2].toFixed(5), Rg[1][1].toFixed(5), Rg[2][0].toFixed(5), Rg[2][2].toFixed(5),
     ].join("|");
     if (_wulffLodCache.sig === lodSig && _wulffLodCache.firstRef === firstRef && _wulffLodCache.value) {{
@@ -21454,10 +27490,28 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       zCapMin = Math.max(-1.0, (2.6 * u2 + Math.sqrt(Math.max(0.0, 1.0 - 5.76 * u2))) / (1.0 + u2) - 0.04);
     }}
 
-    const baseCellPx = isExp ? 18.0 : 21.0;
-    const cellPx = wZoom >= 14.0
-      ? 0.0
-      : (wZoom <= 5.0 ? baseCellPx : baseCellPx * ((14.0 - wZoom) / 9.0));
+    const isAllPeaksLod = state.wulffScope === "all_peaks" || (typeof isVirtualGonioPlanningActive === "function" && isVirtualGonioPlanningActive());
+    const baseCellPx = isAllPeaksLod
+      ? 4.2 * Math.sqrt(Math.max(64.0, R))
+      : (isExp ? 18.0 : 21.0);
+    let cellPx = 0.0;
+    if (wZoom < 14.0) {{
+      if (isAllPeaksLod) {{
+        // Smooth, monotonic crystal-cone angular LOD in All-Peaks (zero screen-grid popping):
+        // keeps a clean low-index framework when zoomed out and progressively subdivides cones on zoom-in.
+        if (wZoom < 1.0) {{
+          cellPx = baseCellPx * Math.pow(1.0 / Math.max(0.50, wZoom), 1.55);
+        }} else if (wZoom < 10.5) {{
+          cellPx = baseCellPx * Math.pow((10.5 - wZoom) / 9.5, 1.15);
+        }}
+      }} else if (wZoom < 1.0) {{
+        cellPx = baseCellPx * Math.pow(1.0 / Math.max(0.55, wZoom), 0.55);
+      }} else if (wZoom <= 5.0) {{
+        cellPx = baseCellPx;
+      }} else {{
+        cellPx = baseCellPx * ((14.0 - wZoom) / 9.0);
+      }}
+    }}
 
     const {{
       n, qxArr, qyArr, qzArr, dArr,
@@ -21473,62 +27527,94 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     let stoppedAny = false;
     let minKeptD = Infinity;
 
-    while (spIdx > 0) {{
-      const u = stack[--spIdx];
-      if (maxD[u] < activeDmin - 1e-5) continue;
+    if (showOrdPeaksLod) {{
+      while (spIdx > 0) {{
+        const u = stack[--spIdx];
+        if (maxD[u] < activeDmin - 1e-5) continue;
 
-      const zCenter = cxArr[u] * fwdCx + cyArr[u] * fwdCy + czArr[u] * fwdCz;
-      const rc = rChord[u];
-      const zBest = (withFriedel ? Math.abs(zCenter) : zCenter) + rc;
-      if (useCapCull && zBest < zCapMin) continue;
-      const whollyInCap = !useCapCull || ((withFriedel ? Math.abs(zCenter) : zCenter) - rc >= zCapMin);
+        const zCenter = cxArr[u] * fwdCx + cyArr[u] * fwdCy + czArr[u] * fwdCz;
+        const rc = rChord[u];
+        const zBest = (withFriedel ? Math.abs(zCenter) : zCenter) + rc;
+        if (useCapCull && zBest < zCapMin) continue;
+        const whollyInCap = !useCapCull || ((withFriedel ? Math.abs(zCenter) : zCenter) - rc >= zCapMin);
 
-      const L = leftChild[u];
-      if (L < 0) {{
-        const pIdx = repIdx[u];
-        const dv = dArr[pIdx];
-        if (dv < activeDmin - 1e-5) continue;
-        if (useCapCull) {{
-          const zp = qxArr[pIdx] * fwdCx + qyArr[pIdx] * fwdCy + qzArr[pIdx] * fwdCz;
-          if ((withFriedel ? Math.abs(zp) : zp) < zCapMin) continue;
-        }}
-        inCapCount += 1;
-        if (!keptMask[pIdx]) {{
-          keptMask[pIdx] = 1;
-          outIndices.push(pIdx);
-          if (dv < minKeptD) minKeptD = dv;
-        }}
-        continue;
-      }}
-
-      const zNear = Math.min(1.0, zBest);
-      const pxScale = (2.4 * R * wZoom) / Math.max(0.5, 2.6 - zNear);
-      const diamPx = 2.0 * Math.max(rc, canRadius[u]) * pxScale;
-      if (cellPx > 0.0 && whollyInCap && diamPx <= cellPx) {{
-        const pIdx = repIdx[u];
-        inCapCount += subCount[u];
-        if (subCount[u] > 1) stoppedAny = true;
-        if (!keptMask[pIdx]) {{
-          keptMask[pIdx] = 1;
-          outIndices.push(pIdx);
+        const L = leftChild[u];
+        if (L < 0) {{
+          const pIdx = repIdx[u];
           const dv = dArr[pIdx];
-          if (dv < minKeptD) minKeptD = dv;
+          if (dv < activeDmin - 1e-5) continue;
+          if (useCapCull) {{
+            const zp = qxArr[pIdx] * fwdCx + qyArr[pIdx] * fwdCy + qzArr[pIdx] * fwdCz;
+            if ((withFriedel ? Math.abs(zp) : zp) < zCapMin) continue;
+          }}
+          inCapCount += 1;
+          if (!keptMask[pIdx]) {{
+            keptMask[pIdx] = 1;
+            outIndices.push(pIdx);
+            if (dv < minKeptD) minKeptD = dv;
+          }}
+          continue;
         }}
-        continue;
-      }}
 
-      if (spIdx + 2 >= stack.length) {{
-        const bigger = new Int32Array(stack.length * 2);
-        bigger.set(stack);
-        stack = bigger;
-        bvh.stack = bigger;
+        // In All-Peaks mode, keep pxScale and cone subdivision strictly view-orientation invariant
+        // so rotating the sphere never pops spots in/out or explodes cones at the horizon rim!
+        const zNear = isAllPeaksLod ? 0.5 : Math.min(1.0, zBest);
+        const pxScale = (2.4 * R * wZoom) / Math.max(0.5, 2.6 - zNear);
+        const diamPx = 2.0 * Math.max(rc, canRadius[u]) * pxScale;
+        const repCandidate = repIdx[u];
+        const repD = dArr[repCandidate];
+        if (cellPx > 0.0 && (isAllPeaksLod || whollyInCap) && diamPx <= cellPx && repD >= activeDmin - 1e-5) {{
+          let repInCap = true;
+          if (useCapCull) {{
+            const zp = qxArr[repCandidate] * fwdCx + qyArr[repCandidate] * fwdCy + qzArr[repCandidate] * fwdCz;
+            repInCap = (withFriedel ? Math.abs(zp) : zp) >= zCapMin;
+          }}
+          if (repInCap) {{
+            inCapCount += subCount[u];
+            if (subCount[u] > 1) stoppedAny = true;
+            if (!keptMask[repCandidate]) {{
+              keptMask[repCandidate] = 1;
+              outIndices.push(repCandidate);
+              if (repD < minKeptD) minKeptD = repD;
+            }}
+          }}
+          continue;
+        }}
+
+        if (spIdx + 2 >= stack.length) {{
+          const bigger = new Int32Array(stack.length * 2);
+          bigger.set(stack);
+          stack = bigger;
+          bvh.stack = bigger;
+        }}
+        stack[spIdx++] = rightChild[u];
+        stack[spIdx++] = L;
       }}
-      stack[spIdx++] = rightChild[u];
-      stack[spIdx++] = L;
+    }}
+
+    // Always force-include Antinode-highlighted reflections in O(|activeAntinode|) so global top-percentile
+    // reflections are never hidden by LOD and remain visible when Peaks is toggled off!
+    if (antiLodActive && typeof nodalCtrl.getActiveBraggAntinodeMap === "function") {{
+      const aThLod = nodalCtrl.resolveBraggAntinodeThreshold();
+      const aMap = nodalCtrl.getActiveBraggAntinodeMap(aThLod);
+      const idxMap = pool.indexByHklKey;
+      if (aMap && aMap.size > 0 && idxMap) {{
+        aMap.forEach((aHit, hk) => {{
+          let pIdx = idxMap.get(hk);
+          if (pIdx === undefined && withFriedel && aHit.friedelKey) {{
+            pIdx = idxMap.get(aHit.friedelKey);
+          }}
+          if (pIdx !== undefined && !keptMask[pIdx]) {{
+            keptMask[pIdx] = 1;
+            outIndices.push(pIdx);
+            if (dArr[pIdx] < minKeptD) minKeptD = dArr[pIdx];
+          }}
+        }});
+      }}
     }}
 
     const activeOrb = state.activeOrbitId;
-    if (state.hoveredPeakId !== null || state.selectedPeakId !== null || state.hoveredPeakObj || state.selectedPeakObj || activeOrb) {{
+    if (showOrdPeaksLod && (state.hoveredPeakId !== null || state.selectedPeakId !== null || state.hoveredPeakObj || state.selectedPeakObj || activeOrb)) {{
       for (let i = 0; i < n; i++) {{
         if (keptMask[i]) continue;
         const p = uniquePeaks[i];
@@ -21572,9 +27658,497 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return resVal;
   }}
 
-  // Render Convex 3D Wulff Sphere (Corner Inset or Expanded Popout)
+  // --- Antinode Peak Detector-Panel In-View Check ---
+  // Returns true when a reflection (d >= d_min, lam_min < lam < lam_max) is currently on active detector panels.
+  const _antiInViewSetCache = {{ sig: "", set: new Set() }};
+
+  function _rayHitsActiveDetector3D(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels, selBank) {{
+    if (fullPanels.length > 0) {{
+      const hit = raycastSingleDirToFullPanels(kfx, kfy, kfz, sx0, sy0, sz0, fullPanels);
+      if (!hit || !hit.hit) return null;
+      if (selBank !== null && selBank !== undefined && hit.bid !== selBank) return null;
+      return hit.bid;
+    }}
+    if (Array.isArray(PANELS) && PANELS.length > 0) {{
+      const azDeg = Math.atan2(kfx, kfz) * 180.0 / Math.PI;
+      const elDeg = Math.asin(Math.max(-1.0, Math.min(1.0, kfy))) * 180.0 / Math.PI;
+      for (let i = 0; i < PANELS.length; i++) {{
+        const p = PANELS[i];
+        if (selBank !== null && selBank !== undefined && p.bank !== selBank) continue;
+        const azMin = Number.isFinite(p.az_min) ? p.az_min : (Number.isFinite(p.x_min) ? p.x_min : NaN);
+        const azMax = Number.isFinite(p.az_max) ? p.az_max : (Number.isFinite(p.x_max) ? p.x_max : NaN);
+        const elMin = Number.isFinite(p.el_min) ? p.el_min : NaN;
+        const elMax = Number.isFinite(p.el_max) ? p.el_max : NaN;
+        if (
+          Number.isFinite(azMin) && Number.isFinite(azMax) &&
+          Number.isFinite(elMin) && Number.isFinite(elMax)
+        ) {{
+          if (elDeg < elMin - 1e-4 || elDeg > elMax + 1e-4) continue;
+          if (
+            (azDeg >= azMin - 1e-4 && azDeg <= azMax + 1e-4) ||
+            (azDeg + 360.0 >= azMin - 1e-4 && azDeg + 360.0 <= azMax + 1e-4) ||
+            (azDeg - 360.0 >= azMin - 1e-4 && azDeg - 360.0 <= azMax + 1e-4)
+          ) {{
+            return p.bank;
+          }}
+        }}
+      }}
+    }}
+    return null;
+  }}
+
+  function _getInViewHklSet() {{
+    const activeFrameIdx = typeof state.selectedFrameIndex === "number"
+      ? state.selectedFrameIndex
+      : (typeof DATA.frame_index === "number" ? DATA.frame_index : 0);
+    const sig = [
+      PEAKS.length,
+      state.peakSource,
+      state.dMin,
+      state.lamMin,
+      state.lamMax,
+      state.selectedBank === null ? "all" : state.selectedBank,
+      activeFrameIdx,
+    ].join("|");
+    if (_antiInViewSetCache.sig === sig) return _antiInViewSetCache.set;
+    const set = new Set();
+    for (let i = 0; i < PEAKS.length; i++) {{
+      const p = PEAKS[i];
+      if (!p || !isPeakVisible(p) || !Array.isArray(p.hkl) || p.hkl.length !== 3) continue;
+      set.add(`${{p.hkl[0]}},${{p.hkl[1]}},${{p.hkl[2]}}`);
+    }}
+    _antiInViewSetCache.sig = sig;
+    _antiInViewSetCache.set = set;
+    return set;
+  }}
+
+  function isAntinodePeakInView3D(gVec, hkKey, isFriedel) {{
+    if (!Array.isArray(gVec) || gVec.length < 3) return false;
+    const gn = Math.hypot(gVec[0], gVec[1], gVec[2]);
+    if (!(gn > 1e-7)) return false;
+    const dVal = 1.0 / gn;
+    const dMin = Math.max(0.05, Number(state.dMin) || 0.0);
+    const lamMin = Math.max(0.0, Number(state.lamMin) || 0.0);
+    const lamMax = Math.max(0.0, Number(state.lamMax) || 99.0);
+    if (dVal < dMin - 1e-4 || lamMin >= lamMax - 1e-6 || 2.0 * dVal <= lamMin + 1e-6) {{
+      return false;
+    }}
+
+    const planningActive = typeof isVirtualGonioPlanningActive === "function" ? isVirtualGonioPlanningActive() : false;
+    if (!planningActive && !isFriedel && hkKey && _getInViewHklSet().has(hkKey)) {{
+      return true;
+    }}
+
+    const Rg = getActiveGoniometerR();
+    const ki = getActiveIncidentBeam();
+    const sLab = getActiveSampleOffsetLab();
+    const fullPanels = buildFullFaceDetectorRaycastPanels(sLab);
+    const selBank = state.selectedBank;
+    const hasDetectorGeom = fullPanels.length > 0 || (Array.isArray(PANELS) && PANELS.length > 0);
+
+    const gLab = mat3Vec(Rg, gVec);
+    const sinThNow = -(ki[0] * gLab[0] + ki[1] * gLab[1] + ki[2] * gLab[2]) / gn;
+    if (sinThNow > 1e-4 && sinThNow < 0.9999) {{
+      const lamNow = 2.0 * sinThNow * dVal;
+      if (lamNow >= lamMin - 1e-4 && lamNow <= lamMax + 1e-4) {{
+        if (hasDetectorGeom) {{
+          const sx0 = Number(sLab[0]) || 0.0, sy0 = Number(sLab[1]) || 0.0, sz0 = Number(sLab[2]) || 0.0;
+          const kfx = ki[0] + 2.0 * sinThNow * gLab[0] / gn;
+          const kfy = ki[1] + 2.0 * sinThNow * gLab[1] / gn;
+          const kfz = ki[2] + 2.0 * sinThNow * gLab[2] / gn;
+          const kfn = Math.hypot(kfx, kfy, kfz) || 1.0;
+          if (_rayHitsActiveDetector3D(kfx / kfn, kfy / kfn, kfz / kfn, sx0, sy0, sz0, fullPanels, selBank) !== null) {{
+            return true;
+          }}
+        }} else if (planningActive) {{
+          return true;
+        }}
+      }}
+    }}
+    return false;
+  }}
+
+  // --- Discrete Bragg Spin-Flip Interference Antinodes & 3D Reciprocal Lattice Controller ---
+  {nodal_surfaces_js}
+
+  const nodalCtrl = typeof createNodalSurfacesController === "function"
+    ? createNodalSurfacesController({{
+        initialNodalData: (DATA && DATA.nodal_data) ? DATA.nodal_data : null,
+        state,
+        mat3Mul,
+        mat3Inv,
+        mat3Vec,
+        getActiveGoniometerR,
+        getActiveUbMatrix,
+        getActiveIncidentBeam,
+        getActiveSampleOffsetLab,
+        buildFullFaceDetectorRaycastPanels,
+        projectRayToDetectorWithGap,
+        isSphericalDetectorView: () => state.projection === "spherical",
+        detToScreen,
+        projectToWulff,
+        getColorCrossover,
+        getActiveZoneObjects: () => getActiveZoneObjectsCached(),
+        getLabEwaldHorns,
+        getRecip3DPeakPool: () => getWulffPoolCache().uniquePeaks,
+        getRecip3DLodInfo,
+        isAntinodePeakInView3D,
+        getPeakByHklKey: (hk) => {{
+          const mp = getWulffPoolCache().byHklKey;
+          return mp ? (mp.get(hk) || null) : null;
+        }},
+        getWulffVisiblePool: () => getWulffLodState(Boolean(state.wulffExpanded)),
+        getWulffPeakColor: (p) => peakStrokeColor(p, 0.92),
+        isSameReflection,
+        setStatusLine,
+        getMtzOverlaySig: () => `${{DATA.mtz_overlay_name || ""}}|${{DATA.ref_mtz_overlay_name || ""}}|${{DATA.mtz_overlay_matched || 0}}|${{DATA.mtz_is_signed_i ? 1 : 0}}`,
+        onUpdated: (nd, doc) => {{
+          DATA.nodal_data = nd || null;
+          const prevRefName = DATA.ref_mtz_overlay_name || null;
+          if (doc && doc.ref_mtz_overlay_name !== undefined) {{
+            DATA.ref_mtz_overlay_name = doc.ref_mtz_overlay_name || null;
+          }} else {{
+            DATA.ref_mtz_overlay_name = (nd && nd.ref_name) ? nd.ref_name : null;
+          }}
+          if (doc && doc.ref_mtz_i_asu_lookup !== undefined) {{
+            DATA.ref_mtz_i_asu_lookup = doc.ref_mtz_i_asu_lookup || null;
+            _baselineMeasCache.refMtzIAsuLookup = DATA.ref_mtz_i_asu_lookup;
+          }} else if (!DATA.ref_mtz_overlay_name) {{
+            DATA.ref_mtz_i_asu_lookup = null;
+            _baselineMeasCache.refMtzIAsuLookup = null;
+          }}
+          if (doc && doc.ref_mtz_i_exact_lookup !== undefined) {{
+            DATA.ref_mtz_i_exact_lookup = doc.ref_mtz_i_exact_lookup || null;
+            _baselineMeasCache.refMtzIExactLookup = DATA.ref_mtz_i_exact_lookup;
+          }} else if (!DATA.ref_mtz_overlay_name) {{
+            DATA.ref_mtz_i_exact_lookup = null;
+            _baselineMeasCache.refMtzIExactLookup = null;
+          }}
+          if (nd && nd.heterodyne_mode) {{
+            state.heterodyneMode = String(nd.heterodyne_mode);
+          }}
+          _peakDataAvailabilitySig = "";
+          _planningPoolCacheSig = "";
+          _planningMergedSig = "";
+          _allPeaksPoolCacheSig = "";
+          _allPeaksMergedSig = "";
+          _sharedBaseRecip3DLod = null;
+          // When Ref F₀ is freshly loaded on an intensity-only or signed .mtz, auto-activate ΔI (F−F₀)
+          if (
+            DATA.ref_mtz_overlay_name &&
+            DATA.ref_mtz_overlay_name !== prevRefName &&
+            (!nd || !nd.has_phases || DATA.mtz_is_signed_i) &&
+            hasMtzDeltaI()
+          ) {{
+            state.wulffColorMode = "mtz_delta_i";
+          }}
+          syncNodalUI();
+          syncWulffUI();
+          if (state.selectedPeakObj) {{
+            updatePeakInspector(state.selectedPeakObj);
+          }}
+          _lastDetRenderSig = "";
+          _lastWulffRenderSig = "";
+          renderStereoInset(true);
+          renderDetector();
+        }},
+      }})
+    : null;
+
+  if (nodalCtrl && DATA && DATA.nodal_data) {{
+    nodalCtrl.setNodalData(DATA.nodal_data);
+  }}
+
+  let _mtzLoadingState = {{ active: false, name: "" }};
+  let _refMtzLoadingState = {{ active: false, name: "" }};
+
+  function updateMtzStatusBadge(loading = false, loadingName = "") {{
+    _mtzLoadingState = {{
+      active: Boolean(loading),
+      name: loadingName ? String(loadingName) : "",
+    }};
+    const badge = document.getElementById("mtz-status-badge");
+    if (!badge) return;
+    if (_mtzLoadingState.active) {{
+      const nm = _mtzLoadingState.name || "structure factors";
+      badge.textContent = `MTZ: ${{nm}}…`;
+      badge.title = `Loading .mtz file: ${{nm}}`;
+      badge.classList.remove("hidden");
+      badge.classList.add("loading");
+    }} else if (DATA && DATA.mtz_overlay_name) {{
+      const nm = String(DATA.mtz_overlay_name);
+      const phiNote = DATA.mtz_has_phases
+        ? ` • phases (${{DATA.mtz_phi_column || "PHI"}})`
+        : "";
+      const refNote = Number(DATA.mtz_overlay_reflections) > 0
+        ? ` • ${{DATA.mtz_overlay_reflections}} refls`
+        : "";
+      badge.textContent = `MTZ: ${{nm}}`;
+      badge.title = `Loaded .mtz: ${{nm}}${{refNote}}${{phiNote}}`;
+      badge.classList.remove("hidden", "loading");
+    }} else {{
+      badge.textContent = "";
+      badge.title = "Loaded structure-factor .mtz file";
+      badge.classList.remove("loading");
+      badge.classList.add("hidden");
+    }}
+    if (typeof fitHorizontalBars === "function") {{
+      fitHorizontalBars(false);
+    }}
+  }}
+
+  const ANTI_DEFAULT_PCT01 = 0.9995; // q = 5e-4 (99.95%, inside the 0.999–1.0 main range)
+  const ANTI_FOCUS_MIN = 99.9;       // q_max = 1e-3 (99.9%, 0.999 at left stop)
+  const ANTI_LOG_Q_MAX = 1e-3;       // 1e-3 -> 99.9% (0.999)
+  const ANTI_LOG_Q_MIN = 1e-5;       // 1e-5 -> 99.999% (0.99999)
+  const ANTI_LOG_SPAN_U = 0.92;      // [0, 0.92] log-tail 1e-3 -> 1e-5; (0.92, 1.0] final tick -> 100%
+  const ANTI_OVERDRAG_PX = 140.0;
+
+  function sliderUToAntinodePct01(uRaw) {{
+    const u = Math.max(0.0, Math.min(1.0, Number(uRaw) || 0.0));
+    if (u <= 0.0) return ANTI_FOCUS_MIN / 100.0;
+    if (u >= 1.0) return 1.0;
+    if (u <= ANTI_LOG_SPAN_U) {{
+      const t = u / ANTI_LOG_SPAN_U;
+      const logMax = Math.log10(ANTI_LOG_Q_MAX);
+      const logMin = Math.log10(ANTI_LOG_Q_MIN);
+      const q = Number(Math.pow(10.0, logMax + t * (logMin - logMax)).toPrecision(3));
+      return Math.max(ANTI_FOCUS_MIN / 100.0, Math.min(1.0 - ANTI_LOG_Q_MIN, 1.0 - q));
+    }}
+    const tTail = (u - ANTI_LOG_SPAN_U) / (1.0 - ANTI_LOG_SPAN_U);
+    const qTail = Math.round(ANTI_LOG_Q_MIN * (1.0 - tTail) * 1e6) / 1e6;
+    return Math.max(1.0 - ANTI_LOG_Q_MIN, Math.min(1.0, 1.0 - qTail));
+  }}
+
+  function antinodePct01ToSliderU(pct01Raw) {{
+    const p = Math.max(0.0, Math.min(1.0, Number(pct01Raw) || 0.0));
+    if (p <= ANTI_FOCUS_MIN / 100.0 + 1e-9) return 0.0;
+    if (p >= 1.0 - 1e-9) return 1.0;
+    const q = Math.max(0.0, 1.0 - p);
+    if (q >= ANTI_LOG_Q_MIN) {{
+      const logMax = Math.log10(ANTI_LOG_Q_MAX);
+      const logMin = Math.log10(ANTI_LOG_Q_MIN);
+      const t = (logMax - Math.log10(q)) / (logMax - logMin);
+      return Math.max(0.0, Math.min(ANTI_LOG_SPAN_U, t * ANTI_LOG_SPAN_U));
+    }}
+    return Math.max(
+      ANTI_LOG_SPAN_U,
+      Math.min(1.0, ANTI_LOG_SPAN_U + (1.0 - ANTI_LOG_SPAN_U) * (1.0 - q / ANTI_LOG_Q_MIN))
+    );
+  }}
+
+  function formatAntinodePctNumber(pct01Raw) {{
+    const p100 = Math.max(0.0, Math.min(100.0, (Number(pct01Raw) || 0.0) * 100.0));
+    if (p100 >= 99.99995) return "100";
+    if (p100 >= 99.9989) return p100.toFixed(4).replace(/0+$/, "").replace(/\\.$/, "");
+    if (p100 >= 99.89) return p100.toFixed(3).replace(/0+$/, "").replace(/\\.$/, "");
+    if (p100 >= 98.999) return p100.toFixed(2).replace(/0+$/, "").replace(/\\.$/, "");
+    return p100.toFixed(1).replace(/0+$/, "").replace(/\\.$/, "");
+  }}
+
+  function parseAntinodeCutoffInput(rawStr) {{
+    let s = String(rawStr || "").trim();
+    if (!s) return null;
+    const supMap = {{ "⁻": "-", "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9" }};
+    s = s.replace(/[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => (ch === "⁻" ? "^-" : supMap[ch] || ch)).replace(/\\^\\^+/g, "^");
+    const isExplicitQ = /^q\\s*[:=]/i.test(s);
+    if (isExplicitQ) s = s.replace(/^q\\s*[:=]\\s*/i, "").trim();
+    const hasPct = s.includes("%");
+    s = s.replace(/%/g, "").trim();
+    const mPow = s.match(/^([0-9]*\\.?[0-9]+\\s*[x×*]\\s*)?10\\s*\\^?\\s*(-[0-9]*\\.?[0-9]+)$/i);
+    if (!hasPct && mPow) {{
+      const coef = mPow[1] ? parseFloat(mPow[1]) : 1.0;
+      const exp = parseFloat(mPow[2]);
+      if (Number.isFinite(coef) && Number.isFinite(exp)) {{
+        const q = coef * Math.pow(10.0, exp);
+        return Math.max(0.0, Math.min(1.0, 1.0 - q));
+      }}
+    }}
+    const isSciTail = !hasPct && /[eE]\\s*-\\s*\\d+/.test(s);
+    const val = parseFloat(s);
+    if (!Number.isFinite(val)) return null;
+    if (isExplicitQ || isSciTail) {{
+      return Math.max(0.0, Math.min(1.0, 1.0 - val));
+    }}
+    return Math.max(0.0, Math.min(1.0, val / 100.0));
+  }}
+
+  function syncNodalUI() {{
+    const btnWulff = document.getElementById("btn-view-wulff");
+    const btn3D = document.getElementById("btn-view-recip3d");
+    const is3D = state.stereoViewMode === "recip3d";
+    if (btnWulff) btnWulff.classList.toggle("active-btn", !is3D);
+    if (btn3D) btn3D.classList.toggle("active-btn", is3D);
+
+    const bar = document.getElementById("stereo-nodal-bar");
+    if (!bar) return;
+    const nd = nodalCtrl ? nodalCtrl.getNodalData() : null;
+    const hasPhasedMtz = Boolean(
+      (DATA && DATA.mtz_has_phases) ||
+      (nd && nd.has_phases)
+    );
+    const hasAnyExtMtz = Boolean(
+      hasPhasedMtz ||
+      (typeof hasExternalMtzOverlay === "function" && hasExternalMtzOverlay()) ||
+      (DATA && DATA.mtz_overlay_name)
+    );
+    bar.classList.toggle("hidden", !(hasAnyExtMtz || is3D || state.showBraggPeaks === false));
+
+    const btnPeaks = document.getElementById("btn-nodal-peaks");
+    const btnAnti = document.getElementById("btn-nodal-antinodes");
+    const shAntiPct = document.getElementById("antinode-slider-shell");
+    const slAntiPct = document.getElementById("slider-antinode-pct");
+    const lblAntiPct = document.getElementById("lbl-antinode-pct");
+    const btnRef = document.getElementById("btn-load-ref-mtz");
+    const btnClearRef = document.getElementById("btn-clear-ref-mtz");
+    const selHet = document.getElementById("sel-heterodyne-mode");
+
+    if (btnPeaks) {{
+      btnPeaks.disabled = false;
+      btnPeaks.classList.toggle("active-btn", state.showBraggPeaks !== false);
+    }}
+
+    const metricLbl = (nd && nd.bragg_antinodes_metric_label) || "Re(F)";
+    if (btnAnti) {{
+      btnAnti.disabled = !hasPhasedMtz;
+      btnAnti.classList.toggle("active-btn", hasPhasedMtz && Boolean(state.showAntinodes));
+      btnAnti.title = `Highlight top-percentile DNP-sensitive Bragg peaks (|${{metricLbl}}|) across 3D, Wulff & Detector (+Re yellow, −Re purple)`;
+    }}
+    const pct01Cur = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
+    const pctStr = formatAntinodePctNumber(pct01Cur);
+    const tailQDisp = Math.max(0.0, 1.0 - pct01Cur);
+    const qSciTxt = tailQDisp > 0.0 ? `q=${{tailQDisp.toExponential(1).replace(".0e", "e")}}` : "q=0";
+    const isOutOfRangeLeft = pct01Cur * 100.0 < ANTI_FOCUS_MIN - 1e-5;
+    const sliderU = antinodePct01ToSliderU(pct01Cur);
+    const clampedKnob = Math.round(sliderU * 1000.0);
+    const fillFrac = sliderU * 100.0;
+    const anyAntiActive = hasPhasedMtz && Boolean(state.showAntinodes);
+    if (shAntiPct) {{
+      shAntiPct.classList.toggle("out-of-range", isOutOfRangeLeft);
+      shAntiPct.classList.toggle("disabled-shell", !hasPhasedMtz);
+      shAntiPct.style.setProperty("--anti-fill", `${{fillFrac.toFixed(1)}}%`);
+    }}
+    if (slAntiPct) {{
+      if (slAntiPct.disabled !== !hasPhasedMtz) slAntiPct.disabled = !hasPhasedMtz;
+      slAntiPct.value = String(clampedKnob);
+      slAntiPct.title = isOutOfRangeLeft
+        ? `Global Antinode |${{metricLbl}}| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — below 99.9% log window; drag right or type percentile/q)`
+        : `Global Antinode |${{metricLbl}}| ≥ τ (${{pctStr}}%, ${{qSciTxt}} — top 99.9% → 99.999% → 100%; drag past left stop for 0–99.9%)`;
+    }}
+    if (lblAntiPct) {{
+      lblAntiPct.disabled = !hasPhasedMtz;
+      if (document.activeElement !== lblAntiPct) {{
+        lblAntiPct.value = `${{pctStr}}%`;
+      }}
+      lblAntiPct.classList.toggle("active-pct", anyAntiActive);
+      lblAntiPct.classList.toggle("out-of-range", isOutOfRangeLeft);
+    }}
+    const refName = (nd && nd.ref_name) || (DATA && DATA.ref_mtz_overlay_name) || "";
+    const hasRef = Boolean(!_refMtzLoadingState.active && ((nd && nd.ref_has_phases) || refName));
+    if (btnRef) {{
+      btnRef.disabled = !hasAnyExtMtz || _refMtzLoadingState.active;
+      if (_refMtzLoadingState.active) {{
+        const loadNm = _refMtzLoadingState.name || "Ref F₀";
+        btnRef.textContent = `F₀: ${{loadNm}}…`;
+        btnRef.classList.remove("nodal-ref-active");
+        btnRef.classList.add("nodal-ref-loading");
+        btnRef.title = `Loading Reference F₀: ${{loadNm}}`;
+      }} else {{
+        btnRef.textContent = hasRef ? `F₀: ${{refName || "Loaded"}}` : "Ref F₀";
+        btnRef.classList.remove("nodal-ref-loading");
+        btnRef.classList.toggle("nodal-ref-active", hasRef);
+        btnRef.title = hasRef
+          ? `Reference F₀ (${{refName}}) — enables ΔI (F−F₀) contrast${{hasPhasedMtz ? " & spin-flip Re(F₀*·ΔF) antinodes" : ""}} (click to replace)`
+          : (hasPhasedMtz
+            ? "Load reference F₀ .mtz for ΔI (F−F₀) intensity contrast and spin-flip Re(F₀*·ΔF) antinodes"
+            : "Load reference F₀ .mtz to color reflections by shared-scale intensity difference ΔI (F − F₀)");
+      }}
+    }}
+    if (btnClearRef) {{
+      btnClearRef.classList.toggle("hidden", !hasRef);
+    }}
+    if (selHet) {{
+      selHet.classList.toggle("hidden", !(hasRef && hasPhasedMtz));
+      const wantHet = state.heterodyneMode || (nd && nd.heterodyne_mode) || "product";
+      selHet.value = wantHet;
+    }}
+  }}
+
+  async function refreshNodalSurfacesFromServer(extraBody = {{}}) {{
+    if (!nodalCtrl) return null;
+    const doc = await nodalCtrl.requestNodalUpdate(extraBody);
+    return (doc && doc.nodal_data) ? doc.nodal_data : null;
+  }}
+
+  function findVisibleDetectorPeakFor(targetPeak) {{
+    if (!targetPeak) return null;
+    const visDet = getVisibleDetectorPeaks();
+    let match = visDet.find(p => p === targetPeak || isSameReflection(p, targetPeak));
+    if (
+      !match &&
+      Array.isArray(targetPeak.hkl) &&
+      targetPeak.hkl.length === 3 &&
+      (targetPeak.hkl[0] || targetPeak.hkl[1] || targetPeak.hkl[2])
+    ) {{
+      match = visDet.find(
+        p =>
+          Array.isArray(p.hkl) &&
+          p.hkl[0] === targetPeak.hkl[0] &&
+          p.hkl[1] === targetPeak.hkl[1] &&
+          p.hkl[2] === targetPeak.hkl[2]
+      );
+    }}
+    if (match && typeof match.det_x === "number" && Number.isFinite(match.det_x)) {{
+      return match;
+    }}
+    return null;
+  }}
+
+  function focusDetectorOnPeakIfVisible(targetPeak) {{
+    const detPeak = findVisibleDetectorPeakFor(targetPeak);
+    if (!detPeak || !detCanvas) return null;
+    setDetectorCenterAzimuthDeg(detPeak.det_x);
+    const rect = detCanvas.getBoundingClientRect();
+    const w = rect.width || 800;
+    const h = rect.height || 500;
+    const zoom = Math.max(1e-6, state.detZoom || 1.0);
+    if (zoom > 1.001) {{
+      const bounds = getActiveBounds();
+      const box = getDetectorPlotBox(w, h);
+      const dy = getPeakVert(detPeak);
+      const v = (dy - bounds.minY) / Math.max(1e-6, bounds.maxY - bounds.minY);
+      const y0 = box.originY + (1.0 - v) * box.plotH;
+      const cy = h * 0.5;
+      const viewCenterY = box.originY + 0.5 * box.plotH;
+      state.detPanY = (viewCenterY - cy) - (y0 - cy) * zoom;
+    }} else {{
+      state.detPanY = 0.0;
+    }}
+    if (state.stereoViewMode !== "recip3d") {{
+      syncWulffYawFromDetector();
+    }}
+    return detPeak;
+  }}
+
+  function focusRecip3DOnPeak(peakObj) {{
+    if (!nodalCtrl || !peakObj) return;
+    if (typeof nodalCtrl.focusOnPeak === "function") {{
+      nodalCtrl.focusOnPeak(peakObj);
+    }}
+    syncNodalUI();
+    _lastWulffRenderSig = "";
+    renderStereoInset(true);
+    renderDetector();
+  }}
+
+  // Render Convex 3D Wulff Sphere or 3D Reciprocal Space (Corner Inset or Expanded Popout)
   function renderStereoInset(forceRedraw) {{
     if (!state.showStereo) return;
+    const hasNodalCtrl = typeof nodalCtrl !== "undefined" && nodalCtrl;
+    if (state.stereoViewMode === "recip3d" && hasNodalCtrl) {{
+      nodalCtrl.render3DReciprocalView(stereoCanvas, forceRedraw);
+      return;
+    }}
     const rect = stereoCanvas.getBoundingClientRect();
     if (rect.width < 20 || rect.height < 20) return;
     const dpr = window.devicePixelRatio || 1;
@@ -21594,9 +28168,17 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       (state.wulffPitchDeg || 0).toFixed(3),
       (state.wulffZoom || 1).toFixed(4),
       state.wulffExpanded ? 1 : 0,
+      state.stereoViewMode || "wulff",
+      state.showBraggPeaks === false ? 0 : 1,
+      state.showAntinodes ? 1 : 0,
+      Number(state.antinodePercentile ?? 0.9995).toFixed(6),
+      hasNodalCtrl ? nodalCtrl.getDataSeq() : 0,
       state.wulffScope,
       state.wulffColorMode,
+      Number(state.colorPercentile ?? 0.50).toFixed(3),
       getColorCrossover().toFixed(3),
+      DATA.mtz_overlay_name || "",
+      DATA.ref_mtz_overlay_name || "",
       state.showWulffFriedel ? 1 : 0,
       state.showNodalPoints ? 1 : 0,
       wulffHolzKey,
@@ -21616,7 +28198,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       srcArr.length,
       ZONES.length,
       typeof _dynPredEpoch !== "undefined" ? _dynPredEpoch : 0,
-      Rg[0][0].toFixed(5), Rg[0][2].toFixed(5), Rg[1][1].toFixed(5), Rg[2][0].toFixed(5), Rg[2][2].toFixed(5),
+      state.goniometerLocked === false ? 0 : 1,
+      Rg[0][0].toFixed(5), Rg[0][1].toFixed(5), Rg[0][2].toFixed(5),
+      Rg[1][0].toFixed(5), Rg[1][1].toFixed(5), Rg[1][2].toFixed(5),
+      Rg[2][0].toFixed(5), Rg[2][1].toFixed(5), Rg[2][2].toFixed(5),
     ].join("|");
     if (
       !forceRedraw &&
@@ -21637,12 +28222,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const h = rect.height;
     ctx.clearRect(0, 0, w, h);
 
+    const isExp = Boolean(state.wulffExpanded);
     const cx = w * 0.5;
     const cy = h * 0.5;
     const R = Math.min(w, h) * 0.43;
     const zoom = state.wulffZoom || 1.0;
     const rSphere = R * Math.min(zoom, 1.35);
-    const isExp = Boolean(state.wulffExpanded);
     const RgT = mat3T(Rg);
 
     ctx.save();
@@ -21702,6 +28287,50 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       );
     }});
     ctx.restore();
+
+    // Stationary Lab-frame detector Ewald "horn" angular footprints on the 2D Wulff sphere
+    // (projected with camera yaw/pitch ONLY so detector footprints stay stationary as crystal peaks rotate through!)
+    const hornWulff = typeof getLabEwaldHorns === "function" ? getLabEwaldHorns() : null;
+    if (hornWulff && Array.isArray(hornWulff.banks) && hornWulff.banks.length > 0) {{
+      const unlockedW = state.goniometerLocked === false;
+      const manyBanksW = hornWulff.banks.length > 14;
+      ctx.save();
+      for (let bi = 0; bi < hornWulff.banks.length; bi++) {{
+        const sLoop = hornWulff.banks[bi].sHatLoop;
+        if (!Array.isArray(sLoop) || sLoop.length < 4) continue;
+        const pts = sLoop.map(u => projectLabUnitToWulff(u, cx, cy, R));
+        let frontCnt = 0;
+        for (let k = 0; k < pts.length; k++) {{
+          if (pts[k][2] >= 0) frontCnt++;
+        }}
+        const mostlyFront = frontCnt * 2 >= pts.length;
+        if (unlockedW && mostlyFront && !manyBanksW) {{
+          ctx.beginPath();
+          for (let k = 0; k < pts.length; k++) {{
+            if (k === 0) ctx.moveTo(pts[k][0], pts[k][1]);
+            else ctx.lineTo(pts[k][0], pts[k][1]);
+          }}
+          ctx.closePath();
+          ctx.fillStyle = "rgba(251, 191, 36, 0.075)";
+          ctx.fill();
+        }}
+        ctx.strokeStyle = unlockedW
+          ? (mostlyFront ? "rgba(251, 191, 36, 0.72)" : "rgba(251, 191, 36, 0.28)")
+          : (mostlyFront ? "rgba(56, 189, 248, 0.24)" : "rgba(56, 189, 248, 0.10)");
+        ctx.lineWidth = unlockedW ? (isExp ? 1.35 : 1.05) : 0.8;
+        if (!mostlyFront) ctx.setLineDash([2, 3]);
+        else ctx.setLineDash([]);
+        ctx.beginPath();
+        for (let k = 0; k < pts.length; k++) {{
+          if (k === 0) ctx.moveTo(pts[k][0], pts[k][1]);
+          else ctx.lineTo(pts[k][0], pts[k][1]);
+        }}
+        ctx.closePath();
+        ctx.stroke();
+      }}
+      ctx.setLineDash([]);
+      ctx.restore();
+    }}
 
     // Draw zone great-circle conics (+ optional HOLZ small circles) directly from 3D Sample-frame zone axis normal
     if (state.showZoneArcs) {{
@@ -21854,22 +28483,37 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }}
     }}
     projectedPeaks.sort((a, b) => a.zCam - b.zCam);
+    const wulffAntiThresh = (hasNodalCtrl && state.showAntinodes && nodalCtrl.hasPhases())
+      ? nodalCtrl.resolveBraggAntinodeThreshold()
+      : null;
+    const showOrdinaryWulffPeaks = state.showBraggPeaks !== false;
 
     ctx.save();
     for (let i = 0; i < projectedPeaks.length; i++) {{
       const {{ p, sx, sy, hemi, dotScale, isFriedelGhost, friedelParity, displayHkl }} = projectedPeaks[i];
-      const captured = isPeakCapturedByActiveZone(p) || state.wulffScope === "all_runs";
+      const aHitW = (wulffAntiThresh && Array.isArray(displayHkl) && displayHkl.length === 3)
+        ? nodalCtrl.getPeakBraggAntinode(displayHkl, wulffAntiThresh)
+        : null;
+      if (!showOrdinaryWulffPeaks && !aHitW) {{
+        continue;
+      }}
+      const captured = isPeakCapturedByActiveZone(p) || state.wulffScope === "all_runs" || state.wulffScope === "all_peaks";
       const isHovered = isPeakHighlightedTarget(p);
       const isOrbitMate = Boolean(state.activeOrbitId && p.asu_orbit_id && p.asu_orbit_id === state.activeOrbitId);
       if (isOrbitMate) orbitMates.push({{ sx, sy, p, dotScale, isFriedelGhost, friedelParity, displayHkl }});
       if (isHovered && !isFriedelGhost) hoveredTargets.push([sx, sy, p, dotScale, hemi]);
 
-      const baseDot = (isExp ? (captured ? 3.8 : 2.6) : (captured ? 2.5 : 1.75)) * dotScale;
+      const outOfHornW = p && p._inEwaldHorn === false;
+      const baseDotRaw = (isExp ? (captured ? 3.8 : 2.6) : (captured ? 2.5 : 1.75)) * dotScale;
+      const baseDot = outOfHornW ? baseDotRaw * 0.72 : baseDotRaw;
       const rDot = isHovered ? baseDot + (isFriedelGhost ? 2.2 : 2.8) : (isOrbitMate ? baseDot + 1.5 : baseDot);
-      const isIsigiModeW = state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi";
-      const alphaBase = isFriedelGhost
+      const isIsigiModeW = typeof isQuantileSnrColorMode === "function"
+        ? isQuantileSnrColorMode(state.wulffColorMode)
+        : (state.wulffColorMode === "isigi" || state.wulffColorMode === "mtz_isigi");
+      const alphaRaw = isFriedelGhost
         ? (hemi >= 0 ? (captured ? 0.78 : 0.42) : (captured ? 0.38 : 0.20))
         : (hemi >= 0 ? (captured ? (isIsigiModeW ? 1.0 : 0.94) : 0.52) : (captured ? 0.58 : 0.28));
+      const alphaBase = outOfHornW ? alphaRaw * 0.30 : alphaRaw;
       const col = isHovered
         ? (isFriedelGhost ? "#e879f9" : "#f43f85")
         : peakStrokeColor(p, alphaBase);
@@ -21906,6 +28550,16 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           ctx.fillStyle = col;
           ctx.fill();
         }}
+      }}
+
+      if (aHitW) {{
+        ctx.beginPath();
+        ctx.arc(sx, sy, rDot + (isExp ? 3.2 : 2.5), 0, Math.PI * 2);
+        ctx.strokeStyle = (Number(aHitW.score) || 0.0) >= 0.0 ? "#fde047" : "#e879f9";
+        ctx.globalAlpha = hemi >= 0 ? 0.96 : 0.45;
+        ctx.lineWidth = isExp ? 1.85 : 1.4;
+        ctx.stroke();
+        ctx.globalAlpha = 1.0;
       }}
 
       // Harmonic Overlap Bullseye: concentric outer ring when harmonic_multiplicity > 1
@@ -22113,12 +28767,23 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const rect = detCanvas.getBoundingClientRect();
     const detLod = getDetectorLodState(rect.width, rect.height);
     const activePeaks = detLod.visiblePeaks;
+    const showOrdinaryDet = state.showBraggPeaks !== false;
+    const detAntiHitThresh = (
+      !showOrdinaryDet &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showAntinodes &&
+      nodalCtrl.hasPhases()
+    ) ? nodalCtrl.resolveBraggAntinodeThreshold() : null;
     let best = null;
     let bestDist = 14.0;
     const fgLayer = 0.45;
     const azShifts = [-360.0, 0.0, 360.0];
     for (let i = 0; i < activePeaks.length; i++) {{
       const p = activePeaks[i];
+      if (!showOrdinaryDet) {{
+        if (!detAntiHitThresh || !nodalCtrl.getPeakBraggAntinode(p.hkl, detAntiHitThresh)) continue;
+      }}
       const py = getPeakVert(p);
       for (let s = 0; s < azShifts.length; s++) {{
         const shiftAz = azShifts[s];
@@ -22130,6 +28795,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
           best = p;
         }}
       }}
+    }}
+    if (!best && typeof nodalCtrl !== "undefined" && nodalCtrl && state.showAntinodes) {{
+      best = nodalCtrl.findNearestDetectorAntinodePeak(mx, my);
     }}
     return best;
   }}
@@ -22192,17 +28860,33 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   function findNearestPeakWulff(mx, my) {{
     let best = null;
     let bestDist = state.wulffExpanded ? 14.0 : 10.0;
+    const showOrdW = state.showBraggPeaks !== false;
+    const aThW = (
+      !showOrdW &&
+      typeof nodalCtrl !== "undefined" &&
+      nodalCtrl &&
+      state.showAntinodes &&
+      nodalCtrl.hasPhases()
+    ) ? nodalCtrl.resolveBraggAntinodeThreshold() : null;
     const wPeaks = getWulffLodState(Boolean(state.wulffExpanded)).visiblePeaks;
     for (let i = 0; i < wPeaks.length; i++) {{
       const p = wPeaks[i];
-      if (typeof p._wulff_sx === "number" && typeof p._wulff_sy === "number") {{
+      const directAllowed = showOrdW || Boolean(aThW && Array.isArray(p.hkl) && nodalCtrl.getPeakBraggAntinode(p.hkl, aThW));
+      if (directAllowed && typeof p._wulff_sx === "number" && typeof p._wulff_sy === "number") {{
         const d = Math.hypot(mx - p._wulff_sx, my - p._wulff_sy);
         if (d < bestDist) {{
           bestDist = d;
           best = p;
         }}
       }}
+      const friedelAllowed = showOrdW || Boolean(
+        aThW &&
+        Array.isArray(p.hkl) &&
+        p.hkl.length === 3 &&
+        nodalCtrl.getPeakBraggAntinode([-p.hkl[0], -p.hkl[1], -p.hkl[2]], aThW)
+      );
       if (
+        friedelAllowed &&
         state.showWulffFriedel &&
         typeof p._wulff_friedel_sx === "number" &&
         typeof p._wulff_friedel_sy === "number"
@@ -22230,15 +28914,32 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     return Boolean(ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey);
   }}
 
+  let detDragMoved = false;
+  let detDownStart = [0, 0];
+
   detCanvas.addEventListener("mousedown", (ev) => {{
+    ensureDetectorLayoutSynced();
+    detDragMoved = false;
+    detDownStart = [ev.clientX, ev.clientY];
     isPanningDet = true;
     panStart = [ev.clientX - state.detPanX, ev.clientY - state.detPanY];
     state.targetParallaxX = 0.0;
     state.targetParallaxY = 0.0;
   }});
+  let _wasDraggingVirtGonio = false;
   window.addEventListener("mouseup", (ev) => {{
     isPanningDet = false;
+    const finishVirtDrag = _wasDraggingVirtGonio;
+    _wasDraggingVirtGonio = false;
     isDraggingWulff = false;
+    isPanning3DRecip = false;
+    if (finishVirtDrag && isVirtualGonioPlanningActive()) {{
+      repredictPeaksDynamic({{ virtualGonioDrag: false }});
+      updateHUD();
+      renderZoneList();
+      renderDetector();
+      renderStereoInset(true);
+    }}
     if (!isParallaxTriggerActive(ev)) {{
       state.targetParallaxX = 0.0;
       state.targetParallaxY = 0.0;
@@ -22279,7 +28980,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.targetParallaxY = 0.0;
     }}
 
+    if (typeof ev.buttons === "number" && (ev.buttons & 1) === 0 && isPanningDet) {{
+      isPanningDet = false;
+    }}
+
     if (isPanningDet) {{
+      const ddx = ev.clientX - detDownStart[0];
+      const ddy = ev.clientY - detDownStart[1];
+      if (ddx * ddx + ddy * ddy > 9) detDragMoved = true;
       let nextPanX = ev.clientX - panStart[0];
       const plotW = getDetectorPlotBox(rect.width, rect.height).plotW;
       const span360 = plotW * state.detZoom;
@@ -22297,6 +29005,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     // When hovering the outer ring of a big nodal circle (away from its center dot), prioritize the nodal badge cleanly
     if (nodalHit && hit && nodalHit.dist > 6.5) {{
       hit = null;
+    }}
+    if (detCanvas.style.cursor) {{
+      detCanvas.style.cursor = "";
     }}
     const nextNodalKey = nodalHit ? nodalHit.nodal.key : null;
     const nodalChanged = nextNodalKey !== state.hoveredNodalKey;
@@ -22349,12 +29060,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     state.hoveredZoneId = null;
     state.hoveredZoneHolzN = 0;
     state.hoveredZonePos = null;
+    detCanvas.style.cursor = "";
     if (state.selectedPeakId === null) state.activeOrbitId = null;
   }});
 
   detCanvas.addEventListener("wheel", (ev) => {{
     ev.preventDefault();
+    const rawDy = ev.deltaMode === 1 ? ev.deltaY * 16 : (ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY);
     const rect = detCanvas.getBoundingClientRect();
+    ensureDetectorLayoutSynced(rect.width, rect.height);
     const w = rect.width || 800;
     const h = rect.height || 500;
     const box = getDetectorPlotBox(w, h);
@@ -22363,7 +29077,6 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const viewCenterX = box.originX + 0.5 * box.plotW;
     const viewCenterY = box.originY + 0.5 * box.plotH;
 
-    const rawDy = ev.deltaMode === 1 ? ev.deltaY * 16 : (ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY);
     const clampedDy = Math.max(-50, Math.min(50, rawDy));
     const sensitivity = ev.ctrlKey ? 0.0035 : 0.0016;
     const factor = Math.exp(-clampedDy * sensitivity);
@@ -22409,6 +29122,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }}, {{ passive: false }});
 
   detCanvas.addEventListener("click", (ev) => {{
+    if (detDragMoved) {{
+      detDragMoved = false;
+      return;
+    }}
     const rect = detCanvas.getBoundingClientRect();
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
@@ -22422,11 +29139,15 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.selectedPeakObj = hit;
       state.activeOrbitId = hit.asu_orbit_id || null;
       updatePeakInspector(hit);
+      focusRecip3DOnPeak(hit);
     }} else if (nodalHit) {{
       state.selectedPeakId = null;
       state.selectedPeakObj = null;
       state.activeOrbitId = null;
       updateNodalInspector(nodalHit.nodal);
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
     }} else {{
       state.selectedPeakId = null;
       state.selectedPeakObj = null;
@@ -22437,16 +29158,33 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         renderZoneList();
         updateZoneInspector(arcHit.zone, arcHit.holzN || 0);
       }}
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
     }}
   }});
 
-  // Interactive 3D Yaw/Pitch Drag + Wheel Zoom + Symmetry Starburst Selection on Wulff Net Canvas
+  // Interactive 3D Yaw/Pitch Drag + Shift/Right-Drag 3D Pan + Wheel Zoom + Bidirectional Peak Selection Sync
   let isDraggingWulff = false;
+  let isPanning3DRecip = false;
+  let wulffDragMoved = false;
   let wulffDragStart = [0, 0, 0, 0];
+  let wulffLastClient = [0, 0];
   if (stereoCanvas) {{
+    stereoCanvas.addEventListener("contextmenu", (ev) => {{
+      if (state.stereoViewMode === "recip3d") ev.preventDefault();
+    }});
     stereoCanvas.addEventListener("mousedown", (ev) => {{
       isDraggingWulff = true;
+      wulffDragMoved = false;
+      isPanning3DRecip = Boolean(
+        state.stereoViewMode === "recip3d" &&
+        nodalCtrl &&
+        (ev.shiftKey || ev.button === 1 || ev.button === 2)
+      );
+      if (isPanning3DRecip) ev.preventDefault();
       wulffDragStart = [ev.clientX, ev.clientY, state.wulffYawDeg, state.wulffPitchDeg];
+      wulffLastClient = [ev.clientX, ev.clientY];
       state.targetParallaxX = 0.0;
       state.targetParallaxY = 0.0;
     }});
@@ -22464,15 +29202,53 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
         state.targetParallaxX = 0.0;
         state.targetParallaxY = 0.0;
       }}
+      if (typeof ev.buttons === "number" && ev.buttons === 0 && isDraggingWulff) {{
+        isDraggingWulff = false;
+        isPanning3DRecip = false;
+      }}
       if (isDraggingWulff) {{
         const dx = ev.clientX - wulffDragStart[0];
         const dy = ev.clientY - wulffDragStart[1];
+        if (dx * dx + dy * dy > 9) wulffDragMoved = true;
+        if (
+          state.stereoViewMode === "recip3d" &&
+          nodalCtrl &&
+          (isPanning3DRecip || ev.shiftKey)
+        ) {{
+          const incDx = ev.clientX - wulffLastClient[0];
+          const incDy = ev.clientY - wulffLastClient[1];
+          wulffLastClient = [ev.clientX, ev.clientY];
+          nodalCtrl.panByScreenDelta(incDx, incDy, rect.width, rect.height);
+          syncNodalUI();
+          _lastWulffRenderSig = "";
+          renderStereoInset(true);
+          renderDetector();
+          return;
+        }}
+        // When Goniometer is UNLOCKED (and Alt is not held to orbit the camera),
+        // project pointer arcball rotation onto the goniometer motor degrees of freedom
+        // while keeping camera yaw/pitch & Ewald horns stationary!
+        if (state.goniometerLocked === false && !ev.altKey) {{
+          const prevX = wulffLastClient[0] - rect.left;
+          const prevY = wulffLastClient[1] - rect.top;
+          wulffLastClient = [ev.clientX, ev.clientY];
+          const dPsiLab = holroydArcballDeltaLab(prevX, prevY, mx, my, rect.width, rect.height);
+          if (vecNorm(dPsiLab) > 1e-8) {{
+            _wasDraggingVirtGonio = true;
+            stepVirtualGoniometerByLabRotVec(dPsiLab, {{ dragging: true }});
+          }}
+          return;
+        }}
+        wulffLastClient = [ev.clientX, ev.clientY];
         state.wulffYawDeg = ((wulffDragStart[2] - dx * 0.55 + 540) % 360) - 180;
         state.wulffPitchDeg = Math.max(-85, Math.min(85, wulffDragStart[3] + dy * 0.45));
         setDetectorCenterAzimuthDeg(wulffAzimuthToDetectorChiDeg(state.wulffYawDeg));
         return;
       }}
-      const hit = findNearestPeakWulff(mx, my);
+      const hit = (state.stereoViewMode === "recip3d" && nodalCtrl)
+        ? nodalCtrl.findNearestPeak3D(mx, my)
+        : findNearestPeakWulff(mx, my);
+      stereoCanvas.style.cursor = hit ? "pointer" : "grab";
       const hoverChanged = hit !== state.hoveredPeakObj;
       state.hoveredPeakId = hit ? hit.id : null;
       state.hoveredPeakObj = hit || null;
@@ -22489,24 +29265,63 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.targetParallaxY = 0.0;
       state.hoveredPeakId = null;
       state.hoveredPeakObj = null;
+      stereoCanvas.style.cursor = "grab";
       if (state.selectedPeakId === null) state.activeOrbitId = null;
     }});
     stereoCanvas.addEventListener("wheel", (ev) => {{
       ev.preventDefault();
-      const rawDy = ev.deltaMode === 1 ? ev.deltaY * 16 : (ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY);
-      const clampedDy = Math.max(-50, Math.min(50, rawDy));
-      const sensitivity = ev.ctrlKey ? 0.0035 : 0.0016;
-      const factor = Math.exp(-clampedDy * sensitivity);
-      state.wulffZoom = Math.max(0.6, Math.min(14.0, (state.wulffZoom || 1.0) * factor));
+      if (!ev.ctrlKey && ev.deltaMode === 0 && Math.abs(ev.deltaX) > Math.abs(ev.deltaY) * 1.4) {{
+        return;
+      }}
+      let factor = 1.0;
+      const is3d = state.stereoViewMode === "recip3d";
+      if (ev.ctrlKey) {{
+        const dyPinch = Math.max(-35.0, Math.min(35.0, Number(ev.deltaY) || 0.0));
+        factor = Math.exp(-dyPinch * (is3d ? 0.0070 : 0.0045));
+      }} else {{
+        const rawDy = (ev.deltaMode === 1 ? ev.deltaY * 32.0 : (ev.deltaMode === 2 ? ev.deltaY * 120.0 : ev.deltaY)) || 0.0;
+        const maxStep = is3d ? 90.0 : 65.0;
+        const clampedDy = Math.max(-maxStep, Math.min(maxStep, rawDy));
+        factor = Math.exp(-clampedDy * (is3d ? 0.0016 : 0.0014));
+      }}
+      if (is3d) {{
+        const cur3d = Number.isFinite(state.recip3dZoom) && state.recip3dZoom > 0 ? state.recip3dZoom : 1.0;
+        state.recip3dZoom = Math.max(0.01, Math.min(16.0, cur3d * factor));
+      }} else {{
+        const curW = Number.isFinite(state.wulffZoom) && state.wulffZoom > 0 ? state.wulffZoom : 1.0;
+        state.wulffZoom = Math.max(0.6, Math.min(10.0, curW * factor));
+      }}
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
     }}, {{ passive: false }});
     stereoCanvas.addEventListener("click", (ev) => {{
+      if (wulffDragMoved) {{
+        wulffDragMoved = false;
+        return;
+      }}
       const rect = stereoCanvas.getBoundingClientRect();
-      const hit = findNearestPeakWulff(ev.clientX - rect.left, ev.clientY - rect.top);
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      const hit = (state.stereoViewMode === "recip3d" && nodalCtrl)
+        ? nodalCtrl.findNearestPeak3D(mx, my)
+        : findNearestPeakWulff(mx, my);
       if (hit) {{
-        state.selectedPeakId = hit.id;
-        state.selectedPeakObj = hit;
-        state.activeOrbitId = hit.asu_orbit_id || null;
-        updatePeakInspector(hit);
+        const detMatch = focusDetectorOnPeakIfVisible(hit);
+        const selPeak = detMatch || hit;
+        state.selectedPeakId = selPeak.id;
+        state.selectedPeakObj = selPeak;
+        state.activeOrbitId = selPeak.asu_orbit_id || hit.asu_orbit_id || null;
+        updatePeakInspector(selPeak);
+        focusRecip3DOnPeak(selPeak);
+      }}
+    }});
+    stereoCanvas.addEventListener("dblclick", () => {{
+      if (state.stereoViewMode === "recip3d" && nodalCtrl) {{
+        nodalCtrl.resetPanToOrigin();
+        syncNodalUI();
+        _lastWulffRenderSig = "";
+        renderStereoInset(true);
+        renderDetector();
       }}
     }});
   }}
@@ -22519,14 +29334,35 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   if (slColorEmphasis) {{
     slColorEmphasis.addEventListener("input", () => {{
+      if (slColorEmphasis.disabled) return;
       const v = parseFloat(slColorEmphasis.value);
-      state.colorCrossover = Number.isFinite(v) ? Math.max(0.05, Math.min(0.95, v)) : DEFAULT_COLOR_CROSSOVER;
+      const activeMode = state.wulffColorMode || "wavelength";
+      const isPctMode = isQuantileSnrColorMode(activeMode) || activeMode === "residual";
+      if (isPctMode) {{
+        state.colorPercentile = Number.isFinite(v) ? Math.max(0.0, Math.min(1.0, v)) : DEFAULT_COLOR_PERCENTILE;
+      }} else {{
+        state.colorCrossover = Number.isFinite(v) ? Math.max(0.06, Math.min(0.94, v)) : DEFAULT_COLOR_CROSSOVER;
+      }}
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
       updateColorscaleSliderGradient();
+      renderDetector();
+      renderStereoInset(true);
     }});
     slColorEmphasis.addEventListener("dblclick", () => {{
-      slColorEmphasis.value = DEFAULT_COLOR_CROSSOVER.toFixed(2);
-      state.colorCrossover = DEFAULT_COLOR_CROSSOVER;
+      if (slColorEmphasis.disabled) return;
+      const activeMode = state.wulffColorMode || "wavelength";
+      const isPctMode = isQuantileSnrColorMode(activeMode) || activeMode === "residual";
+      if (isPctMode) {{
+        state.colorPercentile = DEFAULT_COLOR_PERCENTILE;
+      }} else {{
+        state.colorCrossover = DEFAULT_COLOR_CROSSOVER;
+      }}
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
       updateColorscaleSliderGradient();
+      renderDetector();
+      renderStereoInset(true);
     }});
     updateColorscaleSliderGradient();
   }}
@@ -22803,17 +29639,29 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   if (wlSliderWrap) {{
     let activeWlDragEnd = null;
-    const clientXToSnappedWl = (clientX) => {{
+    const SNAP_WL_TOL_ANG = 0.12;
+    const clientXToSnappedWl = (clientX, dragEnd = null, bypassSnap = false) => {{
       const rect = wlSliderWrap.getBoundingClientRect();
       const width = Math.max(1, rect.width);
       const frac = Math.max(0, Math.min(1, (clientX - rect.left) / width));
       const [domMin, domMax] = getWavelengthSliderBounds();
       const raw = domMin + frac * (domMax - domMin);
+      if (!bypassSnap && typeof detectBandpassFromIsigi === "function") {{
+        const band = detectBandpassFromIsigi();
+        if (band && band.valid) {{
+          if (dragEnd === "min" && Math.abs(raw - band.lo) <= SNAP_WL_TOL_ANG && band.lo <= state.lamMax - MIN_WL_SPAN) {{
+            return band.lo;
+          }}
+          if (dragEnd === "max" && Math.abs(raw - band.hi) <= SNAP_WL_TOL_ANG && band.hi >= state.lamMin + MIN_WL_SPAN) {{
+            return band.hi;
+          }}
+        }}
+      }}
       return Math.round(raw * 20) / 20;
     }};
-    const applyDraggedWl = (clientX) => {{
+    const applyDraggedWl = (clientX, bypassSnap = false) => {{
       if (!activeWlDragEnd) return;
-      const snapped = clientXToSnappedWl(clientX);
+      const snapped = clientXToSnappedWl(clientX, activeWlDragEnd, bypassSnap);
       const prevLo = state.lamMin;
       const prevHi = state.lamMax;
       if (activeWlDragEnd === "min") {{
@@ -22827,27 +29675,46 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }};
     wlSliderWrap.addEventListener("pointerdown", (ev) => {{
       if (ev.button !== undefined && ev.button !== 0) return;
-      if (ev.target === wlKnobMin || (wlKnobMin && wlKnobMin.contains(ev.target))) {{
+      const bypassSnap = Boolean(ev.shiftKey || ev.altKey);
+      if (ev.target === wlKnobMin || (wlKnobMin && typeof wlKnobMin.contains === "function" && wlKnobMin.contains(ev.target))) {{
         activeWlDragEnd = "min";
-      }} else if (ev.target === wlKnobMax || (wlKnobMax && wlKnobMax.contains(ev.target))) {{
+      }} else if (ev.target === wlKnobMax || (wlKnobMax && typeof wlKnobMax.contains === "function" && wlKnobMax.contains(ev.target))) {{
         activeWlDragEnd = "max";
       }} else {{
-        const clickWl = clientXToSnappedWl(ev.clientX);
+        const clickWl = clientXToSnappedWl(ev.clientX, null, true);
         const dLo = Math.abs(clickWl - state.lamMin);
         const dHi = Math.abs(clickWl - state.lamMax);
         activeWlDragEnd = (dLo < dHi || (dLo === dHi && clickWl < state.lamMin)) ? "min" : "max";
-        applyDraggedWl(ev.clientX);
+        applyDraggedWl(ev.clientX, bypassSnap);
       }}
       if (wlKnobMin) wlKnobMin.classList.toggle("dragging", activeWlDragEnd === "min");
       if (wlKnobMax) wlKnobMax.classList.toggle("dragging", activeWlDragEnd === "max");
       if (typeof wlSliderWrap.setPointerCapture === "function" && ev.pointerId !== undefined) {{
         try {{ wlSliderWrap.setPointerCapture(ev.pointerId); }} catch (_e) {{}}
       }}
-      ev.preventDefault();
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
     }});
     wlSliderWrap.addEventListener("pointermove", (ev) => {{
-      if (!activeWlDragEnd) return;
-      applyDraggedWl(ev.clientX);
+      if (activeWlDragEnd) {{
+        applyDraggedWl(ev.clientX, Boolean(ev.shiftKey || ev.altKey));
+        return;
+      }}
+      if (typeof wlSliderWrap.getBoundingClientRect === "function" && Number.isFinite(ev.clientX)) {{
+        const rect = wlSliderWrap.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+        const [domLo, domHi] = getWavelengthSliderBounds();
+        const carpet = computeLambdaSnrCarpetBins(domLo, domHi, 64);
+        if (carpet.hasSnr && carpet.bins.length > 0) {{
+          const bIdx = Math.min(carpet.bins.length - 1, Math.floor(frac * carpet.bins.length));
+          const b = carpet.bins[bIdx];
+          const band = detectBandpassFromIsigi();
+          const bandNote = band.valid ? ` · Q[1..99%] band ≈ [${{band.lo.toFixed(2)}}, ${{band.hi.toFixed(2)}}] Å` : "";
+          if (b && b.n > 0) {{
+            const q90Txt = Number.isFinite(b.q90Snr) ? b.q90Snr.toFixed(1) : "–";
+            wlSliderWrap.title = `λ ≈ ${{b.lamMid.toFixed(2)}} Å · n=${{b.n}} · q90(I/σ)=${{q90Txt}} · P(I/σ≥4)=${{Math.round(100 * b.obsFrac)}}%${{bandNote}}`;
+          }}
+        }}
+      }}
     }});
     const stopWlDrag = (ev) => {{
       if (!activeWlDragEnd) return;
@@ -23173,18 +30040,31 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   document.getElementById("btn-stereo-toggle").addEventListener("click", () => {{
     state.showStereo = !state.showStereo;
     syncWulffUI();
+    if (state.showStereo) {{
+      syncWulffYawFromDetector();
+    }}
     syncTopBarTooltips(null);
+    renderDetector();
+    renderStereoInset(true);
   }});
 
   const btnWulffScope = document.getElementById("btn-wulff-scope");
   if (btnWulffScope) {{
     btnWulffScope.addEventListener("click", () => {{
-      state.wulffScope = state.wulffScope === "all_runs" ? "single_frame" : "all_runs";
+      if (state.wulffScope === "single_frame") {{
+        state.wulffScope = "all_runs";
+      }} else if (state.wulffScope === "all_runs") {{
+        state.wulffScope = "all_peaks";
+      }} else {{
+        state.wulffScope = "single_frame";
+      }}
       if (state.wulffScope === "all_runs" && typeof _dynPendingMultiRunFn === "function") {{
         _dynPendingMultiRunFn();
       }}
       syncWulffYawFromDetector();
       syncWulffUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
       renderDetector();
     }});
   }}
@@ -23208,25 +30088,26 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
 
   function applySpotColorMode(nextMode) {{
     if ((nextMode === "residual" || nextMode === "scale") && !hasMergedCarelessData()) {{
-      state.wulffColorMode = hasMtzIsigi() ? "mtz_isigi" : "wavelength";
-    }} else if (nextMode === "mtz_isigi" && !hasMtzIsigi()) {{
-      state.wulffColorMode = "wavelength";
+      state.wulffColorMode = preferredFallbackColorMode();
+    }} else if (nextMode === "fobs" && !hasFobsSq()) {{
+      state.wulffColorMode = preferredFallbackColorMode();
+    }} else if (nextMode === "mtz_fcalc" && !hasMtzFcalcSq()) {{
+      state.wulffColorMode = preferredFallbackColorMode();
+    }} else if (nextMode === "mtz_delta_i" && !hasMtzDeltaI()) {{
+      state.wulffColorMode = preferredFallbackColorMode();
+    }} else if (nextMode === "ipred_isigi" && !hasIpredIsigi()) {{
+      state.wulffColorMode = preferredFallbackColorMode();
     }} else if (nextMode === "isigi" && !hasIntegratedIsigi()) {{
-      state.wulffColorMode = hasMtzIsigi() ? "mtz_isigi" : "wavelength";
+      state.wulffColorMode = preferredFallbackColorMode();
     }} else {{
       state.wulffColorMode = nextMode || "wavelength";
     }}
     syncWulffUI();
     updateHUD();
     renderDetector();
+    renderStereoInset(true);
   }}
 
-  const selWulffColor = document.getElementById("sel-wulff-color");
-  if (selWulffColor) {{
-    selWulffColor.addEventListener("change", () => {{
-      applySpotColorMode(selWulffColor.value || "wavelength");
-    }});
-  }}
   const selSpotColor = document.getElementById("sel-spot-color");
   if (selSpotColor) {{
     selSpotColor.addEventListener("change", () => {{
@@ -23239,6 +30120,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     btnWulffExpand.addEventListener("click", () => {{
       state.wulffExpanded = !state.wulffExpanded;
       syncWulffUI();
+      renderDetector();
+      renderStereoInset(true);
     }});
   }}
 
@@ -23248,6 +30131,380 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       state.showStereo = false;
       state.wulffExpanded = false;
       syncWulffUI();
+      renderDetector();
+      renderStereoInset(true);
+    }});
+  }}
+
+  // Wulff <-> 3D Reciprocal Space Mode Switch & Nodal Surface Controls
+  const btnViewWulff = document.getElementById("btn-view-wulff");
+  const btnViewRecip3d = document.getElementById("btn-view-recip3d");
+  if (btnViewWulff) {{
+    btnViewWulff.addEventListener("click", () => {{
+      state.stereoViewMode = "wulff";
+      syncWulffUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+    }});
+  }}
+  if (btnViewRecip3d) {{
+    btnViewRecip3d.addEventListener("click", () => {{
+      state.stereoViewMode = "recip3d";
+      syncWulffUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+    }});
+  }}
+
+  const btnNodalPeaks = document.getElementById("btn-nodal-peaks");
+  if (btnNodalPeaks) {{
+    btnNodalPeaks.addEventListener("click", () => {{
+      state.showBraggPeaks = state.showBraggPeaks === false;
+      syncNodalUI();
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
+    }});
+  }}
+  const btnNodalAntinodes = document.getElementById("btn-nodal-antinodes");
+  if (btnNodalAntinodes) {{
+    btnNodalAntinodes.addEventListener("click", () => {{
+      state.showAntinodes = !state.showAntinodes;
+      syncNodalUI();
+      _lastDetRenderSig = "";
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
+      if (state.showAntinodes) announceDetectorAntinodeSummary();
+    }});
+  }}
+  function announceDetectorAntinodeSummary() {{
+    if (typeof nodalCtrl === "undefined" || !nodalCtrl || !state.showAntinodes) return;
+    const aSum = typeof nodalCtrl.getLastDetectorAntinodeSummary === "function"
+      ? nodalCtrl.getLastDetectorAntinodeSummary()
+      : null;
+    let poolNote = "";
+    if ((state.wulffScope === "all_peaks" || state.wulffScope === "all_runs") && typeof nodalCtrl.getActiveBraggAntinodeMap === "function") {{
+      const aThresh = nodalCtrl.resolveBraggAntinodeThreshold();
+      const aMap = nodalCtrl.getActiveBraggAntinodeMap(aThresh);
+      const poolCache = getWulffPoolCache();
+      const byHkl = poolCache.byHklKey;
+      if (byHkl && aMap) {{
+        let nGlobal = 0;
+        let bestGlobal = null;
+        let bestGlobalPk = null;
+        aMap.forEach((ah, hk) => {{
+          let pk = byHkl.get(hk);
+          let dispHkl = ah.hkl;
+          if (!pk && state.showWulffFriedel && ah.friedelKey) {{
+            pk = byHkl.get(ah.friedelKey);
+          }}
+          if (pk) {{
+            nGlobal++;
+            if (!bestGlobal || ah.absVal > bestGlobal.absVal) {{
+              bestGlobal = ah;
+              bestGlobalPk = dispHkl;
+            }}
+          }}
+        }});
+        const scopeLbl = state.wulffScope === "all_peaks" ? "All-Peaks" : "All-Runs";
+        if (nGlobal > 0 && bestGlobal && bestGlobalPk) {{
+          const gCol = (Number(bestGlobal.score) || 0.0) >= 0.0 ? "#fde047" : "#e879f9";
+          const gSgn = (Number(bestGlobal.score) || 0.0) >= 0.0 ? "+" : "";
+          poolNote = ` • <strong>${{nGlobal}}</strong> in ${{scopeLbl}} (strongest <strong style="color:${{gCol}};">(${{bestGlobalPk.join(", ")}})</strong> ${{gSgn}}${{Number(bestGlobal.score).toPrecision(3)}})`;
+        }} else {{
+          poolNote = ` • <strong>0</strong> in ${{scopeLbl}}`;
+        }}
+      }}
+    }}
+    if (!aSum) return;
+    const mLbl = aSum.metricLabel || "Re(F)";
+    const pDisp = formatAntinodePctNumber(aSum.pct);
+    if (aSum.totalMatched === 0) {{
+      setStatusLine(
+        "[ANTINODES]",
+        `0 detector peaks in top <strong>${{pDisp}}%</strong> (|${{mLbl}}| ≥ ${{aSum.tau.toPrecision(3)}})${{poolNote}}`
+      );
+      return;
+    }}
+    const bp = aSum.bestPeak;
+    const bm = aSum.bestMatch;
+    const bestCol = bm && bm.score >= 0 ? "#fde047" : "#e879f9";
+    const bestSgn = bm && bm.score >= 0 ? "+" : "";
+    const hklTxt = bp && Array.isArray(bp.hkl) ? `(${{bp.hkl.join(", ")}})` : "";
+    const bankTxt = bp && bp.bank !== undefined ? `Bank ${{bp.bank}}` : "";
+    const viewNote = aSum.onScreenMatched < aSum.totalMatched
+      ? ` <span style="color:var(--text-dim);">(${{aSum.onScreenMatched}} in current viewport)</span>`
+      : "";
+    setStatusLine(
+      "[ANTINODES]",
+      `<strong>${{aSum.totalMatched}}</strong> detector peak${{aSum.totalMatched === 1 ? "" : "s"}} ≥ P<strong>${{pDisp}}%</strong>${{viewNote}} • strongest <strong style="color:${{bestCol}};">${{hklTxt}}</strong> ${{mLbl}}=<strong>${{bestSgn}}${{Number(bm.score).toPrecision(3)}}</strong> [${{bankTxt}}]${{poolNote}}`
+    );
+  }}
+
+  function applyAntinodePercentile(pct01, announce) {{
+    state.antinodePercentile = Math.max(0.0, Math.min(1.0, Number(pct01) || 0.0));
+    if (!state.showAntinodes) {{
+      state.showAntinodes = true;
+    }}
+    syncNodalUI();
+    _lastDetRenderSig = "";
+    _lastWulffRenderSig = "";
+    renderStereoInset(true);
+    renderDetector();
+    if (announce) announceDetectorAntinodeSummary();
+  }}
+
+  function overdragPxToAntinodePct01(overPx) {{
+    // Smooth log-to-linear sweep below 99.9% (q = 1e-3 -> 1.0) across ANTI_OVERDRAG_PX:
+    // first half smoothly spans 99.9% -> 90% (q = 1e-3 -> 1e-1), second half spans 90% -> 0%!
+    const t = Math.max(0.0, Math.min(1.0, overPx / ANTI_OVERDRAG_PX));
+    if (t <= 0.5) {{
+      const uLog = t / 0.5;
+      const q = Math.pow(10.0, -3.0 + 2.0 * uLog); // 1e-3 .. 0.10
+      return Math.max(0.0, Math.min(ANTI_FOCUS_MIN / 100.0, Number((1.0 - q).toFixed(5))));
+    }}
+    const uLin = (t - 0.5) / 0.5;
+    const pct100 = Math.max(0.0, Math.round((90.0 * (1.0 - uLin)) * 2.0) / 2.0);
+    return pct100 / 100.0;
+  }}
+
+  function antinodePct01ToOverdragPx(pct01Raw) {{
+    const p100 = Math.max(0.0, Math.min(ANTI_FOCUS_MIN, Number(pct01Raw) * 100.0));
+    if (p100 >= 90.0) {{
+      const q = Math.max(1e-3, Math.min(0.10, 1.0 - p100 / 100.0));
+      const uLog = (Math.log10(q) + 3.0) / 2.0;
+      return Math.max(0.0, Math.min(0.5 * ANTI_OVERDRAG_PX, uLog * 0.5 * ANTI_OVERDRAG_PX));
+    }}
+    const uLin = (90.0 - p100) / 90.0;
+    return (0.5 + 0.5 * uLin) * ANTI_OVERDRAG_PX;
+  }}
+
+  function stepAntinodeCutoff(dir, bigStep) {{
+    const curPct01 = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
+    const cur100 = curPct01 * 100.0;
+    if (cur100 > ANTI_FOCUS_MIN + 1e-5 || (dir > 0 && cur100 >= ANTI_FOCUS_MIN - 1e-5)) {{
+      const uCur = antinodePct01ToSliderU(curPct01);
+      const du = bigStep ? 0.08 : 0.025;
+      const uNext = uCur + dir * du;
+      if (uNext < 0.0) {{
+        applyAntinodePercentile(Math.max(0.0, ANTI_FOCUS_MIN - (bigStep ? 0.5 : 0.1)) / 100.0, true);
+      }} else {{
+        applyAntinodePercentile(sliderUToAntinodePct01(Math.min(1.0, uNext)), true);
+      }}
+    }} else {{
+      const stepPct = cur100 >= 98.0 ? (bigStep ? 0.5 : 0.1) : (bigStep ? 2.0 : 0.5);
+      const next100 = Math.max(0.0, cur100 + dir * stepPct);
+      if (next100 > ANTI_FOCUS_MIN) {{
+        applyAntinodePercentile(sliderUToAntinodePct01(0.025), true);
+      }} else {{
+        applyAntinodePercentile(next100 / 100.0, true);
+      }}
+    }}
+  }}
+
+  const slAntinodePct = document.getElementById("slider-antinode-pct");
+  if (slAntinodePct) {{
+    let antiDragActive = false;
+    let antiDragPointerId = null;
+    let antiZeroRefX = 0.0;
+    let antiTrackLeft = 0.0;
+    let antiUsableW = 58.0;
+
+    function updateAntiFromPointerX(clientX) {{
+      if (antiZeroRefX !== antiTrackLeft) {{
+        const overPx = antiZeroRefX - clientX;
+        if (overPx > 0.0) {{
+          applyAntinodePercentile(overdragPxToAntinodePct01(overPx), true);
+          return;
+        }}
+        antiZeroRefX = antiTrackLeft;
+      }}
+      if (clientX >= antiTrackLeft) {{
+        const u = Math.min(1.0, (clientX - antiTrackLeft) / antiUsableW);
+        applyAntinodePercentile(sliderUToAntinodePct01(u), true);
+      }} else {{
+        const overPx = antiTrackLeft - clientX;
+        applyAntinodePercentile(overdragPxToAntinodePct01(overPx), true);
+      }}
+    }}
+
+    slAntinodePct.addEventListener("pointerdown", (e) => {{
+      if (slAntinodePct.disabled || e.button !== 0) return;
+      e.preventDefault();
+      slAntinodePct.focus({{ preventScroll: true }});
+      const rect = slAntinodePct.getBoundingClientRect();
+      const pad = 5.0;
+      antiTrackLeft = rect.left + pad;
+      antiUsableW = Math.max(16.0, rect.width - 2.0 * pad);
+      const curPct01 = Math.max(0.0, Math.min(1.0, Number(state.antinodePercentile ?? ANTI_DEFAULT_PCT01)));
+      if (curPct01 * 100.0 < ANTI_FOCUS_MIN - 1e-5 && e.clientX <= antiTrackLeft + 7.0) {{
+        antiZeroRefX = e.clientX + antinodePct01ToOverdragPx(curPct01);
+      }} else {{
+        antiZeroRefX = antiTrackLeft;
+      }}
+      antiDragActive = true;
+      antiDragPointerId = e.pointerId;
+      try {{ slAntinodePct.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+      updateAntiFromPointerX(e.clientX);
+    }});
+
+    slAntinodePct.addEventListener("pointermove", (e) => {{
+      if (!antiDragActive || e.pointerId !== antiDragPointerId) return;
+      const primaryDown = typeof e.buttons === "number"
+        ? (e.buttons & 1) !== 0
+        : (e.pointerType !== "mouse");
+      if (!primaryDown) {{
+        endAntiDrag(e);
+        return;
+      }}
+      e.preventDefault();
+      updateAntiFromPointerX(e.clientX);
+    }});
+
+    const endAntiDrag = (e) => {{
+      if (!antiDragActive) return;
+      if (e && e.type !== "blur" && e.pointerId !== undefined && antiDragPointerId !== null && e.pointerId !== antiDragPointerId) {{
+        return;
+      }}
+      const pid = antiDragPointerId;
+      antiDragActive = false;
+      antiDragPointerId = null;
+      if (pid !== null) {{
+        try {{ slAntinodePct.releasePointerCapture(pid); }} catch (_err) {{}}
+      }}
+    }};
+    slAntinodePct.addEventListener("pointerup", endAntiDrag);
+    slAntinodePct.addEventListener("pointercancel", endAntiDrag);
+    slAntinodePct.addEventListener("lostpointercapture", endAntiDrag);
+    window.addEventListener("pointerup", endAntiDrag);
+    window.addEventListener("pointercancel", endAntiDrag);
+    window.addEventListener("blur", endAntiDrag);
+
+    slAntinodePct.addEventListener("keydown", (e) => {{
+      if (slAntinodePct.disabled) return;
+      if (e.key === "ArrowLeft" || e.key === "ArrowDown") {{
+        e.preventDefault();
+        stepAntinodeCutoff(-1.0, Boolean(e.shiftKey));
+      }} else if (e.key === "ArrowRight" || e.key === "ArrowUp") {{
+        e.preventDefault();
+        stepAntinodeCutoff(1.0, Boolean(e.shiftKey));
+      }}
+    }});
+
+    slAntinodePct.addEventListener("wheel", (e) => {{
+      if (slAntinodePct.disabled) return;
+      e.preventDefault();
+      stepAntinodeCutoff(e.deltaY < 0 ? 1.0 : -1.0, Boolean(e.shiftKey));
+    }}, {{ passive: false }});
+
+    slAntinodePct.addEventListener("input", () => {{
+      if (antiDragActive) return;
+      const v = parseFloat(slAntinodePct.value);
+      if (Number.isFinite(v)) {{
+        applyAntinodePercentile(sliderUToAntinodePct01(v / 1000.0), true);
+      }}
+    }});
+
+    slAntinodePct.addEventListener("dblclick", () => {{
+      if (slAntinodePct.disabled) return;
+      applyAntinodePercentile(ANTI_DEFAULT_PCT01, true);
+    }});
+  }}
+
+  const lblAntinodePct = document.getElementById("lbl-antinode-pct");
+  if (lblAntinodePct) {{
+    const commitManualAntinodePct = () => {{
+      const parsed = parseAntinodeCutoffInput(lblAntinodePct.value);
+      if (parsed !== null) {{
+        applyAntinodePercentile(parsed, true);
+      }} else {{
+        syncNodalUI();
+      }}
+    }};
+    lblAntinodePct.addEventListener("focus", () => {{
+      lblAntinodePct.value = formatAntinodePctNumber(state.antinodePercentile ?? ANTI_DEFAULT_PCT01);
+      lblAntinodePct.select();
+    }});
+    lblAntinodePct.addEventListener("blur", commitManualAntinodePct);
+    lblAntinodePct.addEventListener("keydown", (e) => {{
+      if (e.key === "Enter") {{
+        e.preventDefault();
+        commitManualAntinodePct();
+        lblAntinodePct.blur();
+      }} else if (e.key === "Escape") {{
+        e.preventDefault();
+        lblAntinodePct.blur();
+        syncNodalUI();
+      }} else if (e.key === "ArrowUp" || e.key === "ArrowDown") {{
+        e.preventDefault();
+        stepAntinodeCutoff(e.key === "ArrowUp" ? 1.0 : -1.0, Boolean(e.shiftKey));
+        lblAntinodePct.value = formatAntinodePctNumber(state.antinodePercentile ?? ANTI_DEFAULT_PCT01);
+      }}
+    }});
+  }}
+
+  const btnLoadRefMtz = document.getElementById("btn-load-ref-mtz");
+  const btnClearRefMtz = document.getElementById("btn-clear-ref-mtz");
+  const inpRefMtzFile = document.getElementById("inp-ref-mtz-file");
+  const selHetMode = document.getElementById("sel-heterodyne-mode");
+  if (btnLoadRefMtz && inpRefMtzFile) {{
+    btnLoadRefMtz.addEventListener("click", () => {{
+      inpRefMtzFile.value = "";
+      inpRefMtzFile.click();
+    }});
+    inpRefMtzFile.addEventListener("change", async () => {{
+      const f = inpRefMtzFile.files && inpRefMtzFile.files[0];
+      if (!f || !nodalCtrl) return;
+      _refMtzLoadingState = {{ active: true, name: f.name }};
+      syncNodalUI();
+      try {{
+        await nodalCtrl.uploadAndSetRefMtz(f);
+      }} finally {{
+        _refMtzLoadingState = {{ active: false, name: "" }};
+        syncNodalUI();
+      }}
+    }});
+  }}
+  if (btnClearRefMtz) {{
+    btnClearRefMtz.addEventListener("click", async () => {{
+      if (!nodalCtrl) return;
+      _refMtzLoadingState = {{ active: false, name: "" }};
+      state.heterodyneMode = "single";
+      await nodalCtrl.clearRefMtz();
+      syncNodalUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
+    }});
+  }}
+  if (selHetMode) {{
+    selHetMode.addEventListener("change", async () => {{
+      const chosenMode = selHetMode.value || "delta";
+      state.heterodyneMode = chosenMode;
+      syncNodalUI();
+      if (nodalCtrl && typeof nodalCtrl.applyCachedHeterodyneMode === "function") {{
+        nodalCtrl.applyCachedHeterodyneMode(chosenMode);
+      }}
+      const nd = await refreshNodalSurfacesFromServer({{ heterodyne_mode: chosenMode }});
+      if (nd) {{
+        setStatusLine(
+          "[HETERODYNE MODE]",
+          `Switched spin-flip interference mode to <strong>${{nd.formula_label || chosenMode}}</strong>.`
+        );
+      }}
+    }});
+  }}
+
+  const btnNodalReset = document.getElementById("btn-nodal-reset");
+  if (btnNodalReset) {{
+    btnNodalReset.addEventListener("click", () => {{
+      if (nodalCtrl) nodalCtrl.resetPanToOrigin();
+      syncNodalUI();
+      _lastWulffRenderSig = "";
+      renderStereoInset(true);
+      renderDetector();
     }});
   }}
 
@@ -23256,8 +30513,10 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     state.detPanX = 0.0;
     state.detPanY = 0.0;
     syncWulffYawFromDetector();
-    state.wulffPitchDeg = 0.0;
+    state.wulffPitchDeg = state.stereoViewMode === "recip3d" ? -18.0 : 0.0;
     state.wulffZoom = 1.0;
+    state.recip3dZoom = 1.0;
+    if (nodalCtrl) nodalCtrl.resetView3D();
     state.selectedPeakId = null;
     state.selectedPeakObj = null;
     state.hoveredPeakId = null;
@@ -23271,7 +30530,12 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     state.showNodalPoints = true;
     state.holzOrders = new Set();
     syncNodalAndHolzButtons();
+    syncWulffUI();
+    syncNodalUI();
     setMaxZoneOrder(1);
+    _lastWulffRenderSig = "";
+    renderStereoInset(true);
+    renderDetector();
   }});
 
   // --- Minimalist 80s Pixel-Font Exit & Cleanup Controller ---
@@ -23532,8 +30796,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   }})();
 
   applyPeakSource(state.peakSource, false);
-  syncWulffYawFromDetector();
   syncWulffUI();
+  syncWulffYawFromDetector();
   syncNodalAndHolzButtons();
 
   document.getElementById("btn-zones-none").addEventListener("click", () => {{
@@ -23744,6 +31008,21 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (newPayload.goniometer_summary) DATA.goniometer_summary = newPayload.goniometer_summary;
     if (Array.isArray(newPayload.goniometer_R)) DATA.goniometer_R = newPayload.goniometer_R;
     if (newPayload.goniometer_R_per_run && typeof newPayload.goniometer_R_per_run === "object") DATA.goniometer_R_per_run = newPayload.goniometer_R_per_run;
+    if (newPayload.goniometer_kinematics !== undefined) {{
+      DATA.goniometer_kinematics = newPayload.goniometer_kinematics || null;
+    }} else if (!isFrameSwitch) {{
+      DATA.goniometer_kinematics = null;
+    }}
+    _virtGonioKinCache = null;
+    _virtGonioKinSig = "";
+    _ewaldHornsCacheSig = "";
+    _planningPoolCacheSig = "";
+    _planningMergedSig = "";
+    _allPeaksPoolCacheSig = "";
+    _allPeaksMergedSig = "";
+    _sharedBaseRecip3DLod = null;
+    _dynZolzCacheSig = "";
+    syncVirtualGonioFromFrame(true);
     if (Array.isArray(newPayload.sample_offset_lab)) DATA.sample_offset_lab = newPayload.sample_offset_lab;
     if (newPayload.sample_offset_lab_per_run && typeof newPayload.sample_offset_lab_per_run === "object") DATA.sample_offset_lab_per_run = newPayload.sample_offset_lab_per_run;
     if (newPayload.u_matrix) DATA.u_matrix = newPayload.u_matrix;
@@ -23771,6 +31050,41 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     DATA.mtz_overlay_warning = newPayload.mtz_overlay_warning || null;
     DATA.mtz_asu_lookup = newPayload.mtz_asu_lookup || (isFrameSwitch && DATA.mtz_overlay_name ? DATA.mtz_asu_lookup : null);
     DATA.mtz_exact_lookup = newPayload.mtz_exact_lookup || (isFrameSwitch && DATA.mtz_overlay_name ? DATA.mtz_exact_lookup : null);
+    DATA.mtz_f_asu_lookup = newPayload.mtz_f_asu_lookup || (isFrameSwitch && DATA.mtz_overlay_name ? DATA.mtz_f_asu_lookup : null);
+    DATA.mtz_f_exact_lookup = newPayload.mtz_f_exact_lookup || (isFrameSwitch && DATA.mtz_overlay_name ? DATA.mtz_f_exact_lookup : null);
+    DATA.ref_mtz_i_asu_lookup = newPayload.ref_mtz_i_asu_lookup !== undefined
+      ? (newPayload.ref_mtz_i_asu_lookup || null)
+      : (isFrameSwitch && DATA.ref_mtz_overlay_name ? DATA.ref_mtz_i_asu_lookup : null);
+    DATA.ref_mtz_i_exact_lookup = newPayload.ref_mtz_i_exact_lookup !== undefined
+      ? (newPayload.ref_mtz_i_exact_lookup || null)
+      : (isFrameSwitch && DATA.ref_mtz_overlay_name ? DATA.ref_mtz_i_exact_lookup : null);
+    DATA.careless_i_asu_lookup = newPayload.careless_i_asu_lookup !== undefined
+      ? (newPayload.careless_i_asu_lookup || null)
+      : (isFrameSwitch ? DATA.careless_i_asu_lookup : null);
+    DATA.careless_f_asu_lookup = newPayload.careless_f_asu_lookup !== undefined
+      ? (newPayload.careless_f_asu_lookup || null)
+      : (isFrameSwitch ? DATA.careless_f_asu_lookup : null);
+    if (newPayload.careless_scale_profile !== undefined) {{
+      DATA.careless_scale_profile = newPayload.careless_scale_profile || null;
+    }} else if (!isFrameSwitch) {{
+      DATA.careless_scale_profile = null;
+    }}
+    if (newPayload.mtz_is_external !== undefined) DATA.mtz_is_external = Boolean(newPayload.mtz_is_external);
+    else if (!isFrameSwitch) DATA.mtz_is_external = false;
+    if (newPayload.mtz_has_f_column !== undefined) DATA.mtz_has_f_column = Boolean(newPayload.mtz_has_f_column);
+    else if (!isFrameSwitch) DATA.mtz_has_f_column = false;
+    if (newPayload.mtz_has_sigf_column !== undefined) DATA.mtz_has_sigf_column = Boolean(newPayload.mtz_has_sigf_column);
+    else if (!isFrameSwitch) DATA.mtz_has_sigf_column = true;
+    if (newPayload.mtz_has_i_column !== undefined) DATA.mtz_has_i_column = Boolean(newPayload.mtz_has_i_column);
+    else if (!isFrameSwitch) DATA.mtz_has_i_column = false;
+    if (newPayload.mtz_is_signed_i !== undefined) DATA.mtz_is_signed_i = Boolean(newPayload.mtz_is_signed_i);
+    else if (!isFrameSwitch) DATA.mtz_is_signed_i = false;
+    if (newPayload.mtz_global_f_scale !== undefined) DATA.mtz_global_f_scale = newPayload.mtz_global_f_scale;
+    if (newPayload.mtz_global_i_scale !== undefined) DATA.mtz_global_i_scale = newPayload.mtz_global_i_scale;
+    if (newPayload.mtz_scale_basis !== undefined) DATA.mtz_scale_basis = newPayload.mtz_scale_basis;
+    else if (!isFrameSwitch) DATA.mtz_scale_basis = null;
+    _mtzCarelessAlignCache = {{ sig: "", kI: 1.0 }};
+    _jsCarelessProfileCache = {{ sig: "", prof: null }};
     DATA.default_peak_source = newPayload.default_peak_source || null;
     renderFrameSelector();
 
@@ -23808,6 +31122,13 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     _dynViewportPatchCache.sig = "";
     INTEGRATED_PEAKS = nextBuckets.integPeaks;
     INTEGRATED_SAMPLE_PEAKS = nextBuckets.integSample;
+    if (newPayload.wavelength_bandpass_profile !== undefined) {{
+      DATA.wavelength_bandpass_profile = newPayload.wavelength_bandpass_profile || null;
+    }} else if (!isFrameSwitch && INTEGRATED_PEAKS.length === 0 && INTEGRATED_SAMPLE_PEAKS.length === 0) {{
+      DATA.wavelength_bandpass_profile = null;
+    }}
+    _lambdaSnrCarpetCache.sig = "";
+    updateWavelengthLabels();
     if (newPayload.merge_metrics !== undefined) {{
       DATA.merge_metrics = newPayload.merge_metrics || null;
     }} else if (!isFrameSwitch) {{
@@ -23820,13 +31141,39 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     }} else if (!isFrameSwitch) {{
       DATA.em_mask_summary = {{ available: false }};
     }}
+    if (newPayload.mtz_has_phases !== undefined) {{
+      DATA.mtz_has_phases = Boolean(newPayload.mtz_has_phases);
+      DATA.mtz_phi_column = newPayload.mtz_phi_column || null;
+      DATA.ref_mtz_overlay_name = newPayload.ref_mtz_overlay_name || null;
+    }} else if (!isFrameSwitch && !newPayload.mtz_overlay_name) {{
+      DATA.mtz_has_phases = false;
+      DATA.mtz_phi_column = null;
+      DATA.ref_mtz_overlay_name = null;
+    }}
+    if (!isFrameSwitch) {{
+      DATA.nodal_data = newPayload.nodal_data || null;
+      if (DATA.nodal_data && DATA.nodal_data.heterodyne_mode) {{
+        state.heterodyneMode = String(DATA.nodal_data.heterodyne_mode);
+      }}
+      if (nodalCtrl) nodalCtrl.setNodalData(DATA.nodal_data);
+      syncNodalUI();
+    }}
+    updateMtzStatusBadge(false);
     DATA.default_color_mode = newPayload.default_color_mode || null;
     const preferredSrc = isFrameSwitch
       ? state.peakSource
       : (newPayload.default_peak_source || state.peakSource);
     applyPeakSource(preferredSrc, false);
-    if (!isFrameSwitch && hasMtzIsigi() && (newPayload.mtz_fresh_overlay || state.wulffColorMode === "mtz_isigi" || newPayload.default_color_mode === "mtz_isigi")) {{
-      state.wulffColorMode = "mtz_isigi";
+    if (!isFrameSwitch && (newPayload.mtz_fresh_overlay || isMtzColorMode(state.wulffColorMode) || isMtzColorMode(newPayload.default_color_mode))) {{
+      if (state.wulffColorMode === "mtz_delta_i" && hasMtzDeltaI()) {{
+        state.wulffColorMode = "mtz_delta_i";
+      }} else if (state.wulffColorMode === "ipred_isigi" && hasIpredIsigi()) {{
+        state.wulffColorMode = "ipred_isigi";
+      }} else if (hasMtzDeltaI() && DATA.mtz_is_signed_i) {{
+        state.wulffColorMode = "mtz_delta_i";
+      }} else if (hasMtzFcalcSq()) {{
+        state.wulffColorMode = "mtz_fcalc";
+      }}
     }}
     ZONES.length = 0;
     nextZones.forEach(z => ZONES.push(z));
@@ -24050,6 +31397,14 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     if (LADDER.length > 0) selectLadderRung(state.currentRungIdx, false);
     else {{ renderZoneList(); updateHUD(); }}
     renderFilesDrawer();
+    _peakDataAvailabilitySig = "";
+    _lastDetRenderSig = "";
+    _lastWulffRenderSig = "";
+    renderDetector();
+    renderStereoInset(true);
+    if (state.selectedPeakObj && isFrameSwitch) {{
+      updatePeakInspector(state.selectedPeakObj);
+    }}
     if (newPayload.hydration_job && newPayload.hydration_job.job_id) {{
       startHydrationJobPoll(newPayload.hydration_job);
     }} else {{
@@ -24070,10 +31425,16 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       const warnHtml = newPayload.mtz_overlay_warning
         ? ` • <span style="color:var(--accent-gold);">⚠ ${{escTxt(newPayload.mtz_overlay_warning)}}</span>`
         : "";
+      const refHintHtml = DATA.ref_mtz_overlay_name
+        ? ` • Ref F₀: <strong>${{escTxt(DATA.ref_mtz_overlay_name)}}</strong> (<code>ΔI (F−F₀)</code> ready)`
+        : (DATA.mtz_is_signed_i ? ` • Tip: load second spin-contrast file via <strong>Ref F₀</strong> for <code>ΔI (F−F₀)</code>` : "");
       setStatusLine(
         `[MTZ REFERENCE SPOTS]`,
-        `Overlaid <strong>${{Number(newPayload.mtz_overlay_reflections || 0).toLocaleString()}}</strong> ASU reflections from <strong>${{escTxt(newPayload.mtz_overlay_name)}}</strong> (<strong>${{Number(newPayload.mtz_overlay_matched || 0).toLocaleString()}}</strong> spots matched on active detector geometry)${{warnHtml}}.`
+        `Overlaid <strong>${{Number(newPayload.mtz_overlay_reflections || 0).toLocaleString()}}</strong> ASU reflections from <strong>${{escTxt(newPayload.mtz_overlay_name)}}</strong> (<strong>${{Number(newPayload.mtz_overlay_matched || 0).toLocaleString()}}</strong> spots matched on active detector geometry)${{refHintHtml}}${{warnHtml}}.`
       );
+      if (state.selectedPeakObj) {{
+        updatePeakInspector(state.selectedPeakObj);
+      }}
       return;
     }}
     if (artKind === "merged_careless" && hasActualMerge && DATA.merge_metrics) {{
@@ -27308,7 +34669,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     const isMtzFile = files.length === 1 && /\\.mtz$/i.test(files[0].name);
     const isRawNexus = !isMtzFile && (forceReduce || files.some(f => /\\.nxs(\\.h5)?$/i.test(f.name)));
     const statusTag = isMtzFile ? "[LOCAL MTZ]" : "[LOCAL HDF5]";
+    if (isMtzFile) {{
+      updateMtzStatusBadge(true, files[0].name);
+    }}
     try {{
+      try {{
       setStatusLine(
         statusTag,
         isRawNexus
@@ -27406,6 +34771,11 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       recomputeBoundsAndReload(newPayload);
     }} catch (err) {{
       setStatusLine("[LOCAL HDF5]", `<span style="color:#f87171;">Local HDF5 error: ${{err.message}}</span>`);
+    }}
+    }} finally {{
+      if (isMtzFile) {{
+        updateMtzStatusBadge(false);
+      }}
     }}
   }}
 
@@ -27624,6 +34994,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       }});
       return;
     }}
+    if (dsExt === "mtz") {{
+      updateMtzStatusBadge(true, dsName || dsId);
+    }}
     setGalaxyDatasetLoadingState(true, `${{dsHid}}${{dsName || dsId}}`);
     setStatusLine("[GALAXY HDF5]", `Downloading & loading dataset <strong>${{dsHid}}${{dsName || dsId}}</strong> from NDIP / Galaxy History…`);
     try {{
@@ -27710,6 +35083,9 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
       setStatusLine("[GALAXY ERROR]", `<span style="color:#f87171;">${{err.message}}</span>`);
     }} finally {{
       setGalaxyDatasetLoadingState(false);
+      if (dsExt === "mtz") {{
+        updateMtzStatusBadge(false);
+      }}
     }}
   }}
 
@@ -29128,10 +36504,32 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
     chkSymSohncke.addEventListener("change", runSymmetryDetection);
   }}
 
+  const btnGonioResetEl = document.getElementById("btn-gonio-reset");
+  if (btnGonioResetEl) {{
+    btnGonioResetEl.addEventListener("click", (ev) => {{
+      ev.stopPropagation();
+      resetVirtualGoniometerToFrame();
+      setStatusLine(
+        "[GONIO RESET]",
+        `Restored frame goniometer angles: <strong>${{formatVirtualGonioSummary()}}</strong>`
+      );
+    }});
+  }}
+
   window.addEventListener("resize", () => fitHorizontalBars(false));
   if (typeof ResizeObserver !== "undefined") {{
     const barResizeObserver = new ResizeObserver(() => fitHorizontalBars(false));
     barResizeObserver.observe(document.body);
+    const detPaneEl = document.getElementById("detector-pane") || detCanvas;
+    if (detPaneEl) {{
+      const detResizeObserver = new ResizeObserver(() => {{
+        if (ensureDetectorLayoutSynced()) {{
+          renderDetector();
+          renderStereoInset(true);
+        }}
+      }});
+      detResizeObserver.observe(detPaneEl);
+    }}
   }}
 
   if (DATA.angular_error_mode === "tof_3d") {{
@@ -29145,6 +36543,8 @@ window.ARCADE_EXIT_QUIPS = {arcade_exit_quips_json};
   syncBlindModeUI();
   renderUnitCellHistoryDropdown();
   updateHUD();
+  updateMtzStatusBadge(false);
+  syncNodalUI();
   fitHorizontalBars(true);
   requestAnimationFrame(animate);
 }})();
