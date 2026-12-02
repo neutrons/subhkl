@@ -70,8 +70,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     chunk decoder (`EventStore.read_ranges`, up to 32 threads), kept in
     memory and on the device between the single-run and pooled searches,
     and histogrammed in large batches; the full chain on seven MANDI runs
-    went from 115 s to 39 s. Results are unchanged within the method's
-    noise. `blind_cell.clear_reductions()` frees the cached data.
+    went from 115 s to 39 s. Only the first run of a scan is searched for
+    a cell; each later run is placed by turning that lattice onto its own
+    direct-space map (`blind_cell.place_lattice`, `rotation_from_map`) and
+    is searched in full only if the lattice does not stand out there, which
+    brings the chain to 12 s for seven runs and 18 s for seventeen. Results
+    are unchanged within the method's noise. `blind_cell.clear_reductions()` frees the cached data.
   - `solve --refinement band` no longer needs a cell: with none on the command
     line or in the frames file it is determined from the images
     (`blind_cell.determine_cell`), together with the lattice group that

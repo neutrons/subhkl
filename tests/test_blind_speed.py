@@ -2,7 +2,9 @@
 parallel event reads, batched event histograms, peak search on the device,
 vectorised lattice candidates."""
 
+import contextlib
 import itertools
+import types
 
 import h5py
 import numpy as np
@@ -436,3 +438,106 @@ def test_pixel_grids_are_mapped_to_observations_as_by_a_plain_loop():
         np.ones(2),
     )
     assert np.array_equal(dev, np.ones(2)) and np.array_equal(gv, np.ones(2))
+
+
+def _lattice_map(basis, n=160, voxel=1.5, width=1.5):
+    """A direct-space map with a peak on every lattice point of a basis."""
+    half = n // 2
+    reach = np.ceil(half * voxel * np.linalg.norm(np.linalg.inv(basis), axis=1)).astype(
+        int
+    )
+    idx = np.stack(
+        [
+            v.ravel()
+            for v in np.meshgrid(*[np.arange(-m, m + 1) for m in reach], indexing="ij")
+        ],
+        axis=1,
+    )
+    x = idx @ basis.T / voxel + half
+    g = np.zeros((n, n, n), np.float32)
+    near = np.arange(-3, 4)
+    for dx in near:
+        for dy in near:
+            for dz in near:
+                c = np.rint(x).astype(int) + (dx, dy, dz)
+                ok = ((c >= 0) & (c < n)).all(axis=1)
+                d2 = ((c[ok] - x[ok]) ** 2).sum(axis=1) * voxel**2
+                np.add.at(
+                    g, tuple(c[ok].T), np.exp(-0.5 * d2 / width**2).astype(np.float32)
+                )
+    return g
+
+
+def test_known_lattice_is_turned_onto_a_map():
+    """A run of the same crystal needs no cell search: its map gives the
+    rotation of the known lattice, and tells a lattice that is not there."""
+    from scipy.spatial.transform import Rotation
+
+    from subhkl.search.blind_cell import MIN_STANDOUT, rotation_from_map
+
+    basis = np.array([[31.0, -14.0, 2.0], [3.0, 27.0, -5.0], [1.0, 4.0, 43.0]]).T
+    turn = Rotation.from_rotvec(np.radians([2.1, -3.3, 1.2])).as_matrix()
+    g = _lattice_map(turn @ basis)
+    M, standout, (after, before) = rotation_from_map(g, 1.5, basis)
+    off = np.degrees(np.arccos(np.clip((np.trace(M.T @ turn) - 1) / 2, -1, 1)))
+    assert off < 0.1
+    assert standout > MIN_STANDOUT and after > 3 * before
+    # another cell is not in this map, however it is turned
+    _M, other, _h = rotation_from_map(g, 1.5, basis @ np.diag([1.13, 0.9, 1.07]))
+    assert other < MIN_STANDOUT
+
+
+def test_later_runs_are_placed_with_the_first_lattice(monkeypatch):
+    """align_runs searches the first run in full and places the others with
+    its lattice; a run where that fails is searched in full."""
+    import h5py
+
+    from subhkl.search import blind_cell
+
+    basis = np.diag([40.0, 50.0, 60.0])
+    turns = [np.eye(3), _rot(1.0), _rot(2.0), _rot(-1.5)]
+    calls = {"full": [], "placed": []}
+
+    def fake_find_cell(merged, instrument, frames=None, **_kw):
+        r = frames[0] // 2
+        calls["full"].append(r)
+        return types.SimpleNamespace(
+            basis=turns[r] @ basis,
+            cell=(40.0, 50.0, 60.0, 90.0, 90.0, 90.0),
+            diagnostics={},
+        )
+
+    def fake_place(merged, instrument, known, frames=None, **_kw):
+        r = frames[0] // 2
+        if r == 2:
+            raise ValueError("does not stand out")
+        calls["placed"].append(r)
+        np.testing.assert_allclose(known, basis)
+        return turns[r] @ basis, 9.0
+
+    monkeypatch.setattr(blind_cell, "find_cell", fake_find_cell)
+    monkeypatch.setattr(blind_cell, "place_lattice", fake_place)
+    monkeypatch.setattr(blind_cell, "prefetch_events", lambda *_a, **_k: None)
+    f = h5py.File("align.h5", "w", driver="core", backing_store=False)
+    f["images"] = np.zeros((8, 2, 2), np.uint8)
+    f["file_offsets"] = np.arange(0, 8, 2)
+    monkeypatch.setattr(
+        blind_cell.h5py, "File", lambda *_a, **_k: contextlib.nullcontext(f)
+    )
+    monkeypatch.setattr(
+        blind_cell.Goniometer,
+        "from_h5_file",
+        lambda _f: types.SimpleNamespace(rotation=np.eye(3)),
+    )
+    out = blind_cell.align_runs("align.h5", "MANDI")
+    assert calls == {"full": [0, 2], "placed": [1, 3]}
+    assert out.aligned == [True] * 4
+    np.testing.assert_allclose(out.angles, [0.0, 1.0, 2.0, 1.5], atol=1e-6)
+    for r in range(4):
+        np.testing.assert_allclose(out.rotations[2 * r], turns[r], atol=1e-9)
+
+
+def _rot(deg):
+    from scipy.spatial.transform import Rotation
+
+    return Rotation.from_rotvec(np.radians(deg) * np.array([0.0, 0.6, 0.8])).as_matrix()
