@@ -1224,7 +1224,7 @@ def indexer(
         space_group=space_group,
         pointer_meta=nexus_ptr,
     )
-    
+
     _maybe_export_dials(
         dials,
         output_peaks_filename,
@@ -1235,6 +1235,7 @@ def indexer(
         polychromatic=dials_polychromatic,
         wavelength=dials_wavelength,
     )
+
 
 @app.command()
 def integrator(
