@@ -11756,6 +11756,24 @@ def serve_rainbow_zones(
                         params.setdefault(
                             "wavelength_range", vm.payload.get("wavelength_range")
                         )
+                    if stage_id != "reduce" and params.get("wavelength_range"):
+                        # Time-of-flight events say which wavelengths were
+                        # measured: a band reaching beyond them (a default
+                        # left in place) is replaced, and said so.
+                        from subhkl.viz.blind_workflow import tof_wavelength_range
+
+                        band_ok, band_note = tof_wavelength_range(
+                            vm.payload_kwargs.get("images_h5")
+                            or vm.payload.get("images_h5"),
+                            params.get("instrument"),
+                            params["wavelength_range"],
+                        )
+                        if band_note and band_ok is not None:
+                            print(f"[pipeline] {band_note}", flush=True)
+                            params["wavelength_range"] = [band_ok[0], band_ok[1]]
+                            params["wavelength_min"] = band_ok[0]
+                            params["wavelength_max"] = band_ok[1]
+                            params["wavelength_note"] = band_note
                     if vm.payload.get("d_min"):
                         params.setdefault("d_min", vm.payload.get("d_min"))
                     if stage_id != "reduce":

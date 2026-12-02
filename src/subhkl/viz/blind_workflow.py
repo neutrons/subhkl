@@ -1022,6 +1022,56 @@ def detect_symmetry_report(
     }
 
 
+def tof_wavelength_range(
+    images_h5: str | os.PathLike[str] | None,
+    instrument: str | None,
+    requested: Any,
+    tol: float = 0.15,
+) -> tuple[tuple[float, float] | None, str | None]:
+    """The wavelength band to use for time-of-flight data, checked against the events.
+
+    The events of a run say which wavelengths were measured.  A requested
+    band that reaches beyond them (an instrument default left in place
+    while the chopper was set otherwise) predicts reflections where there
+    are no neutrons: they integrate to nothing, a strong reflection's
+    symmetry mates look absent, and the point group collapses to 1.
+
+    A requested band inside the measured one is a deliberate narrowing and
+    is kept.  One that is not replaces nothing silently: the measured band
+    is returned together with a note to show.
+
+    Returns:
+        (band, note): the band to use (``requested`` if there are no
+        events or nothing to correct) and a note if it was replaced
+    """
+    asked = (
+        (float(requested[0]), float(requested[1]))
+        if requested is not None and len(requested) >= 2
+        else None
+    )
+    if not images_h5 or not instrument or not os.path.isfile(str(images_h5)):
+        return asked, None
+    try:
+        if not has_events(str(images_h5)):
+            return asked, None
+        from subhkl.search.blind_cell import wavelength_band
+
+        measured = wavelength_band(str(images_h5), str(instrument))
+    except (OSError, KeyError, ValueError):
+        return asked, None
+    if asked is None:
+        return measured, (
+            f"wavelength band {measured[0]:.1f}-{measured[1]:.1f} A read from the events"
+        )
+    if asked[0] >= measured[0] - tol and asked[1] <= measured[1] + tol:
+        return asked, None
+    return measured, (
+        f"WAVELENGTH BAND CORRECTED: {asked[0]:.2f}-{asked[1]:.2f} A was requested, but the "
+        f"events of {os.path.basename(str(images_h5))} cover {measured[0]:.1f}-{measured[1]:.1f} A. "
+        f"Using {measured[0]:.1f}-{measured[1]:.1f} A."
+    )
+
+
 def apply_detected_space_group(
     space_group: str,
     *,
@@ -1144,6 +1194,10 @@ def run_blind_solve_stage(
     from subhkl.scan_refine import run_scan_refinement
 
     wl = (float(wavelength_min), float(wavelength_max))
+    checked, band_note = tof_wavelength_range(frames_h5, instrument, wl)
+    if band_note and checked is not None:
+        print(f"[blind-solve] {band_note}", flush=True)
+        wl = checked
     modes_list = (
         [m.strip() for m in refine_modes.split(",") if m.strip()]
         if refine_modes

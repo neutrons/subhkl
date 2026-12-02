@@ -351,3 +351,36 @@ def test_unique_rows_matches_numpy():
         want = np.unique(a, axis=0)
         assert sorted(map(tuple, keys.tolist())) == sorted(map(tuple, want.tolist()))
         assert np.array_equal(keys[inverse], a)
+
+
+def test_requested_band_is_checked_against_the_events(tmp_path, monkeypatch):
+    """A band reaching beyond the wavelengths the events cover is replaced
+    by the measured one, with a note; a narrower one is kept; without
+    events nothing is touched."""
+    from subhkl.viz.blind_workflow import tof_wavelength_range
+
+    instrument = _tof_instrument(monkeypatch)
+    path = tmp_path / "tof.h5"
+    _tof_file(path)  # times of flight 9000 to 21000 microseconds at 20.4 m
+    measured = blind_cell.wavelength_band(path, instrument)
+    assert 1.6 < measured[0] < 1.9 and 3.9 < measured[1] < 4.2
+
+    band, note = tof_wavelength_range(path, instrument, (3.0, 5.0))
+    assert band == measured and "CORRECTED" in note and "3.00-5.00" in note
+    band, note = tof_wavelength_range(path, instrument, (0.5, 3.0))
+    assert band == measured and note
+    # inside the measured band: a deliberate narrowing
+    assert tof_wavelength_range(path, instrument, (2.2, 3.5)) == ((2.2, 3.5), None)
+    assert tof_wavelength_range(path, instrument, measured) == (measured, None)
+    # nothing requested: the events decide
+    band, note = tof_wavelength_range(path, instrument, None)
+    assert band == measured and "read from the events" in note
+    # no events, no file, no instrument: left alone
+    plain = tmp_path / "images.h5"
+    with h5py.File(plain, "w") as f:
+        f["images"] = np.zeros((1, 4, 4))
+    assert tof_wavelength_range(plain, instrument, (2.0, 4.0)) == ((2.0, 4.0), None)
+    assert (
+        tof_wavelength_range(tmp_path / "missing.h5", instrument, (2.0, 4.0))[1] is None
+    )
+    assert tof_wavelength_range(path, None, (2.0, 4.0)) == ((2.0, 4.0), None)
