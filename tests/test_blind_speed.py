@@ -3,7 +3,6 @@ parallel event reads, batched event histograms, peak search on the device,
 vectorised lattice candidates."""
 
 import itertools
-import sys
 
 import h5py
 import numpy as np
@@ -34,29 +33,27 @@ def _events_file(path, n_events, seed=0):
     return tof
 
 
-def test_parallel_event_read_matches_a_direct_read(tmp_path, monkeypatch):
+def test_threaded_event_read_matches_a_direct_read(tmp_path):
+    """Ranges that start and end inside chunks, several at once, with any
+    number of threads, give what h5py gives."""
     path = tmp_path / "events.h5"
     tof = _events_file(path, 3_300_000)
-    monkeypatch.setattr(events, "READ_PARALLEL_MIN", 1)
     lo, hi = 123_457, 3_211_003  # neither on a chunk boundary
-    out = np.zeros(hi - lo, dtype=np.float32)
-    events.read_tof_parallel(path, lo, hi, out, workers=3)
-    assert np.array_equal(out, tof[lo:hi])
-    # a range inside one chunk, and one process
-    small = np.zeros(1000, dtype=np.float32)
-    events.read_tof_parallel(path, 5, 1005, small, workers=3)
-    assert np.array_equal(small, tof[5:1005])
-    events.read_tof_parallel(path, lo, hi, out * 0, workers=1)
-
-
-def test_parallel_event_read_falls_back_when_workers_fail(tmp_path, monkeypatch):
-    path = tmp_path / "events.h5"
-    tof = _events_file(path, 2_500_000)
-    monkeypatch.setattr(events, "READ_PARALLEL_MIN", 1)
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    out = np.zeros(len(tof), dtype=np.float32)
-    events.read_tof_parallel(path, 0, len(tof), out, workers=4)
-    assert np.array_equal(out, tof)
+    for threads in (None, 1, 3, 32):
+        with events.EventStore(path, decode_threads=threads) as store:
+            assert store._fast_lzf  # the file is written as the decoder expects
+            out = np.zeros(len(tof), dtype=np.float32)
+            store.read_ranges(out, [(lo, hi, lo)])
+            assert np.array_equal(out[lo:hi], tof[lo:hi])
+            assert not out[:lo].any() and not out[hi:].any()
+            # two ranges into one buffer, one of them inside a single chunk,
+            # and an empty one
+            pair = np.zeros(2000, dtype=np.float32)
+            store.read_ranges(
+                pair, [(5, 1005, 0), (2_100_000, 2_101_000, 1000), (7, 7, 0)]
+            )
+            assert np.array_equal(pair[:1000], tof[5:1005])
+            assert np.array_equal(pair[1000:], tof[2_100_000:2_101_000])
 
 
 def _tof_instrument(monkeypatch):
@@ -129,11 +126,13 @@ def test_event_histogram_in_batches_matches_a_direct_binning(tmp_path, monkeypat
     with h5py.File(path, "r") as f:
         rot = np.array(Goniometer.from_h5_file(f).rotation, dtype=float)
     reads = []
-    real = blind_cell.read_tof_parallel
+    real = events.EventStore.read_ranges
     monkeypatch.setattr(
-        blind_cell,
-        "read_tof_parallel",
-        lambda *a, **k: (reads.append(a[1:3]), real(*a, **k))[1],
+        events.EventStore,
+        "read_ranges",
+        lambda self, out, ranges: (reads.append(list(ranges)), real(self, out, ranges))[
+            1
+        ],
     )
     blind_cell.clear_reductions()
     for pad, per_batch in ((1 << 25, 64), (2048, 2), (1024, 64)):

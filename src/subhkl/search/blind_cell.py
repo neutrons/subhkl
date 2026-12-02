@@ -26,7 +26,7 @@ import numpy as np
 from subhkl.config import beamlines, reduction_settings
 from subhkl.instrument.detector import Detector
 from subhkl.instrument.goniometer import Goniometer
-from subhkl.io.events import ANGSTROM_M_PER_US, EventStore, read_tof_parallel
+from subhkl.io.events import ANGSTROM_M_PER_US, EventStore
 
 EVENT_PAD = 1 << 25  # events per accumulation batch
 EVENT_IMAGES = 64  # images per accumulation batch
@@ -117,11 +117,15 @@ def _event_entry(merged):
     return entry
 
 
+EVENT_READ_THREADS = 32  # chunks decompressed side by side when reading events
+
+
 def _read_events(entry, wanted):
-    """Read the events of the wanted images that are not there yet;
-    contiguous images in one parallel read."""
+    """Read the events of the wanted images that are not there yet, with
+    the event store's threaded chunk decoder; contiguous images as one range."""
     need = [i for i in wanted if not entry["have"][i]]
     offsets = entry["offsets"]
+    ranges = []
     a = 0
     while a < len(need):
         b = a
@@ -129,8 +133,11 @@ def _read_events(entry, wanted):
             b += 1
         lo, hi = int(offsets[need[a]]), int(offsets[need[b] + 1])
         if hi > lo:
-            read_tof_parallel(entry["filename"], lo, hi, entry["tof"][lo:hi])
+            ranges.append((lo, hi, lo))
         a = b + 1
+    if ranges:
+        with EventStore(entry["filename"], decode_threads=EVENT_READ_THREADS) as store:
+            store.read_ranges(entry["tof"], ranges)
     entry["have"][need] = True
 
 
@@ -138,8 +145,9 @@ def prefetch_events(merged):
     """Read all events of a file in one go and put them on the device.
 
     A search over single runs followed by one over all of them
-    (``align_runs``, ``determine_cell``) then reads the file once, in one
-    parallel read, and every histogram slices the events where they are.
+    (``align_runs``, ``determine_cell``) then reads the file once, its chunks
+    decompressed in parallel, and every histogram slices the events where
+    they are.
     Files too large for that are read as they are needed.
     """
     import jax.numpy as jnp

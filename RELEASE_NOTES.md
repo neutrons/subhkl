@@ -66,8 +66,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     trial, lattice scoring is compiled once, and all runs are refined in
     one batched call; the detector translation search went from about 25
     minutes to about one, the cell-plus-orientation chain from four minutes
-    to 40 s. Time of flight: events are decompressed by parallel worker
-    processes, kept in memory between the single-run and pooled searches,
+    to 40 s. Time of flight: events are read with the event store's threaded
+    chunk decoder (`EventStore.read_ranges`, up to 32 threads), kept in
+    memory and on the device between the single-run and pooled searches,
     and histogrammed in large batches; the full chain on seven MANDI runs
     went from 115 s to 39 s. Results are unchanged within the method's
     noise. `blind_cell.clear_reductions()` frees the cached data.
