@@ -1092,16 +1092,23 @@ def bragg_excess(grid, sigma=4.0, k=5.0):
     return jnp.where(excess > k * jnp.sqrt(smooth + 1.0), excess, 0.0)
 
 
-def direct_space_map(density, voxel, half_extent=330.0):
+def direct_space_map(density, voxel, half_extent=330.0, to_host=True):
     """|G(x)| on the conjugate grid (voxel size 1 / (2 q_max)), cropped to
-    +-half_extent [Angstrom] around the origin."""
+    +-half_extent [Angstrom] around the origin.
+
+    With ``to_host=False`` the map stays on the device: ``find_peaks`` and
+    ``lattice_basis`` read the few hundred values they need from it there,
+    and several hundred megabytes are not copied to the host and back for
+    every search.
+    """
     import jax.numpy as jnp
 
     g = jnp.fft.fftshift(jnp.abs(jnp.fft.fftn(density)))
     n = g.shape[0]
     half = min(n // 2, int(half_extent / voxel))
     c = n // 2
-    return np.array(g[c - half : c + half, c - half : c + half, c - half : c + half])
+    g = g[c - half : c + half, c - half : c + half, c - half : c + half]
+    return np.array(g) if to_host else g
 
 
 @functools.cache
@@ -1132,27 +1139,30 @@ def find_peaks(g, voxel, x_min=12.0, x_max=None, n_keep=400, size=5):
     """
     import jax.numpy as jnp
 
-    g = np.asarray(g)
-    n = g.shape[0]
+    n = g.shape[0]  # ``g`` may be a host or a device array
     c = n // 2
     x_max = x_max or (0.5 * n * voxel - 3 * voxel)
     h, flat = _peak_fn()(
         jnp.asarray(g),
         jnp.float32((x_min / voxel) ** 2),
         jnp.float32((x_max / voxel) ** 2),
-        n_keep=int(min(n_keep, g.size)),
+        n_keep=int(min(n_keep, int(np.prod(g.shape)))),
         size=size,
     )
-    h, flat = np.asarray(h, dtype=g.dtype), np.asarray(flat)
+    h, flat = np.asarray(h, dtype=np.float32), np.asarray(flat)
     h, flat = h[h >= 0], flat[h >= 0]
-    idx = np.stack(np.unravel_index(flat, g.shape), axis=1)
+    idx = np.stack(np.unravel_index(flat, tuple(g.shape)), axis=1)
     pos = idx.astype(float)
-    y0 = np.log(g[tuple(idx.T)] + 1e-9)
+
+    def at(index):  # a few hundred values, wherever the map lives
+        return np.asarray(g[index[:, 0], index[:, 1], index[:, 2]], dtype=float)
+
+    y0 = np.log(at(idx) + 1e-9)
     for a in range(3):  # parabola through the logarithm along each axis
         lo, hi = idx.copy(), idx.copy()
         lo[:, a] = (lo[:, a] - 1) % n
         hi[:, a] = (hi[:, a] + 1) % n
-        ym, yp = np.log(g[tuple(lo.T)] + 1e-9), np.log(g[tuple(hi.T)] + 1e-9)
+        ym, yp = np.log(at(lo) + 1e-9), np.log(at(hi) + 1e-9)
         den = ym - 2 * y0 + yp
         with np.errstate(divide="ignore", invalid="ignore"):
             step = np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)
@@ -1161,14 +1171,22 @@ def find_peaks(g, voxel, x_min=12.0, x_max=None, n_keep=400, size=5):
 
 
 def _map_at(g, voxel, x):
-    """Largest |G| within one voxel of each position x [Angstrom] (0 outside the map)."""
+    """Largest |G| within one voxel of each position x [Angstrom] (0 outside
+    the map).  ``g`` may be a host or a device array: all positions are read
+    in one indexed access."""
     n = g.shape[0]
     c = n // 2
     idx = np.rint(np.atleast_2d(x) / voxel).astype(int) + c
+    inside = np.all((idx >= 1) & (idx < n - 1), axis=1)
     out = np.zeros(len(idx))
-    for j, (i0, i1, i2) in enumerate(idx):
-        if 1 <= i0 < n - 1 and 1 <= i1 < n - 1 and 1 <= i2 < n - 1:
-            out[j] = g[i0 - 1 : i0 + 2, i1 - 1 : i1 + 2, i2 - 1 : i2 + 2].max()
+    if not inside.any():
+        return out
+    off = np.array(
+        [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)]
+    )
+    near = idx[inside][:, None, :] + off[None, :, :]
+    vals = np.asarray(g[near[..., 0], near[..., 1], near[..., 2]], dtype=float)
+    out[inside] = vals.max(axis=1)
     return out
 
 
@@ -1204,12 +1222,19 @@ def lattice_basis(pos, height, g, voxel, tol=0.15):
     normal /= np.linalg.norm(normal)
     in_plane = [a1 * i + a2 * j for i in (-1, 0, 1) for j in (-1, 0, 1)]
     best, best_score = None, -1.0
-    for i in order:
+    out_of_plane = [
+        i for i in order if abs(pos[i] @ normal) >= 0.25 * np.linalg.norm(a1)
+    ]
+    combs = np.array(
+        [[m * pos[i] + t for m in (1, 2) for t in in_plane] for i in out_of_plane]
+    ).reshape(-1, 3)
+    comb_vals = (
+        _map_at(g, voxel, combs).reshape(len(out_of_plane), -1)
+        if out_of_plane
+        else np.zeros((0, 18))
+    )
+    for i, vals in zip(out_of_plane, comb_vals):
         v = pos[i]
-        if abs(v @ normal) < 0.25 * np.linalg.norm(a1):
-            continue
-        pts = np.array([m * v + t for m in (1, 2) for t in in_plane])
-        vals = _map_at(g, voxel, pts)
         inside = vals > 0
         if inside.sum() < 9:
             continue
@@ -1850,7 +1875,7 @@ def find_cell(
             f"{float(counts.sum()):.3g} of {n_events:.3g} events inside |q_i| <= {q_max:.3f} 1/A; "
             f"{float(density.sum()):.3g} counts above the local background"
         )
-        g = direct_space_map(density, voxel)
+        g = direct_space_map(density, voxel, to_host=False)
         pos, height = find_peaks(g, voxel, x_min=x_min)
     else:
         density, q_max, n_events = laue_histogram(
@@ -1869,7 +1894,9 @@ def find_cell(
         say(
             f"{n_events} significant pixels spread over {wavelength[0]:g}-{wavelength[1]:g} A"
         )
-        g = direct_space_map(density, voxel, half_extent=0.5 * grid * voxel - 2 * voxel)
+        g = direct_space_map(
+            density, voxel, half_extent=0.5 * grid * voxel - 2 * voxel, to_host=False
+        )
         pos, height = merge_radial_peaks(*find_peaks(g, voxel, x_min=x_min, n_keep=300))
     if len(pos) < 3:
         raise ValueError(
