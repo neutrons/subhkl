@@ -33,6 +33,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     from the logged angles, it brings the per-run orientation error from
     1.0 to 0.17 degrees (IMAGINE-X L1 MBL) and from 1.8 to 0.12 degrees
     (MANDI Mpro as Laue), measured against full refinements.
+  - Small cells with pseudo-symmetry (YbAl garnet, 11.9 A, I a -3 d) now come
+    out right from the blind time-of-flight route. Three things were wrong:
+    the cell search could return a multiple of the true cell (a primitive
+    cubic or doubled cell instead of the body-centred one), because with a
+    small cell thousands of lattice vectors are equally strong in the map;
+    the point-group test discarded every rotation for having fewer than 100
+    pairs; and space groups of another centring than the lattice were
+    candidates. Now the cell search tests for lattice vectors inside the
+    cell it found by extinction (`finest_lattice`: a lattice vector forbids
+    reflections outright, a pseudo-translation only weakens them), on a
+    finer-resolution histogram when the cell has few reflections; the
+    presence test gives a verdict when the distinct strong reflections rule
+    out the other answer (binomial), not at a fixed number of pairs; and
+    space-group candidates are limited to the centring the blind cell
+    search established.
   - `solve --refinement band` reports the zonal error of its solution and
     stores it in the result (group `zonal`): for each of the 40 shortest
     zone axes the indexer scores, the angle between the predicted axis and

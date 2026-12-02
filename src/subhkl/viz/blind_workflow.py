@@ -65,6 +65,7 @@ from subhkl.search.blind_cell import (
 from subhkl.search.space_group import (
     Observations,
     best_candidates,
+    contradictions,
     event_node_counts,
     laue_class,
     laue_class_merged,
@@ -682,20 +683,26 @@ def detect_symmetry_report(
                 Observations.from_file(integrated_h5, d_min=test_d_min),
                 setting_ops,
             )
-            agree = {tuple(m.ravel()) for m in chk.rotations} == {
-                tuple(m.ravel()) for m in laue_res.rotations
-            }
+            # Too few pairs for an operation is no verdict on it: the two
+            # tests disagree only where one found a symmetry and the other
+            # found none.
+            disputed, decided = contradictions(laue_res, chk)
+            agree = not disputed
             crosscheck_summary = {
                 "point_group": chk.point_group,
                 "laue_class": chk.laue,
                 "same": round(float(chk.same), 3),
                 "unrelated": round(float(chk.unrelated), 3),
                 "agrees": bool(agree),
+                "operations_decided": int(decided),
+                "disputed": disputed,
             }
             if not agree:
                 warnings_list.append(
-                    f"Matched-wavelength cross-check gave point group {chk.point_group} "
-                    f"(presence test gave {laue_res.point_group})."
+                    "Matched-wavelength cross-check contradicts the presence test on "
+                    + ", ".join(disputed)
+                    + f" (it gave point group {chk.point_group}, the presence test "
+                    f"{laue_res.point_group})."
                 )
         except ValueError as exc:
             crosscheck_summary = {"agrees": None, "note": str(exc)}
@@ -731,8 +738,18 @@ def detect_symmetry_report(
                 test_d_min,
                 pixel_positions=pixel_positions,
             )
+            # Where the blind cell search established the lattice, only
+            # space groups with its centring are candidates.  A centring
+            # merely assumed (no blind metadata, a cell typed in) restricts
+            # nothing.
+            lattice_established = bool(bmeta.get("centring")) and bool(
+                bmeta.get("blind_cell")
+            )
             cands = space_group_candidates(
-                nodes, rotations=node_rots, sohncke=bool(sohncke)
+                nodes,
+                rotations=node_rots,
+                sohncke=bool(sohncke),
+                centring=str(centring) if lattice_established else None,
             )
             top_cands = best_candidates(cands)
         else:

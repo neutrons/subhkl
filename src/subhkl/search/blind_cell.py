@@ -1230,6 +1230,146 @@ def lattice_basis(pos, height, g, voxel, tol=0.15):
     return A, good, diagnostics
 
 
+def node_excess(A, density, q_max, box=2):
+    """Bragg excess at every reciprocal-lattice node of a direct basis.
+
+    Args:
+        A: (3, 3) direct basis, columns [Angstrom]
+        density: (n, n, n) counts above the local background (``bragg_excess``)
+            over |q_i| <= q_max
+        box: [voxel] half-width of the cube summed around a node at low q;
+            it grows with |q|, since a rotation error moves a node in
+            proportion to it
+    Returns:
+        (hkl (N, 3), excess (N,)) for the nodes inside the grid, origin and
+        Friedel mates left out
+    """
+    import jax.numpy as jnp
+
+    n = density.shape[0]
+    dq = 2.0 * q_max / n
+    recip = np.linalg.inv(np.asarray(A, dtype=float)).T  # columns a*, b*, c*
+    hmax = np.ceil(0.95 * q_max * np.linalg.norm(A, axis=0)).astype(int)
+    grids = np.meshgrid(*[np.arange(-m, m + 1) for m in hmax], indexing="ij")
+    hkl = np.stack([v.ravel() for v in grids], axis=1)
+    # one of each Friedel pair: the first non-zero index positive
+    lead = np.where(
+        hkl[:, 0] != 0, hkl[:, 0], np.where(hkl[:, 1] != 0, hkl[:, 1], hkl[:, 2])
+    )
+    hkl = hkl[lead > 0]
+    q = hkl @ recip.T
+    inside = np.linalg.norm(q, axis=1) < 0.95 * q_max
+    hkl, q = hkl[inside], q[inside]
+    # half the distance to the nearest other node bounds the cube
+    spacing = min(np.linalg.norm(recip[:, k]) for k in range(3)) / dq
+    limit = max(1, int(0.4 * spacing))
+    centre = np.clip(np.rint((q + q_max) / dq - 0.5).astype(int), 0, n - 1)
+    radius = np.clip(np.rint(0.02 * np.linalg.norm(q, axis=1) / dq), box, limit).astype(
+        int
+    )
+    excess = np.zeros(len(hkl))
+    dens = jnp.asarray(density)
+    flat = jnp.asarray((centre[:, 0] * n + centre[:, 1]) * n + centre[:, 2])
+    for r in np.unique(radius):
+        # the sum over the cube around every voxel, one axis at a time
+        summed = _box_sum_fn()(dens, int(r))
+        sel = radius == r
+        excess[sel] = np.asarray(summed.ravel()[flat])[sel]
+    return hkl, excess
+
+
+@functools.cache
+def _box_sum_fn():
+    import jax
+
+    def run(x, r):
+        w = 2 * r + 1
+        for axis in range(3):
+            dims, pads = [1, 1, 1], [(0, 0)] * 3
+            dims[axis], pads[axis] = w, (r, r)
+            x = jax.lax.reduce_window(x, 0.0, jax.lax.add, tuple(dims), (1, 1, 1), pads)
+        return x
+
+    return jax.jit(run, static_argnames=["r"])
+
+
+def finest_lattice(A, density, q_max, level=0.03, min_nodes=6):
+    """The lattice itself, given a basis that may span only part of it.
+
+    A basis read off some peaks of the direct-space map can be a multiple
+    of the true cell: a centred lattice taken for a primitive one, an axis
+    doubled.  With a small cell this is the rule, because thousands of
+    lattice vectors are equally strong and the peak list holds an arbitrary
+    few.
+
+    The height of the map cannot decide it.  Atoms on special positions
+    form sublattices of their own (the cations of garnet), and the map then
+    has almost full-height peaks at fractions of the cell: pseudo-
+    translations.  What distinguishes a lattice vector is an extinction:
+    if x is a lattice vector, every reflection with h.x not an integer is
+    absent, not merely weak.  So for every point inside the cell at halves,
+    thirds and quarters of the basis vectors, the Bragg excess at the nodes
+    it would forbid is compared with that at the nodes it allows
+    (``node_excess``).  Where the forbidden nodes are empty the vector is
+    added and the basis reduced, until the cell holds no more.
+
+    Args:
+        A: (3, 3) basis, columns [Angstrom]
+        density, q_max: counts above the local background on the reciprocal
+            grid, and its extent [1/Angstrom]
+        level: [-] largest mean excess of the forbidden nodes, as a share of
+            the allowed nodes', for a lattice vector
+        min_nodes: fewest forbidden nodes inside the grid for a verdict
+    Returns:
+        (basis, index, tested): the reduced basis of the finer lattice, how
+        many times smaller its cell is (1 if ``A`` was primitive already),
+        and for every vector accepted the share its forbidden nodes carried
+    """
+    given = np.asarray(A, dtype=float)
+    A = reduce_basis(given)
+    index, accepted = 1, []
+    for _ in range(6):
+        hkl, excess = node_excess(A, density, q_max)
+        best, best_share = None, level
+        for div in (2, 3, 4):
+            for f in itertools.product(range(div), repeat=3):
+                if f == (0, 0, 0) or np.gcd.reduce((*f, div)) != 1:
+                    continue
+                forbidden = (hkl @ np.array(f)) % div != 0
+                if forbidden.sum() < min_nodes or (~forbidden).sum() < min_nodes:
+                    continue
+                allowed = excess[~forbidden].mean()
+                if allowed <= 0:
+                    continue
+                # With few reflections the forbidden nodes can be empty by
+                # chance: the nodes that do carry excess must make that
+                # unlikely (each could have fallen on a forbidden node).
+                n_seen = int((excess > 0).sum())
+                if (1.0 - forbidden.mean()) ** n_seen > 0.01:
+                    continue
+                share = excess[forbidden].mean() / allowed
+                if share < best_share:
+                    best, best_share = A @ (np.array(f) / div), share
+            if best is not None:
+                break  # the coarsest division first: a half before a quarter
+        if best is None:
+            break
+        # the lattice generated by the basis and the new vector
+        gens = np.column_stack([A, best])
+        cand = [gens[:, list(c)] for c in itertools.combinations(range(4), 3)]
+        cand = [c for c in cand if abs(np.linalg.det(c)) > 1e-6]
+        A_new = min(cand, key=lambda c: abs(np.linalg.det(c)))
+        coords = np.linalg.solve(A_new, gens)
+        if np.abs(coords - np.rint(coords)).max() > 0.05:
+            break  # not a lattice with the old one: leave it
+        index *= round(abs(np.linalg.det(A)) / abs(np.linalg.det(A_new)))
+        accepted.append(float(best_share))
+        A = reduce_basis(A_new)
+    if index == 1:
+        return given, 1, []  # nothing found: the basis is left as it was
+    return A, index, accepted
+
+
 def refine_basis(A, q, w, extent=330.0):
     """Refine the basis on the data itself, off the voxel grid.
 
@@ -1803,6 +1943,33 @@ def find_cell(
             f"({100 * diag['indexed_weight']:.0f}% of the peak weight), "
             f"rms misfit {diag['rms_misfit']:.2f} A, third-axis comb {diag['third_axis_score']:.2f}"
         )
+        if wavelength is None:
+            # A small cell has few reflections inside the grid of the cell
+            # search (a dozen for a 12 A cell at 3 A): the extinction test
+            # then reads a finer-resolution histogram of the same events.
+            dens_test, q_test, d_test = density, q_max, d_min
+            while (
+                d_test > 1.0
+                and int((node_excess(A, dens_test, q_test)[1] > 0).sum()) < 60
+            ):
+                d_test = max(1.0, 0.7 * d_test)
+                fine, q_test, _n = reciprocal_histogram(
+                    merged, instrument, d_test, grid, frames=frames, rotations=rotations
+                )
+                dens_test = bragg_excess(fine)
+            diag["centring_test_d_min"] = float(d_test)
+            A, index, combs = finest_lattice(A, dens_test, q_test)
+            diag["sublattice_index"] = int(index)
+            if index > 1:
+                coords = np.linalg.solve(A, pos.T).T
+                on = np.abs(coords - np.rint(coords)).max(axis=1) < 0.15
+                diag["indexed_weight"] = float(height[on].sum() / height.sum())
+                say(
+                    f"the peaks chosen spanned every {index}th lattice point only: lattice vectors "
+                    f"found inside that cell (the reflections they forbid carry "
+                    + ", ".join(f"{100 * c:.1f}%" for c in combs)
+                    + f" of the allowed ones'); {100 * diag['indexed_weight']:.0f}% of the peak weight now indexed"
+                )
         # the heaviest voxels carry the lattice (and are all there is to
         # refine on when streaks fill many of them)
         import jax

@@ -362,6 +362,29 @@ def laue_class(obs, operations, min_strong=100, level=0.5, min_contrast=2.0):
     )
 
 
+def contradictions(first, second):
+    """Operations on which two symmetry tests gave opposite verdicts.
+
+    A test that had too few pairs for an operation has no verdict on it and
+    contradicts nothing: two tests agree unless one found a symmetry where
+    the other found none.
+
+    Args:
+        first, second: LaueResult of the same operations
+    Returns:
+        (names of the operations in dispute, operations ``second`` decided)
+    """
+    verdict = {tuple(r["matrix"].ravel()): r["verdict"] for r in second.rows}
+    disputed, decided = [], 0
+    for row in first.rows:
+        other = verdict.get(tuple(row["matrix"].ravel()), "too few pairs")
+        a, b = row["verdict"].split(" (")[0], other.split(" (")[0]
+        decided += b in ("symmetry", "not a symmetry") and "implied" not in other
+        if {a, b} == {"symmetry", "not a symmetry"}:
+            disputed.append(row["name"])
+    return disputed, decided
+
+
 def laue_class_presence(
     obs,
     operations,
@@ -370,6 +393,7 @@ def laue_class_presence(
     min_pairs=100,
     level=0.5,
     min_contrast=3.0,
+    alpha=0.01,
 ):
     """Which lattice rotations are symmetries, by presence and absence alone.
 
@@ -399,7 +423,12 @@ def laue_class_presence(
         operations: integer matrices M on Miller indices, the lattice rotations
         ratio: [-] a mate below this fraction of the strong member is absent
         min_isigi: [-] significance of the strong member
-        min_pairs: [-] fewest usable pairs for a verdict on a rotation
+        min_pairs: [-] fewest usable pairs for each of the two yardsticks
+        alpha: [-] a rotation gets a verdict when its distinct strong
+            reflections leave the other answer less likely than this
+            (binomial: against the unrelated rate for a symmetry; against
+            twice the repeat rate, and not also against the unrelated
+            rate, for a non-symmetry); otherwise it has too few pairs
         level: [-] acceptance level between the two yardsticks
         min_contrast: [-] smallest ratio of the yardsticks for any verdict
     Returns:
@@ -407,6 +436,8 @@ def laue_class_presence(
         ``cut`` are shares of absent mates here (lower = more alike), and
         ``friedel`` is that share for inversion mates
     """
+
+    from scipy.stats import binom
 
     def share(i, j):
         z_i, z_j = obs.I[i] / obs.sig[i], obs.I[j] / obs.sig[j]
@@ -418,11 +449,21 @@ def laue_class_presence(
         )
         s, w = s[usable], w[usable]
         if len(s) == 0:
-            return 0, float("nan")
-        return len(s), float(np.mean(obs.I[w] < ratio * obs.I[s]))
+            return 0, float("nan"), 0, 0.0
+        absent = obs.I[w] < ratio * obs.I[s]
+        # Pairs that share their strong reflection are not independent
+        # evidence: count reflections, each with its share of absent mates.
+        _keys, which = np.unique(_key(obs.hkl[s]), return_inverse=True)
+        per_reflection = np.bincount(which, weights=absent) / np.bincount(which)
+        return (
+            len(s),
+            float(np.mean(absent)),
+            len(per_reflection),
+            float(per_reflection.sum()),
+        )
 
-    n_same, same = share(*obs.mate_pairs(IDENTITY))
-    n_unrel, unrelated = share(*obs.random_pairs())
+    n_same, same, _r, _a = share(*obs.mate_pairs(IDENTITY))
+    n_unrel, unrelated, _r, _a = share(*obs.random_pairs())
     if n_same < min_pairs or n_unrel < min_pairs:
         raise ValueError(
             "Too few repeated strong reflections to set the scale of the "
@@ -441,21 +482,34 @@ def laue_class_presence(
         M = np.asarray(M, dtype=int)
         if np.array_equal(M, IDENTITY):
             continue
-        n, val = share(*obs.mate_pairs(M))
-        if n < min_pairs:
+        n, val, n_refl, absent = share(*obs.mate_pairs(M))
+        # A verdict needs enough evidence to rule out the other answer, not
+        # a fixed number of pairs: a small cell has few reflections, and a
+        # dozen of them with every mate present are plain evidence when
+        # unrelated reflections are absent half the time.  The evidence is
+        # counted in distinct strong reflections.
+        absent = round(absent)
+        below_unrelated = binom.cdf(absent, n_refl, unrelated) if n_refl else 1.0
+        above_same = (
+            binom.sf(absent - 1, n_refl, max(2.0 * same, 0.05)) if n_refl else 1.0
+        )
+        if n_refl == 0:
             verdict = "too few pairs"
-        elif val < cut:
+        elif val < cut and below_unrelated < alpha:
             verdict = "symmetry"
             accepted.append(M)
-        else:
+        elif val >= cut and above_same < alpha and below_unrelated >= alpha:
             verdict = "not a symmetry"
             rejected.append(M)
+        else:
+            verdict = "too few pairs"
         rows.append(
             {
                 "name": describe_operation(M),
                 "matrix": M,
                 "pairs": n,
                 "strong": n,
+                "reflections": n_refl,
                 "spread": val,
                 "verdict": verdict,
             }
@@ -466,7 +520,7 @@ def laue_class_presence(
     for row in rows:
         if row["verdict"] == "too few pairs" and tuple(row["matrix"].ravel()) in have:
             row["verdict"] = "symmetry (implied)"
-    n_f, friedel = share(*obs.mate_pairs(-IDENTITY))
+    n_f, friedel, _r, _a = share(*obs.mate_pairs(-IDENTITY))
     sg = _group_ops(rotations)
     return LaueResult(
         rows=rows,
@@ -752,6 +806,24 @@ def _axes_label(P):
     return ",".join(names)
 
 
+_CENTRING_GROUP = {
+    "P": "P 1",
+    "A": "A 1",
+    "B": "B 1",
+    "C": "C 1",
+    "I": "I 1",
+    "F": "F 1",
+    "R": "R 3:H",
+}
+
+
+def _centring_absences(sg, hkl):
+    """Nodes a space group forbids through its lattice centring alone: those
+    with h.t not an integer for some centring translation t."""
+    cen = np.array([list(c) for c in sg.operations().cen_ops], dtype=np.int64)
+    return np.any((np.asarray(hkl, dtype=np.int64) @ cen.T) % gemmi.Op.DEN != 0, axis=1)
+
+
 def _unique_rows(a):
     """Distinct rows of a 2D array and, for every row, which one it is.
     Rows are compared through one byte string each, which is much faster
@@ -770,6 +842,7 @@ def space_group_candidates(
     rel_res=0.012,
     threshold=0.15,
     min_nodes=3,
+    centring=None,
 ):
     """Score every space group compatible with the point symmetry.
 
@@ -800,6 +873,13 @@ def space_group_candidates(
         threshold: [-] largest share of the allowed level a forbidden class
             may carry
         min_nodes: [-] fewest testable nodes for a class to be judged
+        centring: centring letter (P, A, B, C, I, F, R) of the lattice in
+            the basis of ``nodes``, if the cell search has established it
+            (``BlindCell.centring`` with the conventional basis).  Only
+            space groups with exactly that lattice are then candidates:
+            a group of another centring describes another lattice, and
+            pseudo-symmetry can make the reflections it forbids weak
+            enough to pass as absent
     Returns:
         list of dicts, consistent hypotheses first and among them the most
         restrictive first: ``space_groups`` (names sharing the absence
@@ -825,8 +905,17 @@ def space_group_candidates(
         settings = _settings_from_rotations(rotations, sohncke)
     else:
         settings = _settings_from_laue(laue, nodes.basis, sohncke)
+    lattice_forb = None
+    if centring in _CENTRING_GROUP:
+        lattice_forb = _centring_absences(
+            gemmi.SpaceGroup(_CENTRING_GROUP[centring]), grid
+        )
     hyp = {}
     for sg, P in settings:
+        if lattice_forb is not None and not np.array_equal(
+            _centring_absences(sg, grid @ P.T)[cov], lattice_forb[cov]
+        ):
+            continue  # another lattice than the one found
         forb = np.asarray(
             sg.operations().systematic_absences((grid @ P.T).astype(np.int32)),
             dtype=bool,

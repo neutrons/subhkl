@@ -48,6 +48,7 @@ from subhkl.search.blind_cell import (
 from subhkl.search.space_group import (
     Observations,
     best_candidates,
+    contradictions,
     event_node_counts,
     laue_class,
     laue_class_presence,
@@ -76,8 +77,9 @@ def main():
     ap.add_argument(
         "--test-d-min",
         type=float,
-        default=2.5,
-        help="resolution used by the symmetry tests [A]",
+        default=None,
+        help="resolution used by the symmetry tests [A]; default 2.5, finer for a "
+        "small cell (an eighth of its shortest edge), never finer than --d-min",
     )
     ap.add_argument(
         "--cell-d-min",
@@ -129,6 +131,13 @@ def main():
         x_min=args.x_min,
         log=say,
     )
+    if args.test_d_min is None:
+        # A small cell has few reflections out to 2.5 A: too few distinct
+        # ones per rotation for a verdict.  Use the data further out.
+        args.test_d_min = max(
+            args.d_min, min(2.5, min(found.conventional_cell[:3]) / 8.0)
+        )
+        print(f"   symmetry tests use reflections to {args.test_d_min:.2f} A")
     band = write_seed(found, images, args.instrument, seed)
     # The refinement keeps the metric symmetry of the lattice (not of the
     # crystal, which is not known yet): the lattice group constrains the cell.
@@ -228,13 +237,15 @@ def main():
             Observations.from_file(integrated, d_min=args.test_d_min),
             found.setting_operations,
         )
-        same_group = {tuple(m.ravel()) for m in check.rotations} == {
-            tuple(m.ravel()) for m in laue.rotations
-        }
+        disputed, decided = contradictions(laue, check)
+        same_group = not disputed
         print(
             f"  cross-check at matched wavelength (same {check.same:.2f}, unrelated {check.unrelated:.2f}): "
-            f"point group {check.point_group}"
-            + ("" if same_group else "  <- DISAGREES with the presence test")
+            + (
+                f"had enough pairs for {decided} of {len(check.rows)} operations and contradicts none"
+                if same_group
+                else "DISAGREES with the presence test on " + ", ".join(disputed)
+            )
         )
     except ValueError as exc:
         print(f"  cross-check at matched wavelength: no verdict ({exc})")
@@ -250,7 +261,10 @@ def main():
         basis, T, mult = conventional_basis(basis)
         rotations = operations_in_basis(rotations, T)
     nodes = event_node_counts(images, args.instrument, basis, frames, args.test_d_min)
-    results = space_group_candidates(nodes, rotations=rotations, sohncke=args.sohncke)
+    # the lattice is established (cell search): only groups with its centring
+    results = space_group_candidates(
+        nodes, rotations=rotations, sohncke=args.sohncke, centring=found.centring
+    )
     print(
         "  conventional cell: a={:.2f} b={:.2f} c={:.2f} alpha={:.2f} beta={:.2f} gamma={:.2f}".format(
             *cell_of(basis)
