@@ -559,7 +559,7 @@ def get_shared_dir_local(
     )
     if mountinfo_text is None:
         mkdir_err: OSError | None = None
-        if create and not os.path.isdir(local_dir):
+        if (create or require) and not os.path.isdir(local_dir):
             try:
                 os.makedirs(local_dir, mode=0o777, exist_ok=True)
                 _chmod_shared_rw(local_dir, is_dir=True)
