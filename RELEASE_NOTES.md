@@ -4,7 +4,7 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.5]
 
 ### Added
 
@@ -69,9 +69,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     to 40 s. Time of flight: events are read with the event store's threaded
     chunk decoder (`EventStore.read_ranges`, up to 32 threads), kept in
     memory and on the device between the single-run and pooled searches,
-    and histogrammed in large batches; the full chain on seven MANDI runs
-    went from 115 s to 39 s. Results are unchanged within the method's
-    noise. `blind_cell.clear_reductions()` frees the cached data.
+    and histogrammed in large batches, and the direct-space map stays on
+    the device through the peak and basis search; the full chain on seven
+    MANDI runs went from 115 s to 18 s. Results are unchanged within the
+    method's noise. `blind_cell.clear_reductions()` frees the cached data.
   - `solve --refinement band` no longer needs a cell: with none on the command
     line or in the frames file it is determined from the images
     (`blind_cell.determine_cell`), together with the lattice group that
@@ -144,6 +145,125 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (point group 32 in the 321 setting, then P3₁21 or P3₂21 found), and an
     Mpro complex, IPTS-36185 runs 13171–13188, with a body-centred monoclinic
     lattice (I 1 2 1 found).
+
+- **Blind cell and blind space group in Rainbow Zones and NOVA (`blind_workflow`, `rainbow_zones`, `nova_rainbow_view`)**:
+  - The pipeline runs with the cell unknown (`Blind Cell`), the space group
+    unknown (`Blind SG`), or both, for time-of-flight and for Laue and
+    quasi-Laue data. A blind solve records what it found (centring, lattice
+    group, whether the scale is determined) in the `blind` group of
+    `solve.h5`. While the symmetry is unknown, integration and the Careless
+    merge run in the triclinic group of the lattice centring (`P 1`, `I 1`,
+    ...), so nothing is averaged before the point group is tested.
+  - Optional scale hints (`L₀`, `V₀`) for broadband Laue data, where the
+    images give the cell shape but not its size, and an optional reference
+    detector geometry from another solve.
+  - `Detect SG` opens a dialog with the lattice found, the verdict on every
+    lattice rotation, and the ranked space-group hypotheses with their
+    forbidden and tested reflections, with a chiral-only filter and a
+    `d_min` setting. `Apply <space group>` writes the chosen group to
+    `merged.h5`, `solve.h5` and `integrated.h5` and re-exports the MTZ. A
+    symmetry report is also written automatically after integration
+    (time of flight) or the merge (quasi-Laue) in a blind run. Endpoints:
+    `POST /api/pipeline/detect_symmetry` and `/api/pipeline/apply_space_group`.
+- **DIALS export from every command (`--dials`)**:
+  - With `--dials`, a command also writes its result as a DIALS
+    `ExperimentList` (`.expt`) and `reflection_table` (`.refl`) next to its
+    own output, so results can be opened in `dials.image_viewer` and compared
+    with the DIALS tools. The native output is unchanged, and a missing DIALS
+    installation only affects this step.
+  - The export has one panel per bank with the refined detector calibration,
+    one experiment per frame, and the true wavelength of each reflection in
+    the table; `--dials-polychromatic` exports a polychromatic beam and
+    `--dials-wavelength` sets the nominal wavelength. `static-mask` and
+    `mask-visualize` export the mask, `sum-images` its summed stack. See
+    `docs/source/dials_export.rst`.
+
+### Changed
+
+- **Symmetry detection on raw events runs on the GPU (`space_group.event_node_counts`)**:
+  - Counting events at the reciprocal-lattice nodes for the absence test was
+    done on the CPU over all events, after reading them again. It now uses
+    the events the cell search already holds on the device. On MANDI
+    T4 lysozyme at `d_min` 1.0 (850 million events) detection went from
+    204 s to 24 s, and to 4 s when repeated; the candidates and scores are
+    identical.
+- **Shorter start of the band refinement (`scan_refine`, `pixel_em`, `spherical`)**:
+  - The persistent JAX compilation cache now also keeps the many small
+    compilations of a solve, which were recompiled in every process (about
+    12 s), and is switched on before the cell stage. The cache directory
+    (`~/.cache/subhkl/jax`) grows faster as a result and may need clearing
+    by hand.
+  - Mapping pixel classifications to observations is one grouped lookup
+    instead of a pass over all observations per run and bank (9 s to 2 s at
+    3.7 million observations).
+- **Rainbow Zones accuracy figure**: the top bar shows the zonal error and
+  zone share of the solve (see above) in place of the spot-centroid RMS when
+  the solve file carries them.
+- **Detect SG dialog**: it shows the report at hand instead of running the
+  test again each time it is opened, and while a test or `Apply` runs it
+  says what is running and for how long, dims its tables and starts no
+  second request. `Apply` no longer builds and transfers the view twice.
+- `EventStore` takes `decode_threads` (default 8, as before), and
+  `EventStore.read_ranges` reads arbitrary event ranges with the threaded
+  chunk decoder.
+
+### Fixed
+
+- The Detect SG dialog showed "undefined" for the forbidden and tested
+  reflection counts and 0.0% for the worst class on every row; it read field
+  names the report does not have.
+- A wavelength band wider than the events cover (for example 2 to 4 Å on
+  data measured at 1 to 3 Å) made a blind time-of-flight run predict half
+  its reflections where there are no neutrons, so true symmetry mates looked
+  absent and the point group fell to 1. The UI's stages now replace such a
+  band by the one the events cover and say so; a deliberately narrower band
+  is kept.
+- The indexer now records the image stack or nexus file it ran on as the
+  `source` attribute of its output, as the predictor and integrator do, so
+  `metrics`, the replay viewer and the `--dials` export find the images
+  behind an indexer file.
+
+## [1.7.4]
+
+### Added
+
+- **3D reciprocal-space view in Rainbow Zones (`rainbow_zones`, `nodal_surfaces`)**:
+  - A `Wulff | 3D` toggle in the stereographic inset shows the Bragg
+    reflections in three dimensions with the reciprocal axes, the Laue zone
+    planes and the polychromatic Ewald limits of each detector in the
+    laboratory frame. The level of detail follows the zoom by thinning the
+    reflections along sublattices of the reciprocal lattice.
+  - Clicking a peak on the detector focuses the 3D and Wulff views on it and
+    the reverse. The scope button cycles from the current frame to all
+    peaks.
+  - A virtual goniometer mode for planning an experiment: the goniometer
+    axes can be locked or moved individually with sliders while the detector
+    limits stay fixed.
+- **Heterodyne extrema prediction from phased structure factors (`nodal_surfaces`)**:
+  - Phased structure factors (`F`, `PHI`) from an `.mtz` are expanded by the
+    space-group symmetry over the reflections within `d_min`, and the
+    reflections are ranked by their signed interference with a phased
+    reference `Ref F₀`: `F₀*·F` (the default), `F₀*·(F − F₀)` (chosen
+    automatically when the two are on a comparable scale), `ΔF = F − F₀`, or
+    `Re(F)` of a single file.
+  - The top-ranked reflections (antinodes) are highlighted by sign in the
+    3D, Wulff and detector views, brighter when currently on a detector,
+    with a percentile slider for how many are shown.
+  - A `Ref F₀` file can be loaded and the mode switched while the viewer
+    runs (`POST /api/nodal_surfaces`).
+
+### Changed
+
+- The colorbar slider maps to the 0 to 100th percentile of the values shown,
+  replacing the full-range toggle.
+
+### Fixed
+
+- Trackpad zoom and pan in the 3D view could blank it; `Reset` now also
+  resets the 3D view.
+- The detector and Wulff views keep their focus aligned when Split View is
+  switched.
+- `sample_peaks` of several runs are preserved.
 
 ## [1.7.3]
 
