@@ -2070,3 +2070,131 @@ globalThis.setInterval = (fn, _ms) => _origSetInterval(fn, 10);
     assert js_res["reloadedIntensity"] == "raw_h5"
     assert js_res["lastStatusTag"] == "[FRAMES HYDRATED]"
     assert js_res["probed"] == 1
+
+
+def test_nfsv4_shared_superblock_and_kernel_subdir_bind_no_suffix_duplication() -> None:
+    """Linux NFSv4 shared superblocks and subdir binds include mnt_root in mount_source; must not double suffixes."""
+    mountinfo_imaginex2_nfsv4 = """\
+301 250 0:61 /instruments /SNS rw,relatime - nfs4 neutrondata.ornl.gov:/instruments rw,vers=4.1
+302 250 0:61 /instruments-hfir /HFIR ro,relatime - nfs4 neutrondata.ornl.gov:/instruments-hfir ro,vers=4.1
+303 250 0:61 /scratch /scratch rw,relatime - nfs4 neutrondata.ornl.gov:/scratch rw,vers=4.1
+"""
+    mountinfo_nfsv4_subdir_bind = """\
+401 350 0:61 /scratch/subhkl_shared /mnt/runner_shared rw,relatime - nfs4 neutrondata.ornl.gov:/scratch/subhkl_shared rw,vers=4.1
+"""
+    mountinfo_nfsv3_kernel_subdir_bind = """\
+402 350 0:53 /subhkl_shared /mnt/runner_shared rw,relatime - nfs neutrondata.ornl.gov:/gpfs/neutronsfs/scratch/subhkl_shared rw,vers=3
+"""
+
+    entries = parse_mountinfo(mountinfo_imaginex2_nfsv4)
+    by_mp = {e.mount_point: e for e in entries}
+    assert by_mp["/scratch"].export_path == "/gpfs/neutronsfs/scratch"
+    assert by_mp["/scratch"].read_only is False
+    assert by_mp["/HFIR"].export_path == "/instruments-hfir"
+    assert by_mp["/HFIR"].read_only is True
+
+    expected_net = (
+        "neutrondata.ornl.gov:/gpfs/neutronsfs/scratch/subhkl_shared/merged_01.h5"
+    )
+    assert (
+        to_shared_network_path(
+            "/scratch/subhkl_shared/merged_01.h5",
+            mountinfo_text=mountinfo_imaginex2_nfsv4,
+        )
+        == expected_net
+    )
+    assert (
+        to_shared_network_path(
+            "/mnt/runner_shared/merged_01.h5",
+            mountinfo_text=mountinfo_nfsv4_subdir_bind,
+        )
+        == expected_net
+    )
+    assert (
+        to_shared_network_path(
+            "/mnt/runner_shared/merged_01.h5",
+            mountinfo_text=mountinfo_nfsv3_kernel_subdir_bind,
+        )
+        == expected_net
+    )
+
+    canon_cfg = "/gpfs/neutronsfs/scratch/subhkl_shared"
+    assert (
+        get_shared_dir_local(
+            require=True,
+            create=False,
+            shared_dir_override=canon_cfg,
+            mountinfo_text=mountinfo_imaginex2_nfsv4,
+        )
+        == "/scratch/subhkl_shared"
+    )
+    assert (
+        resolve_shared_local_path(
+            expected_net,
+            mountinfo_text=mountinfo_imaginex2_nfsv4,
+            must_exist=False,
+        )
+        == "/scratch/subhkl_shared/merged_01.h5"
+    )
+    assert (
+        resolve_shared_local_path(
+            expected_net,
+            mountinfo_text=mountinfo_nfsv4_subdir_bind,
+            must_exist=False,
+        )
+        == "/mnt/runner_shared/merged_01.h5"
+    )
+
+
+def test_shared_dir_prefers_writable_network_mount_and_diagnoses_missing_container_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prefer writable NFS /scratch over stray/ro /gpfs mount, and clearly report missing container bind mounts."""
+    # 1. Stray local xfs or ro mount at /gpfs/neutronsfs/scratch must not shadow writable NFSv4 /scratch
+    shadowed_mountinfo = """\
+100 1 259:2 /gpfs/neutronsfs/scratch /gpfs/neutronsfs/scratch ro,relatime - xfs /dev/nvme0n1p2 rw
+101 1 0:61 /scratch /scratch rw,relatime - nfs4 neutrondata.ornl.gov:/scratch rw,vers=4.1
+"""
+    assert (
+        resolve_shared_local_path(
+            "/gpfs/neutronsfs/scratch/subhkl_shared",
+            mountinfo_text=shadowed_mountinfo,
+            must_exist=False,
+            prefer_writable=True,
+        )
+        == "/scratch/subhkl_shared"
+    )
+
+    # 2. Container missing -v /scratch:/scratch:rw reports actionable mountinfo diagnostics
+    unmounted_target = (
+        tmp_path
+        / "ro_container_root"
+        / "gpfs"
+        / "neutronsfs"
+        / "scratch"
+        / "subhkl_shared"
+    )
+    ro_root = tmp_path / "ro_container_root"
+    ro_root.mkdir()
+    os.chmod(ro_root, 0o555)
+    container_mountinfo = tmp_path / "container_mountinfo"
+    container_mountinfo.write_text(
+        "501 490 0:61 /instruments /SNS rw,relatime - nfs4 neutrondata.ornl.gov:/instruments rw,vers=4.1\n"
+        "502 490 0:61 /instruments-hfir /HFIR ro,relatime - nfs4 neutrondata.ornl.gov:/instruments-hfir ro,vers=4.1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SUBHKL_MOUNTINFO_PATH", str(container_mountinfo))
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            get_shared_dir_local(
+                require=True,
+                create=True,
+                shared_dir_override=str(unmounted_target),
+            )
+        msg = str(exc_info.value)
+        assert "is not a writable directory" in msg
+        assert "no matching shared volume mount found in /proc/self/mountinfo" in msg
+        assert "-v /scratch:/scratch:rw" in msg
+        assert "/SNS (nfs4 rw: neutrondata.ornl.gov:/instruments)" in msg
+    finally:
+        os.chmod(ro_root, 0o755)
